@@ -74,7 +74,12 @@ fn alpha_diff(a: &[Frame], b: &[Frame]) -> (u8, f64) {
         .iter()
         .zip(b)
         .flat_map(|(fa, fb)| {
-            fa.rgba.as_chunks::<4>().0.iter().zip(fb.rgba.chunks_exact(4)).map(|(pa, pb)| pa[3].abs_diff(pb[3]))
+            fa.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(fb.rgba.as_chunks::<4>().0.iter())
+                .map(|(pa, pb)| pa[3].abs_diff(pb[3]))
         })
         .collect();
     let mean = diffs.iter().map(|d| *d as f64).sum::<f64>() / diffs.len() as f64;
