@@ -42,18 +42,72 @@ Run `cameo <command> --help` for all options (`--scale`, `--pos X,Y`, `--opacity
 ## GPU acceleration
 
 Model inference uses [ONNX Runtime](https://onnxruntime.ai) through the [`ort`](https://ort.pyke.io) crate.
-The default build runs on the CPU. Enable an accelerator with a Cargo feature, and Cameo falls
-back to the CPU if the accelerator isn't available at runtime:
+The default build runs on the CPU. Enable accelerators with Cargo features, then pick one with
+`--accel`. The default, `--accel auto`, uses the best one available and falls back to the CPU.
+An accelerator you name explicitly is required: if it can't load, Cameo exits with the error.
 
-| Feature | Hardware | Example |
+| Feature | Hardware | Notes |
 |---|---|---|
-| `cuda` | NVIDIA (Windows, Linux) | `cargo run --release --features cuda -- play ...` |
-| `tensorrt` | NVIDIA, fastest; builds an engine on first run, cached in `models/trt-cache` | `--features tensorrt,cuda` |
-| `directml` | Any DirectX 12 GPU (Windows) | `--features directml` |
-| `coreml` | Apple Silicon (macOS) | `--features coreml` |
+| `tensorrt` | NVIDIA (Windows, Linux) | Fastest on NVIDIA. Builds an engine on the first run with each model, then caches it in `models/trt-cache` |
+| `cuda` | NVIDIA (Windows, Linux) | |
+| `directml` | Any DirectX 12 GPU (Windows) | No extra downloads; close to TensorRT on an RTX 5070 Ti |
+| `coreml` | Apple Silicon (macOS) | Compiled model cached in `models/coreml-cache` |
 
-CUDA and TensorRT need the matching NVIDIA libraries installed. RTX 50-series (Blackwell)
-cards need CUDA 12.8 or newer.
+```sh
+cargo build --release --features tensorrt,cuda,directml
+target/release/cameo bench my-video.mp4 --accel tensorrt --model models/<specialized model>.onnx
+```
+
+### NVIDIA libraries on Windows
+
+CUDA and TensorRT need CUDA 13, cuDNN 9 and TensorRT 10 DLLs. Rather than installing
+the CUDA toolkit, fetch just the DLLs (~2.8 GB, from NVIDIA's official Python wheels):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\fetch-gpu-runtime.ps1
+$env:ORT_CUDA_VERSION = "13"   # when building: use ONNX Runtime's CUDA 13 build
+cargo build --release --features tensorrt,cuda,directml
+```
+
+That creates `gpu-runtime\`. Cameo finds it in the current directory or next to `cameo.exe`
+(or set `CAMEO_GPU_RUNTIME`). RTX 50-series (Blackwell) cards need CUDA 12.8 or newer, so
+older system-wide CUDA installs won't do.
+
+### Specialized models: much faster on GPUs
+
+The released RVM model accepts any resolution, which stops accelerators from optimizing
+it well. `scripts/prepare_model.py` makes a copy for one resolution, with the downsample
+ratio baked in. With `--rgba-io` the model also takes and returns 8-bit RGBA, so the
+CPU does no per-pixel work:
+
+```sh
+pip install -r scripts/requirements.txt
+python scripts/prepare_model.py --width 1920 --height 1080 --rgba-io          # fp32
+python scripts/prepare_model.py --width 1920 --height 1080 --rgba-io --fp16   # half precision
+```
+
+The script checks the result against the original model and refuses to write it if
+they disagree. Videos of other sizes are scaled and letterboxed to fit. fp32 matches
+the original model to within rounding. fp16 is slightly faster, but about 0.1% of soft-edge
+pixels (hair, motion blur) differ by up to ~10% opacity.
+
+With CUDA or TensorRT and an RGBA model, RVM's recurrent state stays on the GPU between
+frames, and only the frame itself crosses the bus.
+
+### Benchmarks
+
+1080p, `cameo bench`, matting time per frame (decode runs alongside and isn't included):
+
+| Machine | Accelerator | Original model | Specialized fp32 RGBA | Specialized fp16 RGBA |
+|---|---|---|---|---|
+| RTX 5070 Ti, Windows 11 | TensorRT | | 5.7 ms | 5.7 ms |
+| RTX 5070 Ti, Windows 11 | DirectML | 25.5 ms | 8.0 ms | 7.5 ms |
+| RTX 5070 Ti, Windows 11 | CUDA | | 12.0 ms | 11.7 ms |
+| M4 Pro, macOS | CPU / CoreML | 51 ms / 53 ms | not yet measured | |
+
+With TensorRT the whole pipeline, decode included, runs at about 110 fps. About half of
+the 5.7 ms is copying the frame to and from the GPU, which a zero-copy pipeline
+(see the roadmap) would remove.
 
 ## How it works
 
@@ -91,4 +145,5 @@ can't keep up, frames are dropped so playback stays in sync.
 Cameo is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 The Robust Video Matting models are **not** included. They are downloaded separately by
-`scripts/fetch-models.*` and are licensed under GPL-3.0 by their authors.
+`scripts/fetch-models.*` and are licensed under GPL-3.0 by their authors. The NVIDIA
+libraries fetched by `scripts/fetch-gpu-runtime.ps1` are under NVIDIA's licenses.

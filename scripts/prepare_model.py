@@ -181,7 +181,8 @@ def check(path: Path, reference: list[dict[str, np.ndarray]], frames: list[np.nd
     print(f"  verified against original: alpha difference mean {mean:.4f}, 99.9th pct {p999:.4f}, max {worst:.4f} "
           f"({'ok' if ok else 'TOO DIFFERENT'}, limit {limit})")
     if not ok:
-        sys.exit(1)
+        path.unlink(missing_ok=True)
+        sys.exit(f"error: the converted model disagrees with the original; removed {path}")
 
 
 def test_clip(width: int, height: int, n: int = 3) -> list[np.ndarray]:

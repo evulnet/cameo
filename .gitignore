@@ -8,3 +8,4 @@
 !/tests/fixtures/*
 /gpu-runtime/
 /target-*/
+__pycache__/
