@@ -1,0 +1,25 @@
+[package]
+name = "cameo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Play video with the background removed, as a floating overlay on your desktop"
+
+[features]
+default = ["onnx"]
+onnx = ["cameo-matte/onnx"]
+cuda = ["cameo-matte/cuda"]
+tensorrt = ["cameo-matte/tensorrt"]
+coreml = ["cameo-matte/coreml"]
+directml = ["cameo-matte/directml"]
+
+[dependencies]
+cameo-core.workspace = true
+cameo-decode.workspace = true
+cameo-matte = { workspace = true, default-features = false }
+cameo-overlay.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+env_logger.workspace = true

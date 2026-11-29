@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["cameo", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nkavassalis/cameo"
+
+[workspace.dependencies]
+cameo-core = { path = "crates/cameo-core" }
+cameo-decode = { path = "crates/cameo-decode" }
+cameo-matte = { path = "crates/cameo-matte" }
+cameo-overlay = { path = "crates/cameo-overlay" }
+
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+pollster = "1"
+winit = "0.30"
+wgpu = "30"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
+
+[profile.dev.package."*"]
+opt-level = 2

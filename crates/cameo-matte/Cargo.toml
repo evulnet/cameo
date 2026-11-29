@@ -1,0 +1,21 @@
+[package]
+name = "cameo-matte"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["onnx"]
+# ONNX Runtime based models (RVM). Downloads prebuilt ONNX Runtime at build time.
+onnx = ["dep:ort"]
+# Optional ONNX Runtime execution providers.
+cuda = ["onnx", "ort/cuda"]
+tensorrt = ["onnx", "ort/tensorrt"]
+coreml = ["onnx", "ort/coreml"]
+directml = ["onnx", "ort/directml"]
+
+[dependencies]
+cameo-core.workspace = true
+log.workspace = true
+ort = { workspace = true, optional = true }

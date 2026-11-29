@@ -1,0 +1,104 @@
+//! Shared types for the Cameo pipeline: decode -> matte -> present.
+
+use std::time::Duration;
+
+/// A single RGBA8 frame, straight (non-premultiplied) alpha, tightly packed rows.
+#[derive(Clone)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// Presentation time relative to the start of the stream.
+    pub pts: Duration,
+    pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    pub fn new(width: u32, height: u32, pts: Duration) -> Self {
+        Self { width, height, pts, rgba: vec![0; width as usize * height as usize * 4] }
+    }
+
+    pub fn pixel_count(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    /// Replace the alpha channel with `alpha` (one byte per pixel).
+    pub fn set_alpha(&mut self, alpha: &[u8]) {
+        assert_eq!(alpha.len(), self.pixel_count(), "alpha size mismatch");
+        for (px, a) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+            px[3] = *a;
+        }
+    }
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("pts", &self.pts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Basic properties of a video stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamInfo {
+    pub width: u32,
+    pub height: u32,
+    /// Frames per second. Falls back to 30 if the container doesn't say.
+    pub fps: f64,
+}
+
+impl StreamInfo {
+    pub fn frame_duration(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.fps)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("decoder error: {0}")]
+    Decode(String),
+    #[error("matting error: {0}")]
+    Matte(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Produces decoded frames in presentation order.
+pub trait FrameSource: Send {
+    fn info(&self) -> StreamInfo;
+    /// Returns `Ok(None)` at end of stream.
+    fn next_frame(&mut self) -> Result<Option<Frame>>;
+}
+
+/// Writes a subject matte into a frame's alpha channel.
+///
+/// Implementations may keep temporal state (e.g. RVM's recurrent memory),
+/// so frames must be fed in order and `reset` called on seek.
+pub trait Matter: Send {
+    fn name(&self) -> &str;
+    fn process(&mut self, frame: &mut Frame) -> Result<()>;
+    fn reset(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_alpha_writes_fourth_channel_only() {
+        let mut f = Frame::new(2, 1, Duration::ZERO);
+        f.rgba = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        f.set_alpha(&[100, 200]);
+        assert_eq!(f.rgba, vec![1, 2, 3, 100, 5, 6, 7, 200]);
+    }
+
+    #[test]
+    fn frame_duration_from_fps() {
+        let info = StreamInfo { width: 1, height: 1, fps: 25.0 };
+        assert_eq!(info.frame_duration(), Duration::from_millis(40));
+    }
+}

@@ -1,0 +1,7 @@
+/target
+/models/*.onnx
+/models/trt-cache
+*.mp4
+*.mov
+*.mkv
+!/tests/fixtures/*

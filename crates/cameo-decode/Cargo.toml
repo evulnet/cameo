@@ -1,0 +1,10 @@
+[package]
+name = "cameo-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cameo-core.workspace = true
+log.workspace = true
