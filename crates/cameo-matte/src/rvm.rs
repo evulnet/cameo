@@ -76,7 +76,7 @@ pub struct Rvm {
     opts: RvmOptions,
     states: [State; 4],
     src: Vec<f32>,
-    alpha: Vec<u8>,
+    warmed_up: bool,
 }
 
 impl Rvm {
@@ -101,7 +101,7 @@ impl Rvm {
             opts,
             states: std::array::from_fn(|_| State::empty()),
             src: Vec::new(),
-            alpha: Vec::new(),
+            warmed_up: false,
         })
     }
 
@@ -167,7 +167,7 @@ impl Matter for Rvm {
         let n = t.frames.max(1);
         let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n as f64;
         Some(format!(
-            "  prepare {:.2} ms, inference {:.2} ms, finish {:.2} ms (averaged over {} frames incl. warm-up)",
+            "  prepare {:.2} ms, inference {:.2} ms, finish {:.2} ms (average of {} frames after warm-up)",
             ms(t.prepare),
             ms(t.inference),
             ms(t.finish),
@@ -185,10 +185,11 @@ impl Matter for Rvm {
         self.src.resize(plane * 3, 0.0);
         let (r, rest) = self.src.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
+        const SCALE: f32 = 1.0 / 255.0;
         for (i, px) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
-            r[i] = px[0] as f32 / 255.0;
-            g[i] = px[1] as f32 / 255.0;
-            b[i] = px[2] as f32 / 255.0;
+            r[i] = px[0] as f32 * SCALE;
+            g[i] = px[1] as f32 * SCALE;
+            b[i] = px[2] as f32 * SCALE;
         }
 
         let state = |s: &State| Tensor::from_array((s.shape.clone(), s.data.clone()));
@@ -214,24 +215,32 @@ impl Matter for Rvm {
         if pha.len() != plane {
             return Err(Error::Matte(format!("unexpected alpha size {} for {w}x{h}", pha.len())));
         }
-        self.alpha.clear();
-        self.alpha.extend(pha.iter().map(|a| (a.clamp(0.0, 1.0) * 255.0).round() as u8));
-
+        // `as u8` saturates (and maps NaN to 0), so no clamp is needed. Avoid
+        // f32::round here: it isn't inlined on every target and this runs per channel.
+        let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
+        let pixels = frame.rgba.as_chunks_mut::<4>().0;
         if self.opts.use_foreground {
             let (_, fgr) = outputs["fgr"].try_extract_tensor::<f32>().map_err(err)?;
-            let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            for (i, px) in frame.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                px[0] = to_u8(fgr[i]);
-                px[1] = to_u8(fgr[plane + i]);
-                px[2] = to_u8(fgr[2 * plane + i]);
+            let (fr, rest) = fgr.split_at(plane);
+            let (fg, fb) = rest.split_at(plane);
+            for (i, px) in pixels.iter_mut().enumerate() {
+                *px = [to_u8(fr[i]), to_u8(fg[i]), to_u8(fb[i]), to_u8(pha[i])];
+            }
+        } else {
+            for (px, a) in pixels.iter_mut().zip(pha) {
+                px[3] = to_u8(*a);
             }
         }
-        frame.set_alpha(&self.alpha);
+        drop(outputs);
         let t3 = Instant::now();
-        self.timings.frames += 1;
-        self.timings.prepare += t1 - t0;
-        self.timings.inference += t2 - t1;
-        self.timings.finish += t3 - t2;
+        // The first frame includes one-off setup, which would skew the averages.
+        if self.warmed_up {
+            self.timings.frames += 1;
+            self.timings.prepare += t1 - t0;
+            self.timings.inference += t2 - t1;
+            self.timings.finish += t3 - t2;
+        }
+        self.warmed_up = true;
         Ok(())
     }
 }
