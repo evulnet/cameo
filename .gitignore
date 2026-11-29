@@ -6,3 +6,5 @@
 *.mov
 *.mkv
 !/tests/fixtures/*
+/gpu-runtime/
+/target-*/

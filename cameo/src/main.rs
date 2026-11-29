@@ -168,10 +168,34 @@ fn open(input: &Input, looping: bool) -> anyhow::Result<(FfmpegSource, Box<dyn M
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    #[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
+    add_gpu_runtime_to_path();
     match Cli::parse().command {
         Command::Play(args) => play(args),
         Command::Bench(args) => bench(args),
         Command::Render(args) => render(args),
+    }
+}
+
+/// Puts the NVIDIA DLLs from scripts/fetch-gpu-runtime.ps1 on PATH, so the CUDA and
+/// TensorRT providers can load them. Looks in `$CAMEO_GPU_RUNTIME`, then `gpu-runtime`
+/// next to the executable, then in the current directory.
+#[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
+fn add_gpu_runtime_to_path() {
+    use std::path::PathBuf;
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("gpu-runtime")));
+    let candidates = [std::env::var_os("CAMEO_GPU_RUNTIME").map(PathBuf::from), exe_dir, Some("gpu-runtime".into())];
+    let Some(dir) = candidates.into_iter().flatten().find(|d| d.join("cudart64_13.dll").exists()) else {
+        log::debug!("no gpu-runtime folder found; relying on PATH for the NVIDIA DLLs");
+        return;
+    };
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    log::info!("using NVIDIA runtime from {}", dir.display());
+    let mut paths = vec![dir];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    if let Ok(path) = std::env::join_paths(paths) {
+        // SAFETY: called at the top of main, before any other threads exist.
+        unsafe { std::env::set_var("PATH", path) };
     }
 }
 

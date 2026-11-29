@@ -57,7 +57,10 @@ fn clip(w: u32, h: u32, n: usize) -> Vec<Frame> {
 
 fn run(path: &PathBuf, frames: &[Frame]) -> Vec<Frame> {
     let opts = RvmOptions { accelerator: Accelerator::Cpu, ..Default::default() };
-    let mut rvm = Rvm::load(path, opts).expect("load model");
+    process_all(&mut Rvm::load(path, opts).expect("load model"), frames)
+}
+
+fn process_all(rvm: &mut Rvm, frames: &[Frame]) -> Vec<Frame> {
     frames
         .iter()
         .map(|f| {
@@ -128,4 +131,33 @@ fn rejects_wrong_frame_size() {
     assert_eq!(rvm.fixed_size(), Some((1280, 720)));
     let mut f = Frame::new(640, 360, Duration::ZERO);
     assert!(rvm.process(&mut f).is_err());
+}
+
+/// CUDA keeps the recurrent state on the GPU (see rvm/cuda_io.rs); it must match the
+/// CPU over several frames, so the state really carries over, and again after a reset.
+/// Needs a working CUDA setup; skipped otherwise.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_device_state_matches_cpu() {
+    let Some(path) = model("rvm_mobilenetv3_1280x720_r0.4_fp32_rgba.onnx") else {
+        eprintln!("model missing; skipping");
+        return;
+    };
+    let mut cuda = match Rvm::load(&path, RvmOptions { accelerator: Accelerator::Cuda, ..Default::default() }) {
+        Ok(rvm) => rvm,
+        Err(e) => {
+            eprintln!("CUDA unavailable ({e}); skipping");
+            return;
+        }
+    };
+    let frames = clip(1280, 720, 6);
+    let reference = run(&path, &frames);
+    for pass in ["first pass", "after reset"] {
+        let out = process_all(&mut cuda, &frames);
+        let (max, mean) = alpha_diff(&reference, &out);
+        eprintln!("CUDA vs CPU, {pass}: alpha difference max {max}/255, mean {mean:.3}/255");
+        // GPU convolutions round differently, so allow a little more than fp32-vs-fp32 on the CPU.
+        assert!(max <= 8 && mean <= 0.2, "{pass}: CUDA alpha differs too much from CPU");
+        cuda.reset();
+    }
 }

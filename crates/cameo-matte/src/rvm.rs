@@ -19,6 +19,9 @@ use ort::ep::ExecutionProviderDispatch;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Tensor, TensorRef};
 
+#[cfg(feature = "cuda")]
+mod cuda_io;
+
 const STATE_INPUTS: [&str; 4] = ["r1i", "r2i", "r3i", "r4i"];
 const STATE_OUTPUTS: [&str; 4] = ["r1o", "r2o", "r3o", "r4o"];
 
@@ -92,6 +95,9 @@ pub struct RvmTimings {
 
 pub struct Rvm {
     pub timings: RvmTimings,
+    /// GPU-resident state for CUDA / TensorRT; declared first so it drops before the session.
+    #[cfg(feature = "cuda")]
+    cuda_io: Option<cuda_io::CudaIo>,
     // Sessions must not outlive their environment.
     session: Session,
     _env: Environment,
@@ -146,8 +152,30 @@ impl Rvm {
             Some((w, h)) => log::info!("loaded RVM model {} (fixed {w}x{h}, {io:?} I/O)", model.display()),
             None => log::info!("loaded RVM model {} (any size)", model.display()),
         }
+        #[cfg(feature = "cuda")]
+        let cuda_io = match (fixed_size, &static_state_shapes) {
+            (Some(size), [Some(a), Some(b), Some(c), Some(d)])
+                if io == Io::Rgba
+                    && matches!(opts.accelerator, Accelerator::Cuda | Accelerator::TensorRt)
+                    && std::env::var_os("CAMEO_HOST_STATES").is_none() =>
+            {
+                match cuda_io::CudaIo::new(&session, size, &[a.clone(), b.clone(), c.clone(), d.clone()]) {
+                    Ok(cuda_io) => {
+                        log::info!("keeping recurrent state on the GPU");
+                        Some(cuda_io)
+                    }
+                    Err(e) => {
+                        log::warn!("couldn't set up GPU-resident state, copying it through the host: {e}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         Ok(Self {
             timings: RvmTimings::default(),
+            #[cfg(feature = "cuda")]
+            cuda_io,
             session,
             _env: env,
             opts,
@@ -236,6 +264,12 @@ impl Matter for Rvm {
     }
 
     fn reset(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda_io) = &mut self.cuda_io
+            && let Err(e) = cuda_io.reset()
+        {
+            log::warn!("failed to reset GPU state: {e}");
+        }
         self.states = std::array::from_fn(|i| State::initial(self.static_state_shapes[i].as_deref()));
     }
 
@@ -263,6 +297,16 @@ impl Matter for Rvm {
         let err = |e: ort::Error| Error::Matte(e.to_string());
 
         let t0 = Instant::now();
+        #[cfg(feature = "cuda")]
+        if let Some(cuda_io) = &mut self.cuda_io {
+            cuda_io.prepare(&frame.rgba).map_err(err)?;
+            let t1 = Instant::now();
+            cuda_io.run(&mut self.session).map_err(err)?;
+            let t2 = Instant::now();
+            frame.rgba.copy_from_slice(cuda_io.output());
+            self.record(t0, t1, t2);
+            return Ok(());
+        }
         if self.io == Io::Planar {
             // RGBA8 interleaved -> RGB f32 planar (NCHW), 0..1.
             const SCALE: f32 = 1.0 / 255.0;
@@ -342,6 +386,14 @@ impl Matter for Rvm {
             }
         }
         drop(outputs);
+        self.record(t0, t1, t2);
+        Ok(())
+    }
+}
+
+impl Rvm {
+    /// Adds one frame's stage times (start, inputs ready, inference done; finish is now).
+    fn record(&mut self, t0: Instant, t1: Instant, t2: Instant) {
         let t3 = Instant::now();
         // The first frame includes one-off setup, which would skew the averages.
         if self.warmed_up {
@@ -351,6 +403,5 @@ impl Matter for Rvm {
             self.timings.finish += t3 - t2;
         }
         self.warmed_up = true;
-        Ok(())
     }
 }
