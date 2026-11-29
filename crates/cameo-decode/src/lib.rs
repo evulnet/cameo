@@ -14,7 +14,11 @@ use cameo_core::{Error, Frame, FrameSource, Result, StreamInfo};
 #[derive(Debug, Clone, Default)]
 pub struct DecodeOptions {
     /// Scale to this width (height keeps aspect ratio, rounded to even).
+    /// Ignored if `size` is set.
     pub width: Option<u32>,
+    /// Produce frames of exactly this size (width, height). The video is scaled to
+    /// fit and centred, with black bars filling the rest.
+    pub size: Option<(u32, u32)>,
     /// Restart from the beginning at end of stream.
     pub looping: bool,
     /// Path to the ffmpeg binary directory; defaults to looking up `PATH`.
@@ -36,12 +40,13 @@ impl FfmpegSource {
     pub fn open(path: impl AsRef<Path>, opts: DecodeOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let probed = probe(&path, &opts)?;
-        let info = match opts.width {
-            Some(w) => {
+        let info = match (opts.size, opts.width) {
+            (Some((width, height)), _) => StreamInfo { width, height, fps: probed.fps },
+            (None, Some(w)) => {
                 let h = ((probed.height as f64 * w as f64 / probed.width as f64) / 2.0).round() as u32 * 2;
                 StreamInfo { width: w, height: h.max(2), fps: probed.fps }
             }
-            None => probed,
+            (None, None) => probed,
         };
         let (child, reader) = spawn(&path, &opts, &info)?;
         log::info!("decoding {} as {}x{} @ {:.3} fps", path.display(), info.width, info.height, info.fps);
@@ -162,7 +167,14 @@ fn parse_rate(s: &str) -> Option<f64> {
 fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo) -> Result<(Child, BufReader<ChildStdout>)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]).arg(path);
-    cmd.args(["-an", "-sn", "-vf", &format!("scale={}:{}:flags=bicubic", info.width, info.height)]);
+    let (w, h) = (info.width, info.height);
+    let filter = match opts.size {
+        Some(_) => format!(
+            "scale={w}:{h}:flags=bicubic:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+        ),
+        None => format!("scale={w}:{h}:flags=bicubic"),
+    };
+    cmd.args(["-an", "-sn", "-vf", &filter]);
     cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
     let mut child = cmd
         .stdout(Stdio::piped())

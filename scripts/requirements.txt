@@ -1,0 +1,6 @@
+# For scripts/prepare_model.py
+numpy>=2
+onnx>=1.17
+onnxruntime>=1.20
+onnxslim>=0.1.50
+onnxconverter-common>=1.14

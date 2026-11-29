@@ -82,6 +82,11 @@ pub trait Matter: Send {
     fn name(&self) -> &str;
     fn process(&mut self, frame: &mut Frame) -> Result<()>;
     fn reset(&mut self) {}
+    /// If set, frames must be exactly this size (width, height), e.g. for
+    /// models specialized to one resolution.
+    fn fixed_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// Optional per-stage timing breakdown, for `cameo bench`.
     fn timing_report(&self) -> Option<String> {
         None

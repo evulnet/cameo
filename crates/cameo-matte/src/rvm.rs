@@ -1,22 +1,31 @@
 //! Robust Video Matting (https://github.com/PeterL1n/RobustVideoMatting) via ONNX Runtime.
 //!
-//! Expects the fp32 ONNX export (`rvm_mobilenetv3_fp32.onnx` or `rvm_resnet50_fp32.onnx`).
-//! Inputs: src [1,3,H,W], r1i..r4i recurrent state, downsample_ratio [1].
-//! Outputs: fgr [1,3,H,W], pha [1,1,H,W], r1o..r4o.
+//! Works with two kinds of model, detected from the model's inputs:
+//!
+//! * The released dynamic models (`rvm_mobilenetv3_fp32.onnx`): any resolution.
+//!   Inputs `src` f32 [1,3,H,W], `r1i`..`r4i`, `downsample_ratio`; outputs `fgr`, `pha`, `r1o`..`r4o`.
+//! * Models specialized by `scripts/prepare_model.py`: one fixed resolution and ratio,
+//!   which accelerators run much faster. With `--rgba-io` they take `rgba` u8 [1,H,W,4]
+//!   and return `rgba_out` u8 [1,H,W,4], so no per-pixel work happens on the CPU.
 
+use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use cameo_core::{Error, Frame, Matter, Result};
 use ort::environment::Environment;
 use ort::ep::ExecutionProviderDispatch;
-use ort::session::Session;
+use ort::session::{Session, SessionInputValue};
 use ort::value::{Tensor, TensorRef};
 
-/// Which ONNX Runtime execution provider to try first. Falls back to CPU if unavailable.
+const STATE_INPUTS: [&str; 4] = ["r1i", "r2i", "r3i", "r4i"];
+const STATE_OUTPUTS: [&str; 4] = ["r1o", "r2o", "r3o", "r4o"];
+
+/// Which ONNX Runtime execution provider to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Accelerator {
-    /// Best available for this build and platform.
+    /// Best available for this build, falling back to CPU.
     #[default]
     Auto,
     Cpu,
@@ -29,11 +38,12 @@ pub enum Accelerator {
 #[derive(Debug, Clone)]
 pub struct RvmOptions {
     pub accelerator: Accelerator,
-    /// RVM's internal downsampling. `None` picks one from the frame size
-    /// (roughly 0.25 at 1080p, 0.4 at 720p), which suits portrait shots.
+    /// RVM's internal downsampling, for dynamic models. `None` picks one from the
+    /// frame size (roughly 0.25 at 1080p, 0.4 at 720p), which suits portrait shots.
+    /// Specialized models have the ratio baked in.
     pub downsample_ratio: Option<f32>,
     /// Use RVM's predicted foreground colours, not the source pixels.
-    /// Removes background colour spill around hair and edges.
+    /// Removes background colour spill around hair and edges. RGBA models always do this.
     pub use_foreground: bool,
 }
 
@@ -43,16 +53,28 @@ impl Default for RvmOptions {
     }
 }
 
+/// How frames go in and out of the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Io {
+    /// f32 planar `src` in, `fgr` + `pha` out; converted on the CPU.
+    Planar,
+    /// u8 interleaved `rgba` in, `rgba_out` out; converted inside the model.
+    Rgba,
+}
+
 /// Recurrent state tensor, copied out of one run and fed into the next.
-#[derive(Clone)]
 struct State {
     shape: Vec<i64>,
     data: Vec<f32>,
 }
 
 impl State {
-    fn empty() -> Self {
-        Self { shape: vec![1, 1, 1, 1], data: vec![0.0] }
+    /// Zeros of the model's declared shape if it's static, else RVM's 1x1 "no state yet".
+    fn initial(shape: Option<&[i64]>) -> Self {
+        match shape {
+            Some(s) => Self { shape: s.to_vec(), data: vec![0.0; s.iter().product::<i64>() as usize] },
+            None => Self { shape: vec![1, 1, 1, 1], data: vec![0.0] },
+        }
     }
 }
 
@@ -60,7 +82,7 @@ impl State {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RvmTimings {
     pub frames: u32,
-    /// RGBA -> planar float conversion.
+    /// Converting the frame into the model's input.
     pub prepare: Duration,
     /// `Session::run`, including any device transfers ONNX Runtime does.
     pub inference: Duration,
@@ -74,6 +96,11 @@ pub struct Rvm {
     session: Session,
     _env: Environment,
     opts: RvmOptions,
+    io: Io,
+    /// Set for specialized models: the only frame size they accept.
+    fixed_size: Option<(u32, u32)>,
+    has_ratio_input: bool,
+    static_state_shapes: [Option<Vec<i64>>; 4],
     states: [State; 4],
     src: Vec<f32>,
     warmed_up: bool,
@@ -86,20 +113,49 @@ impl Rvm {
             return Err(Error::Matte(format!("model not found at {} (run scripts/fetch-models.sh)", model.display())));
         }
         let fail = |e: String| Error::Matte(format!("failed to load {}: {e}", model.display()));
-        let env = ort::init().with_name("cameo").build().map_err(|e| fail(e.to_string()))?;
+        let env = environment().map_err(|e| fail(e.to_string()))?;
         let session = Session::builder(&env)
             .map_err(|e| fail(e.to_string()))?
             .with_execution_providers(providers(opts.accelerator, model))
             .map_err(|e| fail(e.to_string()))?
             .commit_from_file(model)
             .map_err(|e| fail(e.to_string()))?;
-        log::info!("loaded RVM model {}", model.display());
+
+        let input_shape = |name: &str| -> Option<Vec<i64>> {
+            let input = session.inputs().iter().find(|i| i.name() == name)?;
+            let shape: Vec<i64> = input.dtype().tensor_shape()?.iter().copied().collect();
+            shape.iter().all(|d| *d > 0).then_some(shape)
+        };
+        let has_input = |name: &str| session.inputs().iter().any(|i| i.name() == name);
+        let (io, fixed_size) = if has_input("rgba") {
+            let s = input_shape("rgba").ok_or_else(|| fail("`rgba` input must have a fixed shape".into()))?;
+            (Io::Rgba, Some((s[2] as u32, s[1] as u32)))
+        } else if has_input("src") {
+            (Io::Planar, input_shape("src").map(|s| (s[3] as u32, s[2] as u32)))
+        } else {
+            return Err(fail("not an RVM model: no `src` or `rgba` input".into()));
+        };
+        let has_ratio_input = has_input("downsample_ratio");
+        if !has_ratio_input && opts.downsample_ratio.is_some() {
+            log::warn!("this model has a fixed downsample ratio; ignoring the requested one");
+        }
+        let static_state_shapes = STATE_INPUTS.map(input_shape);
+        let states = std::array::from_fn(|i| State::initial(static_state_shapes[i].as_deref()));
+
+        match fixed_size {
+            Some((w, h)) => log::info!("loaded RVM model {} (fixed {w}x{h}, {io:?} I/O)", model.display()),
+            None => log::info!("loaded RVM model {} (any size)", model.display()),
+        }
         Ok(Self {
             timings: RvmTimings::default(),
             session,
             _env: env,
             opts,
-            states: std::array::from_fn(|_| State::empty()),
+            io,
+            fixed_size,
+            has_ratio_input,
+            static_state_shapes,
+            states,
             src: Vec::new(),
             warmed_up: false,
         })
@@ -110,46 +166,63 @@ impl Rvm {
     }
 }
 
+/// ONNX Runtime allows one environment per process; share it between models.
+fn environment() -> ort::Result<Environment> {
+    static ENV: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = &*env {
+        return Ok(env.clone());
+    }
+    let created = ort::init().with_name("cameo").build()?;
+    *env = Some(created.clone());
+    Ok(created)
+}
+
 #[allow(unused_variables)]
 fn providers(acc: Accelerator, model: &Path) -> Vec<ExecutionProviderDispatch> {
     #[allow(unused_imports)]
     use ort::ep::*;
     #[allow(unused_mut)]
     let mut list: Vec<ExecutionProviderDispatch> = Vec::new();
+    // An explicitly requested accelerator that fails to load is an error, not a silent CPU fallback.
+    #[allow(unused)]
+    let strict = |ep: ExecutionProviderDispatch| if acc == Accelerator::Auto { ep } else { ep.error_on_failure() };
+    #[allow(unused)]
     let want = |a: Accelerator| acc == a || acc == Accelerator::Auto;
+    #[allow(unused)]
+    let cache_dir = |name: &str| model.parent().unwrap_or(Path::new(".")).join(name);
     #[cfg(feature = "tensorrt")]
     if want(Accelerator::TensorRt) {
         // Building a TensorRT engine takes a while; cache it next to the model.
-        let cache = model.parent().unwrap_or(Path::new(".")).join("trt-cache");
-        list.push(
+        list.push(strict(
             TensorRT::default()
                 .with_fp16(true)
                 .with_engine_cache(true)
-                .with_engine_cache_path(cache.display())
+                .with_engine_cache_path(cache_dir("trt-cache").display())
                 .with_timing_cache(true)
+                .with_timing_cache_path(cache_dir("trt-cache").display())
                 .build(),
-        );
+        ));
     }
+    // TensorRT hands any parts it can't run to CUDA, so register both.
     #[cfg(feature = "cuda")]
-    if want(Accelerator::Cuda) {
-        list.push(CUDA::default().build());
+    if want(Accelerator::Cuda) || acc == Accelerator::TensorRt {
+        list.push(strict(CUDA::default().build()));
     }
     #[cfg(feature = "directml")]
     if want(Accelerator::DirectMl) {
-        list.push(DirectML::default().build());
+        list.push(strict(DirectML::default().build()));
     }
     #[cfg(feature = "coreml")]
     if want(Accelerator::CoreMl) {
-        let cache = model.parent().unwrap_or(Path::new(".")).join("coreml-cache");
-        list.push(
+        list.push(strict(
             CoreML::default()
                 .with_model_format(coreml::ModelFormat::MLProgram)
                 .with_compute_units(coreml::ComputeUnits::All)
-                .with_model_cache_dir(cache.display())
+                .with_model_cache_dir(cache_dir("coreml-cache").display())
                 .build(),
-        );
+        ));
     }
-    let _ = want;
     list
 }
 
@@ -158,8 +231,12 @@ impl Matter for Rvm {
         "rvm"
     }
 
+    fn fixed_size(&self) -> Option<(u32, u32)> {
+        self.fixed_size
+    }
+
     fn reset(&mut self) {
-        self.states = std::array::from_fn(|_| State::empty());
+        self.states = std::array::from_fn(|i| State::initial(self.static_state_shapes[i].as_deref()));
     }
 
     fn timing_report(&self) -> Option<String> {
@@ -177,58 +254,91 @@ impl Matter for Rvm {
 
     fn process(&mut self, frame: &mut Frame) -> Result<()> {
         let (w, h) = (frame.width as usize, frame.height as usize);
+        if let Some((fw, fh)) = self.fixed_size
+            && (fw, fh) != (frame.width, frame.height)
+        {
+            return Err(Error::Matte(format!("this model only accepts {fw}x{fh} frames, got {w}x{h}")));
+        }
         let plane = w * h;
         let err = |e: ort::Error| Error::Matte(e.to_string());
 
         let t0 = Instant::now();
-        // RGBA8 interleaved -> RGB f32 planar (NCHW), 0..1.
-        self.src.resize(plane * 3, 0.0);
-        let (r, rest) = self.src.split_at_mut(plane);
-        let (g, b) = rest.split_at_mut(plane);
-        const SCALE: f32 = 1.0 / 255.0;
-        for (i, px) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
-            r[i] = px[0] as f32 * SCALE;
-            g[i] = px[1] as f32 * SCALE;
-            b[i] = px[2] as f32 * SCALE;
+        if self.io == Io::Planar {
+            // RGBA8 interleaved -> RGB f32 planar (NCHW), 0..1.
+            const SCALE: f32 = 1.0 / 255.0;
+            self.src.resize(plane * 3, 0.0);
+            let (r, rest) = self.src.split_at_mut(plane);
+            let (g, b) = rest.split_at_mut(plane);
+            for (i, px) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+                r[i] = px[0] as f32 * SCALE;
+                g[i] = px[1] as f32 * SCALE;
+                b[i] = px[2] as f32 * SCALE;
+            }
         }
 
-        let state = |s: &State| Tensor::from_array((s.shape.clone(), s.data.clone()));
-        let ratio = self.ratio(frame.width, frame.height);
-        let inputs = ort::inputs![
-            "src" => TensorRef::from_array_view(([1usize, 3, h, w], self.src.as_slice())).map_err(err)?,
-            "r1i" => state(&self.states[0]).map_err(err)?,
-            "r2i" => state(&self.states[1]).map_err(err)?,
-            "r3i" => state(&self.states[2]).map_err(err)?,
-            "r4i" => state(&self.states[3]).map_err(err)?,
-            "downsample_ratio" => Tensor::from_array(([1usize], vec![ratio])).map_err(err)?,
-        ];
+        let mut inputs: Vec<(Cow<str>, SessionInputValue)> = Vec::with_capacity(6);
+        match self.io {
+            Io::Rgba => inputs.push((
+                "rgba".into(),
+                TensorRef::from_array_view(([1usize, h, w, 4], frame.rgba.as_slice())).map_err(err)?.into(),
+            )),
+            Io::Planar => inputs.push((
+                "src".into(),
+                TensorRef::from_array_view(([1usize, 3, h, w], self.src.as_slice())).map_err(err)?.into(),
+            )),
+        }
+        for (name, state) in STATE_INPUTS.iter().zip(&self.states) {
+            let value = TensorRef::from_array_view((state.shape.clone(), state.data.as_slice())).map_err(err)?;
+            inputs.push(((*name).into(), value.into()));
+        }
+        if self.has_ratio_input {
+            let ratio = self.ratio(frame.width, frame.height);
+            inputs.push(("downsample_ratio".into(), Tensor::from_array(([1usize], vec![ratio])).map_err(err)?.into()));
+        }
         let t1 = Instant::now();
         let outputs = self.session.run(inputs).map_err(err)?;
         let t2 = Instant::now();
 
-        for (i, name) in ["r1o", "r2o", "r3o", "r4o"].iter().enumerate() {
+        for (name, state) in STATE_OUTPUTS.iter().zip(&mut self.states) {
             let (shape, data) = outputs[*name].try_extract_tensor::<f32>().map_err(err)?;
-            self.states[i] = State { shape: shape.to_vec(), data: data.to_vec() };
+            if state.data.len() == data.len() {
+                state.data.copy_from_slice(data);
+            } else {
+                state.data = data.to_vec();
+            }
+            state.shape.clear();
+            state.shape.extend_from_slice(shape);
         }
 
-        let (_, pha) = outputs["pha"].try_extract_tensor::<f32>().map_err(err)?;
-        if pha.len() != plane {
-            return Err(Error::Matte(format!("unexpected alpha size {} for {w}x{h}", pha.len())));
-        }
-        // `as u8` saturates (and maps NaN to 0), so no clamp is needed. Avoid
-        // f32::round here: it isn't inlined on every target and this runs per channel.
-        let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
-        let pixels = frame.rgba.as_chunks_mut::<4>().0;
-        if self.opts.use_foreground {
-            let (_, fgr) = outputs["fgr"].try_extract_tensor::<f32>().map_err(err)?;
-            let (fr, rest) = fgr.split_at(plane);
-            let (fg, fb) = rest.split_at(plane);
-            for (i, px) in pixels.iter_mut().enumerate() {
-                *px = [to_u8(fr[i]), to_u8(fg[i]), to_u8(fb[i]), to_u8(pha[i])];
+        match self.io {
+            Io::Rgba => {
+                let (_, out) = outputs["rgba_out"].try_extract_tensor::<u8>().map_err(err)?;
+                if out.len() != frame.rgba.len() {
+                    return Err(Error::Matte(format!("unexpected output size {} for {w}x{h}", out.len())));
+                }
+                frame.rgba.copy_from_slice(out);
             }
-        } else {
-            for (px, a) in pixels.iter_mut().zip(pha) {
-                px[3] = to_u8(*a);
+            Io::Planar => {
+                let (_, pha) = outputs["pha"].try_extract_tensor::<f32>().map_err(err)?;
+                if pha.len() != plane {
+                    return Err(Error::Matte(format!("unexpected alpha size {} for {w}x{h}", pha.len())));
+                }
+                // `as u8` saturates (and maps NaN to 0), so no clamp is needed. Avoid
+                // f32::round here: it isn't inlined on every target and this runs per channel.
+                let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
+                let pixels = frame.rgba.as_chunks_mut::<4>().0;
+                if self.opts.use_foreground {
+                    let (_, fgr) = outputs["fgr"].try_extract_tensor::<f32>().map_err(err)?;
+                    let (fr, rest) = fgr.split_at(plane);
+                    let (fg, fb) = rest.split_at(plane);
+                    for (i, px) in pixels.iter_mut().enumerate() {
+                        *px = [to_u8(fr[i]), to_u8(fg[i]), to_u8(fb[i]), to_u8(pha[i])];
+                    }
+                } else {
+                    for (px, a) in pixels.iter_mut().zip(pha) {
+                        px[3] = to_u8(*a);
+                    }
+                }
             }
         }
         drop(outputs);
