@@ -247,6 +247,9 @@ fn bench(args: BenchArgs) -> anyhow::Result<()> {
     println!("first frame (warm-up): {:.1} ms", warmup.unwrap_or_default().as_secs_f64() * 1000.0);
     println!("decode: {:.2} ms/frame", ms(decode));
     println!("matte:  {:.2} ms/frame", ms(matte));
+    if let Some(report) = matter.timing_report() {
+        println!("{report}");
+    }
     println!(
         "total:  {:.1} fps ({})",
         1000.0 / (ms(decode) + ms(matte)),

@@ -82,6 +82,10 @@ pub trait Matter: Send {
     fn name(&self) -> &str;
     fn process(&mut self, frame: &mut Frame) -> Result<()>;
     fn reset(&mut self) {}
+    /// Optional per-stage timing breakdown, for `cameo bench`.
+    fn timing_report(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

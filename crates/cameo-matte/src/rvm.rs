@@ -5,6 +5,7 @@
 //! Outputs: fgr [1,3,H,W], pha [1,1,H,W], r1o..r4o.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use cameo_core::{Error, Frame, Matter, Result};
 use ort::environment::Environment;
@@ -55,7 +56,20 @@ impl State {
     }
 }
 
+/// Cumulative time spent in each stage of [`Rvm::process`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RvmTimings {
+    pub frames: u32,
+    /// RGBA -> planar float conversion.
+    pub prepare: Duration,
+    /// `Session::run`, including any device transfers ONNX Runtime does.
+    pub inference: Duration,
+    /// Copying outputs back into the frame.
+    pub finish: Duration,
+}
+
 pub struct Rvm {
+    pub timings: RvmTimings,
     // Sessions must not outlive their environment.
     session: Session,
     _env: Environment,
@@ -81,6 +95,7 @@ impl Rvm {
             .map_err(|e| fail(e.to_string()))?;
         log::info!("loaded RVM model {}", model.display());
         Ok(Self {
+            timings: RvmTimings::default(),
             session,
             _env: env,
             opts,
@@ -147,11 +162,25 @@ impl Matter for Rvm {
         self.states = std::array::from_fn(|_| State::empty());
     }
 
+    fn timing_report(&self) -> Option<String> {
+        let t = self.timings;
+        let n = t.frames.max(1);
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n as f64;
+        Some(format!(
+            "  prepare {:.2} ms, inference {:.2} ms, finish {:.2} ms (averaged over {} frames incl. warm-up)",
+            ms(t.prepare),
+            ms(t.inference),
+            ms(t.finish),
+            t.frames
+        ))
+    }
+
     fn process(&mut self, frame: &mut Frame) -> Result<()> {
         let (w, h) = (frame.width as usize, frame.height as usize);
         let plane = w * h;
         let err = |e: ort::Error| Error::Matte(e.to_string());
 
+        let t0 = Instant::now();
         // RGBA8 interleaved -> RGB f32 planar (NCHW), 0..1.
         self.src.resize(plane * 3, 0.0);
         let (r, rest) = self.src.split_at_mut(plane);
@@ -172,7 +201,9 @@ impl Matter for Rvm {
             "r4i" => state(&self.states[3]).map_err(err)?,
             "downsample_ratio" => Tensor::from_array(([1usize], vec![ratio])).map_err(err)?,
         ];
+        let t1 = Instant::now();
         let outputs = self.session.run(inputs).map_err(err)?;
+        let t2 = Instant::now();
 
         for (i, name) in ["r1o", "r2o", "r3o", "r4o"].iter().enumerate() {
             let (shape, data) = outputs[*name].try_extract_tensor::<f32>().map_err(err)?;
@@ -196,6 +227,11 @@ impl Matter for Rvm {
             }
         }
         frame.set_alpha(&self.alpha);
+        let t3 = Instant::now();
+        self.timings.frames += 1;
+        self.timings.prepare += t1 - t0;
+        self.timings.inference += t2 - t1;
+        self.timings.finish += t3 - t2;
         Ok(())
     }
 }
