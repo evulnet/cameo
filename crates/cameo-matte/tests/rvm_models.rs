@@ -73,7 +73,9 @@ fn alpha_diff(a: &[Frame], b: &[Frame]) -> (u8, f64) {
     let diffs: Vec<u8> = a
         .iter()
         .zip(b)
-        .flat_map(|(fa, fb)| fa.rgba.chunks_exact(4).zip(fb.rgba.chunks_exact(4)).map(|(pa, pb)| pa[3].abs_diff(pb[3])))
+        .flat_map(|(fa, fb)| {
+            fa.rgba.as_chunks::<4>().0.iter().zip(fb.rgba.chunks_exact(4)).map(|(pa, pb)| pa[3].abs_diff(pb[3]))
+        })
         .collect();
     let mean = diffs.iter().map(|d| *d as f64).sum::<f64>() / diffs.len() as f64;
     (*diffs.iter().max().unwrap(), mean)
@@ -87,7 +89,7 @@ fn specialized_models_match_dynamic() {
     };
     let frames = clip(1280, 720, 3);
     let reference = run(&dynamic, &frames);
-    let alphas: Vec<u8> = reference.iter().flat_map(|f| f.rgba.chunks_exact(4).map(|p| p[3])).collect();
+    let alphas: Vec<u8> = reference.iter().flat_map(|f| f.rgba.as_chunks::<4>().0.iter().map(|p| p[3])).collect();
     let partial = alphas.iter().filter(|a| (5..250).contains(*a)).count() as f64 / alphas.len() as f64;
     let (lo, hi) = (alphas.iter().min().unwrap(), alphas.iter().max().unwrap());
     let opaque = alphas.iter().filter(|a| **a > 128).count() as f64 / alphas.len() as f64;
