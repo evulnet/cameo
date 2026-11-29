@@ -20,9 +20,11 @@ log = "0.4"
 env_logger = "0.11"
 clap = { version = "4", features = ["derive"] }
 pollster = "1"
+# Forwards tracing events (used by ort) to the `log` crate, so env_logger shows them.
+tracing = { version = "0.1", default-features = false, features = ["std", "log"] }
 winit = "0.30"
 wgpu = "30"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
 
 [profile.dev.package."*"]
 opt-level = 2

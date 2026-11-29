@@ -125,7 +125,14 @@ fn providers(acc: Accelerator, model: &Path) -> Vec<ExecutionProviderDispatch> {
     }
     #[cfg(feature = "coreml")]
     if want(Accelerator::CoreMl) {
-        list.push(CoreML::default().build());
+        let cache = model.parent().unwrap_or(Path::new(".")).join("coreml-cache");
+        list.push(
+            CoreML::default()
+                .with_model_format(coreml::ModelFormat::MLProgram)
+                .with_compute_units(coreml::ComputeUnits::All)
+                .with_model_cache_dir(cache.display())
+                .build(),
+        );
     }
     let _ = want;
     list

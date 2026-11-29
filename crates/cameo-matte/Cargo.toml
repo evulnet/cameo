@@ -8,7 +8,7 @@ repository.workspace = true
 [features]
 default = ["onnx"]
 # ONNX Runtime based models (RVM). Downloads prebuilt ONNX Runtime at build time.
-onnx = ["dep:ort"]
+onnx = ["dep:ort", "dep:tracing"]
 # Optional ONNX Runtime execution providers.
 cuda = ["onnx", "ort/cuda"]
 tensorrt = ["onnx", "ort/tensorrt"]
@@ -19,3 +19,4 @@ directml = ["onnx", "ort/directml"]
 cameo-core.workspace = true
 log.workspace = true
 ort = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }

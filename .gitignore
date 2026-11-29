@@ -1,6 +1,7 @@
 /target
 /models/*.onnx
 /models/trt-cache
+/models/coreml-cache
 *.mp4
 *.mov
 *.mkv
