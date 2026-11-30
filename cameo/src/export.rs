@@ -12,6 +12,22 @@ use cameo_core::{Frame, StreamInfo};
 pub struct Sink {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// The frame being written, with its see-through parts cleared.
+    buf: Vec<u8>,
+}
+
+/// Alpha below this is taken as none: the matte's faint noise over the background.
+const CLEAR_BELOW: u8 = 4;
+
+/// Makes the (nearly) see-through parts of straight-alpha RGBA black and fully see-through.
+/// Their colour is still the background's, which players that ignore alpha (most of them)
+/// would show: this way they show the subject on black. It compresses better too.
+fn clear_background(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] < CLEAR_BELOW {
+            *px = [0; 4];
+        }
+    }
 }
 
 impl Sink {
@@ -43,12 +59,15 @@ impl Sink {
         cmd.args(codec).args(audio.unwrap_or_default()).arg(&target);
         let mut child = cmd.stdin(Stdio::piped()).spawn().context("failed to run ffmpeg (is it installed?)")?;
         let stdin = child.stdin.take();
-        Ok(Self { child, stdin })
+        Ok(Self { child, stdin, buf: Vec::new() })
     }
 
     pub fn write(&mut self, frame: &Frame) -> anyhow::Result<()> {
         let stdin = self.stdin.as_mut().expect("sink already finished");
-        stdin.write_all(&frame.rgba).context("ffmpeg stopped accepting frames")
+        self.buf.clear();
+        self.buf.extend_from_slice(&frame.rgba);
+        clear_background(&mut self.buf);
+        stdin.write_all(&self.buf).context("ffmpeg stopped accepting frames")
     }
 
     pub fn finish(mut self) -> anyhow::Result<()> {
@@ -87,6 +106,13 @@ fn audio_args(ext: &str, codec: &str) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clears_the_background_only() {
+        let mut px = [9, 9, 9, 0, 9, 9, 9, 3, 9, 9, 9, 4, 9, 9, 9, 255];
+        clear_background(&mut px);
+        assert_eq!(px, [0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 4, 9, 9, 9, 255]);
+    }
 
     #[test]
     fn copies_audio_the_container_takes() {
