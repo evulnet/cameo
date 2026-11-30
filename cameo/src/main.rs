@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use cameo_core::{FrameSource, Matter, StreamInfo};
 use cameo_decode::{DecodeOptions, FfmpegSource};
-use cameo_overlay::{Overlay, OverlayOptions};
+use cameo_overlay::{Overlay, OverlayOptions, Stand};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 mod buffered;
@@ -106,7 +106,12 @@ struct PlayArgs {
     /// Window size relative to the video.
     #[arg(long, default_value_t = 1.0)]
     scale: f64,
-    /// Window position as X,Y in pixels (default: the subject stands on the taskbar).
+    /// Where along the taskbar the subject stands: "start" (over the Start button),
+    /// "left" or "right" (the whole video against that edge of the screen, so a subject
+    /// that walks around stays on screen), "center", or a percentage across the screen.
+    #[arg(long, default_value = "start", value_parser = clap::value_parser!(Stand))]
+    stand: Stand,
+    /// Window position as X,Y in pixels, instead of standing the subject on the taskbar.
     #[arg(long, value_parser = parse_pos)]
     pos: Option<(i32, i32)>,
     /// Overall opacity, 0 to 1.
@@ -324,6 +329,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         position: args.pos,
         opacity: args.opacity,
         hotkey: Some(args.hotkey).filter(|h| !h.eq_ignore_ascii_case("none")),
+        stand: args.stand,
     };
     log::info!(
         "click the subject (or press the hotkey) for controls: Space pause, Left/Right seek 5 s \

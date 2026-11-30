@@ -26,7 +26,10 @@ cargo run --release -- play my-video.mp4 --loop
 ```
 
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
-at the bottom middle of the screen; `--position X,Y` puts it somewhere else). Clicks on the
+at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
+`right` put the whole video against that edge, so a subject that walks around stays on
+screen; `center` or a percentage like `30%` centre the subject there. `--pos X,Y` places the
+window anywhere. Clicks on the
 transparent parts of the overlay go to the windows underneath. Click the subject (or press
 **Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and these controls work. A
 seek bar appears over its head while it's paused, seeking or buffering.

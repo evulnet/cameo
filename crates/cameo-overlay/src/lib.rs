@@ -39,11 +39,54 @@ pub struct OverlayOptions {
     pub opacity: f32,
     /// Global hotkey that toggles focus, e.g. "ctrl+alt+KeyC"; `None` for none.
     pub hotkey: Option<String>,
+    /// Where along the taskbar the subject stands, without a `position`.
+    pub stand: Stand,
+}
+
+/// Where along the taskbar (or the bottom of the screen) the subject stands.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Stand {
+    /// Over the Start button.
+    #[default]
+    Start,
+    /// The whole video against the left edge of the screen, so a subject that moves
+    /// around stays on screen.
+    Left,
+    /// The whole video against the right edge.
+    Right,
+    /// The subject centred this far across the screen, 0..1 (0.5 is the middle).
+    At(f64),
+}
+
+impl std::str::FromStr for Stand {
+    type Err = String;
+
+    /// "start", "left", "center" (or "centre"), "right", or a percentage like "30%".
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim().to_ascii_lowercase();
+        Ok(match s.as_str() {
+            "start" => Self::Start,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "center" | "centre" | "middle" => Self::At(0.5),
+            _ => {
+                let pct: f64 = s
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("expected start, left, center, right or a percentage, got {s:?}"))?;
+                if !(0.0..=100.0).contains(&pct) {
+                    return Err(format!("{pct}% is off the screen"));
+                }
+                Self::At(pct / 100.0)
+            }
+        })
+    }
 }
 
 impl Default for OverlayOptions {
     fn default() -> Self {
-        Self { click_through: true, scale: 1.0, position: None, opacity: 1.0, hotkey: None }
+        Self { click_through: true, scale: 1.0, position: None, opacity: 1.0, hotkey: None, stand: Stand::Start }
     }
 }
 
@@ -272,7 +315,20 @@ impl App {
         log::debug!("standing the subject on {spot:?}");
         self.spot = Some(spot);
         let (w, h) = (size.width as i32, size.height as i32);
-        Some(PhysicalPosition::new((spot.x - w / 2).clamp(spot.left, (spot.right - w).max(spot.left)), spot.floor - h))
+        // Until the subject's position in the frame is known, guess it's in the middle.
+        Some(PhysicalPosition::new(self.window_x(spot, w, [w / 2, w / 2], 0), spot.floor - h))
+    }
+
+    /// The window's x for the subject (left and right edges in window pixels) to stand
+    /// where asked, keeping it `margin` inside the screen.
+    fn window_x(&self, spot: desktop::Spot, width: i32, [l, r]: [i32; 2], margin: i32) -> i32 {
+        let target = match self.opts.stand {
+            Stand::Left => return spot.left,
+            Stand::Right => return spot.right - width,
+            Stand::Start => spot.x,
+            Stand::At(f) => spot.left + ((spot.right - spot.left) as f64 * f).round() as i32,
+        };
+        (target - (l + r) / 2).min(spot.right - margin - r).max(spot.left + margin - l)
     }
 
     /// The subject in window pixels, from the frame on screen.
@@ -295,8 +351,7 @@ impl App {
         self.placed = true;
         let margin = (8.0 * w.scale_factor()) as i32;
         let [l, _, r, bottom] = rect.map(|v| v.round() as i32);
-        let mut x = spot.x - (l + r) / 2;
-        x = x.min(spot.right - margin - r).max(spot.left + margin - l);
+        let x = self.window_x(spot, w.inner_size().width as i32, [l, r], margin);
         let pos = PhysicalPosition::new(x, spot.floor - bottom);
         log::debug!("moving the overlay to {pos:?} so the subject stands on the taskbar");
         w.set_outer_position(pos);
@@ -441,7 +496,9 @@ impl App {
             // winit's focus_window fakes an Alt press to get around Windows' focus rules,
             // which the app being left can take as opening its menu; the hotkey makes that
             // unnecessary.
-            if !desktop::WindowRef::of(&w).is_some_and(|me| me.activate()) {
+            let activated = desktop::WindowRef::of(&w).is_some_and(|me| me.activate());
+            log::debug!("taking the keyboard from {:?}: {}", self.previous, if activated { "ok" } else { "refused" });
+            if !activated {
                 w.focus_window();
             }
         }
@@ -686,5 +743,21 @@ mod platform {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     pub fn attributes(attrs: WindowAttributes) -> WindowAttributes {
         attrs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_where_to_stand() {
+        assert_eq!("start".parse(), Ok(Stand::Start));
+        assert_eq!("Left".parse(), Ok(Stand::Left));
+        assert_eq!("centre".parse(), Ok(Stand::At(0.5)));
+        assert_eq!("25%".parse(), Ok(Stand::At(0.25)));
+        assert_eq!("75".parse(), Ok(Stand::At(0.75)));
+        assert!("150%".parse::<Stand>().is_err());
+        assert!("up".parse::<Stand>().is_err());
     }
 }
