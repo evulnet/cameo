@@ -19,6 +19,7 @@ mod export;
 pub mod install;
 mod instance;
 mod launcher;
+mod ma2;
 mod player;
 pub mod playlist;
 pub mod settings;
@@ -49,6 +50,14 @@ enum Command {
     Install,
     /// Undo `install`.
     Uninstall,
+    /// Download what `--matte matanyone2` needs (Python, PyTorch, MatAnyone 2 and its
+    /// weights; about 6 GB) into a folder of its own.
+    #[command(name = "setup-matanyone2")]
+    SetupMatanyone2 {
+        /// Where to put it [default: the per-user data folder, where cameo looks].
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
     /// Decode and matte as fast as possible, and report throughput. No window.
     Bench(BenchArgs),
     /// Matte a whole video offline and write a video with an alpha channel.
@@ -91,8 +100,8 @@ struct MatteArgs {
 /// Options for `--matte matanyone2`.
 #[derive(Args)]
 struct Ma2Args {
-    /// Python with PyTorch and MatAnyone 2 (see scripts/setup-matanyone2.*). Defaults to
-    /// matanyone2-env/ in the current directory or next to cameo, then `python`.
+    /// Python with PyTorch and MatAnyone 2. Defaults to the one `cameo setup-matanyone2`
+    /// makes.
     #[arg(long, env = "CAMEO_MA2_PYTHON")]
     ma2_python: Option<PathBuf>,
     /// MatAnyone 2 source checkout to import from (defaults to matanyone2-env/MatAnyone2).
@@ -339,38 +348,31 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
     }
     drop(probe);
     Ok(match o.matte.kind {
-        MatteKind::Matanyone2 => {
-            let opts = buffer_options(o.matte)?;
+        MatteKind::Matanyone2 if let Some(opts) = buffer_options(o.matte) => {
             Box::new(buffered::Buffered::new(video, decode, matter, opts)?)
         }
         _ => {
+            if o.matte.kind == MatteKind::Matanyone2 {
+                // RVM still plays it, without the wait: better than nothing on screen.
+                log::warn!(
+                    "MatAnyone 2 isn't set up (run `cameo setup-matanyone2`, or Set up in the launcher); using RVM"
+                );
+            }
             let source = FfmpegSource::open(video, decode)?;
             Box::new(player::Live::new(source, matter))
         }
     })
 }
 
-fn buffer_options(args: &Matte) -> anyhow::Result<buffered::BufferOptions> {
-    // A matanyone2-env/ made by scripts/setup-matanyone2.*, here or next to the executable.
-    let env_dir = Some(find_resource(Path::new("matanyone2-env"))).filter(|d| d.is_dir());
-    let venv_python = |env: &PathBuf| {
-        [env.join("venv/Scripts/python.exe"), env.join("venv/bin/python")].into_iter().find(|p| p.exists())
-    };
-    let python = args
-        .ma2_python
-        .clone()
-        .or_else(|| env_dir.as_ref().and_then(venv_python))
-        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
-    let source = args
-        .ma2_source
-        .clone()
-        .or_else(|| env_dir.map(|d| d.join("MatAnyone2")))
-        .filter(|d| d.join("matanyone2").is_dir());
+/// How to run MatAnyone 2; `None` if it isn't set up.
+fn buffer_options(args: &Matte) -> Option<buffered::BufferOptions> {
+    let env = ma2::locate(args.ma2_python.as_deref(), args.ma2_source.as_deref())?;
     let cache_root = args.cache_dir.clone().unwrap_or_else(buffered::default_cache_root);
-    Ok(buffered::BufferOptions {
+    Some(buffered::BufferOptions {
         worker: buffered::WorkerConfig {
-            python,
-            source,
+            python: env.python,
+            source: env.source,
+            hf_home: env.hf_home,
             max_size: args.ma2_size,
             script_dir: cache_root.join("worker"),
             script: None,
@@ -410,11 +412,11 @@ fn parse(mut args: Vec<OsString>) -> Result<Command, clap::Error> {
         return Ok(Command::Launch);
     }
     // `cameo VIDEO...` (from "Open with", or dropping files on the executable) plays them.
-    const KNOWN: &[&str] = &["play", "launch", "install", "uninstall", "bench", "render", "help"];
     let first = args[0].to_string_lossy();
+    let known = first == "help" || <Cli as clap::CommandFactory>::command().find_subcommand(first.as_ref()).is_some();
     let is_flag = first.starts_with('-');
     let meta = ["-h", "--help", "-V", "--version"].contains(&first.as_ref());
-    if !KNOWN.contains(&first.as_ref()) && !meta && (!is_flag || args.len() > 1) {
+    if !known && !meta && (!is_flag || args.len() > 1) {
         args.insert(0, "play".into());
     }
     args.insert(0, "cameo".into());
@@ -427,6 +429,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Launch => launcher::run(),
         Command::Install => install::install(),
         Command::Uninstall => install::uninstall(),
+        Command::SetupMatanyone2 { dest } => ma2::setup(dest.as_deref()),
         Command::Bench(args) => bench(args),
         Command::Render(args) => render(args),
     }
@@ -719,6 +722,10 @@ fn wait_ready(provider: &mut dyn Provider, index: u64) -> anyhow::Result<()> {
 
 impl Input {
     fn open(&self, matte: &Matte) -> anyhow::Result<Box<dyn Provider>> {
+        // Not RVM instead, as playback does: that wouldn't be what was asked for.
+        if matte.kind == MatteKind::Matanyone2 && buffer_options(matte).is_none() {
+            bail!("MatAnyone 2 isn't set up: run `cameo setup-matanyone2` (or give --ma2-python)");
+        }
         open(&self.video, OpenOptions { matte, width: self.width, size: None, start: 0.0, matter: None })
     }
 }
@@ -830,6 +837,7 @@ mod tests {
         let Ok(Command::Play(p)) = parse_strs(&["play", "a.mp4"]) else { panic!() };
         assert_eq!(p.matte.resolve(&s).kind, MatteKind::Matanyone2);
         assert!(matches!(parse_strs(&["install"]), Ok(Command::Install)));
+        assert!(matches!(parse_strs(&["setup-matanyone2"]), Ok(Command::SetupMatanyone2 { dest: None })));
         assert!(parse_strs(&["--help"]).is_err()); // shows help
         assert!(parse_strs(&["play"]).is_err()); // needs a video
     }

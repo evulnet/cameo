@@ -1,41 +1,80 @@
 #!/usr/bin/env bash
-# Sets up MatAnyone 2 for `cameo --matte matanyone2`: a Python virtual environment with
-# PyTorch and MatAnyone 2's inference dependencies, plus its source code, in
-# ./matanyone2-env. cameo finds that folder in the current directory or next to cameo.
+# Sets up MatAnyone 2 for `cameo --matte matanyone2`: its own Python (via uv), PyTorch,
+# MatAnyone 2's inference dependencies, its source code and its weights, all in one folder
+# (by default ~/Library/Application Support/cameo/matanyone2-env on macOS and
+# ~/.local/share/cameo/matanyone2-env on Linux, where cameo looks). Nothing needs to be
+# installed first but curl. To remove it, delete the folder.
 #
-# Several GB (mostly PyTorch). The model weights (~500 MB) download on first use.
+# `cameo setup-matanyone2` (or Set up in the launcher) runs this. Several GB, mostly PyTorch.
 # MatAnyone 2 is under the NTU S-Lab License 1.0: non-commercial use only.
 #
 #   scripts/setup-matanyone2.sh [dest]
 #
-# Environment: PYTHON (default python3); TORCH_INDEX, a PyTorch wheel index such as
-# https://download.pytorch.org/whl/cu128 for NVIDIA on Linux (default: PyPI's build,
-# which uses Metal on Apple Silicon and CUDA on Linux).
+# Environment: TORCH_INDEX, a PyTorch wheel index such as https://download.pytorch.org/whl/cu128
+# (default: PyPI's build, which uses Metal on Apple Silicon and CUDA on Linux).
 set -euo pipefail
-dest="${1:-matanyone2-env}"
-python="${PYTHON:-python3}"
+if [ "$(uname)" = Darwin ]; then
+    data="$HOME/Library/Application Support/cameo"
+else
+    data="${XDG_DATA_HOME:-$HOME/.local/share}/cameo"
+fi
+dest="${1:-$data/matanyone2-env}"
 # The version tested with cameo.
 commit=0079197acd6d16a741f71558809c06c586c579e0
+step() { echo "==> $*"; }
 
 mkdir -p "$dest"
 dest="$(cd "$dest" && pwd)"
-[ -d "$dest/venv" ] || "$python" -m venv "$dest/venv"
+rm -f "$dest/ready"
+# Everything in $dest: uv's Python, its download cache (removed at the end) and the weights.
+export UV_PYTHON_INSTALL_DIR="$dest/python" UV_PYTHON_PREFERENCE=only-managed UV_CACHE_DIR="$dest/cache"
+export HF_HOME="$dest/huggingface"
+
+uv="$dest/uv/uv"
+if [ ! -x "$uv" ]; then
+    step "Downloading uv, to install Python with"
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) target=aarch64-apple-darwin ;;
+        Darwin-x86_64) target=x86_64-apple-darwin ;;
+        Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+        Linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+        *) echo "no uv build for $(uname -sm)" >&2; exit 1 ;;
+    esac
+    mkdir -p "$dest/uv"
+    curl -fsSL "https://github.com/astral-sh/uv/releases/latest/download/uv-$target.tar.gz" |
+        tar xz -C "$dest/uv" --strip-components 1
+fi
 py="$dest/venv/bin/python"
-"$py" -m pip install --quiet --upgrade pip
+if [ ! -x "$py" ]; then
+    step "Installing Python 3.12"
+    "$uv" venv --quiet --python 3.12 "$dest/venv"
+fi
+
+step "Installing PyTorch (several GB; this takes a while)"
 if [ -n "${TORCH_INDEX:-}" ]; then
-    "$py" -m pip install --quiet torch torchvision --index-url "$TORCH_INDEX"
+    "$uv" pip install --quiet --python "$py" torch torchvision --index-url "$TORCH_INDEX"
 else
-    "$py" -m pip install --quiet torch torchvision
+    "$uv" pip install --quiet --python "$py" torch torchvision
 fi
 # Not `pip install` of MatAnyone 2 itself: its wheel build fails with current build tools,
 # and it would pull in its GUI's dependencies too. Inference needs only these.
-"$py" -m pip install --quiet opencv-python tqdm typer Pillow requests "huggingface_hub==0.36.2" \
+step "Installing MatAnyone 2's dependencies"
+"$uv" pip install --quiet --python "$py" opencv-python tqdm typer Pillow requests "huggingface_hub==0.36.2" \
     hydra-core omegaconf "imageio[ffmpeg]" einops safetensors
 
 src="$dest/MatAnyone2"
-[ -d "$src" ] || git clone --quiet https://github.com/pq-yang/MatAnyone2.git "$src"
-git -C "$src" fetch --quiet origin "$commit"
-git -C "$src" checkout --quiet "$commit"
+if [ "$(cat "$src/.cameo-commit" 2>/dev/null)" != "$commit" ]; then
+    step "Downloading MatAnyone 2"
+    rm -rf "$src" && mkdir -p "$src"
+    curl -fsSL "https://github.com/pq-yang/MatAnyone2/archive/$commit.tar.gz" | tar xz -C "$src" --strip-components 1
+    echo "$commit" > "$src/.cameo-commit"
+fi
 
-PYTHONPATH="$src" "$py" -c "import torch, matanyone2; print('PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| MPS:', torch.backends.mps.is_available())"
+step "Downloading MatAnyone 2's weights (about 500 MB)"
+export PYTHONPATH="$src"
+"$py" -c "from huggingface_hub import snapshot_download; snapshot_download('PeiqingYang/MatAnyone2')"
+"$py" -c "import torch, matanyone2; print('PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| MPS:', torch.backends.mps.is_available())"
+
+rm -rf "$dest/cache"
+echo "$commit" > "$dest/ready"
 echo "MatAnyone 2 is set up in $dest"

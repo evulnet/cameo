@@ -184,13 +184,16 @@ mattes ahead of playback into a cache on disk and starts playing once it can pla
 to the end without stopping:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\setup-matanyone2.ps1   # or scripts/setup-matanyone2.sh
+cameo setup-matanyone2      # once; or "Set up MatAnyone 2" in the launcher
 cameo play my-video.mp4 --matte matanyone2
 ```
 
-The setup script makes `matanyone2-env/` with Python, PyTorch and MatAnyone 2 (about 6 GB).
-Cameo finds it in the current directory or next to the executable (or set
-`--ma2-python` and `--ma2-source`). The model weights download on first use.
+Setting up downloads its own Python, PyTorch, MatAnyone 2 and its weights (about 6 GB)
+into one folder, `%LOCALAPPDATA%\cameo\matanyone2-env` (`~/Library/Application Support/cameo/`
+on macOS, `~/.local/share/cameo/` on Linux); nothing needs installing first, and deleting
+the folder removes it. Until it's set up, playing with MatAnyone 2 uses RVM instead. To use
+a Python environment of your own, give `--ma2-python` and `--ma2-source` (or set them in
+the launcher).
 
 - Each frame is matted once. The cache (about 40 KB per 1080p frame, in the user cache
   directory or `--cache-dir`) is reused when you seek back or play the video again.
@@ -274,5 +277,5 @@ Cameo is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
 The Robust Video Matting models are licensed under GPL-3.0 by their authors. They aren't
 in this repository (`scripts/fetch-models.*` downloads them); the release packages include
 the standard model, with its license note in `models/LICENSE-RVM.txt`. MatAnyone 2,
-downloaded by `scripts/setup-matanyone2.*`, is for non-commercial use only (NTU S-Lab License 1.0). The NVIDIA
+downloaded by `cameo setup-matanyone2`, is for non-commercial use only (NTU S-Lab License 1.0). The NVIDIA
 libraries fetched by `scripts/fetch-gpu-runtime.ps1` are under NVIDIA's licenses.

@@ -16,6 +16,8 @@ pub struct WorkerConfig {
     pub python: PathBuf,
     /// A MatAnyone 2 source checkout, put on PYTHONPATH (not needed if it's installed).
     pub source: Option<PathBuf>,
+    /// Where the model weights are cached (`HF_HOME`), if not the default.
+    pub hf_home: Option<PathBuf>,
     /// Shorter side of the frames the model sees.
     pub max_size: u32,
     /// Where to write the worker script.
@@ -56,6 +58,9 @@ pub fn spawn(cfg: &WorkerConfig) -> anyhow::Result<(WorkerInput, WorkerOutput)> 
         let mut paths = vec![src.clone()];
         paths.extend(std::env::split_paths(&std::env::var_os("PYTHONPATH").unwrap_or_default()));
         cmd.env("PYTHONPATH", std::env::join_paths(paths)?);
+    }
+    if let Some(hf) = &cfg.hf_home {
+        cmd.env("HF_HOME", hf);
     }
     log::info!("starting MatAnyone 2 with {}", cfg.python.display());
     let mut child = cmd

@@ -2,14 +2,16 @@
 //! Playback runs as a separate `cameo play` process, which reads the same settings.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::time::Duration;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::playlist::{VIDEO_EXTENSIONS, is_video};
 use crate::settings::{self, Settings, find_resource};
-use crate::{Accel, MatteKind, install};
+use crate::{Accel, MatteKind, install, ma2};
 
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
@@ -38,6 +40,19 @@ struct Launcher {
     installed: bool,
     /// Index in the playlist of the selected row.
     selected: Option<usize>,
+    /// MatAnyone 2's setup, while it runs.
+    setup: Option<Setup>,
+}
+
+/// A running `setup-matanyone2`, and what it has printed.
+struct Setup {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+    started: Instant,
+}
+
+fn setup_log() -> PathBuf {
+    settings::config_dir().join("setup-matanyone2.log")
 }
 
 const STANDS: &[(&str, &str)] = &[
@@ -57,6 +72,7 @@ impl Launcher {
             message: None,
             installed: install::is_installed(),
             selected: None,
+            setup: None,
         }
     }
 
@@ -289,6 +305,90 @@ impl Launcher {
         });
     }
 
+    fn start_setup(&mut self) {
+        let mut command = match ma2::setup_command(None) {
+            Ok(c) => c,
+            Err(e) => {
+                self.message = Some((format!("{e:#}"), true));
+                return;
+            }
+        };
+        cameo_core::no_console(&mut command);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.message = Some((format!("Couldn't start the setup: {e}"), true));
+                return;
+            }
+        };
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let out: [Box<dyn std::io::Read + Send>; 2] =
+            [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
+        for pipe in out {
+            let lines = lines.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+        self.message = None;
+        self.setup = Some(Setup { child, lines, started: Instant::now() });
+    }
+
+    /// Notices when the setup ends.
+    fn poll_setup(&mut self) {
+        let Some(setup) = &mut self.setup else { return };
+        let status = match setup.child.try_wait() {
+            Ok(None) => return,
+            Ok(Some(status)) => Some(status),
+            Err(_) => None,
+        };
+        // Give the readers a moment to get the last lines.
+        std::thread::sleep(Duration::from_millis(100));
+        let lines = setup.lines.lock().unwrap().join("\n");
+        let _ = std::fs::write(setup_log(), &lines);
+        self.message = Some(if status.is_some_and(|s| s.success()) {
+            ("MatAnyone 2 is set up.".into(), false)
+        } else {
+            (format!("Setting up MatAnyone 2 failed; see {}", setup_log().display()), true)
+        });
+        self.setup = None;
+    }
+
+    /// Setting up MatAnyone 2, or that it's ready.
+    fn ma2_setup_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(setup) = &mut self.setup {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let secs = setup.started.elapsed().as_secs();
+                ui.label(format!("Setting up MatAnyone 2… {}:{:02}", secs / 60, secs % 60));
+                if ui.button("Cancel").clicked() {
+                    kill_tree(&mut setup.child);
+                }
+            });
+            let last = setup.lines.lock().unwrap().last().cloned().unwrap_or_default();
+            ui.add(egui::Label::new(egui::RichText::new(last).weak().small()).truncate());
+            return;
+        }
+        let s = &self.settings;
+        if ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_some() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let button = ui.button("Set up MatAnyone 2").on_hover_text(format!(
+                "Downloads Python, PyTorch, MatAnyone 2 and its weights (about 6 GB) into {}. \
+                 MatAnyone 2 is for non-commercial use only (NTU S-Lab License 1.0).",
+                ma2::default_dir().display()
+            ));
+            ui.label(egui::RichText::new("Not set up yet (about 6 GB); until then RVM plays instead.").weak().small());
+            if button.clicked() {
+                self.start_setup();
+            }
+        });
+    }
+
     fn matting_ui(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
         egui::Grid::new("matting").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -368,7 +468,22 @@ impl Launcher {
                 ui.end_row();
             }
         });
+        if self.settings.matte == MatteKind::Matanyone2 {
+            ui.add_space(4.0);
+            self.ma2_setup_ui(ui);
+        }
     }
+}
+
+/// Stops `child` and what it started (the setup script's downloads).
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let mut taskkill = Command::new("taskkill");
+        cameo_core::no_console(&mut taskkill);
+        let _ = taskkill.args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).status();
+    }
+    let _ = child.kill();
 }
 
 /// A path, or a hint for the default when there's none, with buttons to choose or clear it.
@@ -407,6 +522,7 @@ fn models() -> Vec<PathBuf> {
 impl eframe::App for Launcher {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_child();
+        self.poll_setup();
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
@@ -464,13 +580,17 @@ impl eframe::App for Launcher {
         });
 
         self.save();
-        if self.child.is_some() {
+        if self.child.is_some() || self.setup.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
     }
 
     fn on_exit(&mut self) {
         self.save();
+        // Stopped part way, it carries on from there next time.
+        if let Some(mut setup) = self.setup.take() {
+            kill_tree(&mut setup.child);
+        }
     }
 }
 

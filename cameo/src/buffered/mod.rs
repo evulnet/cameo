@@ -519,6 +519,7 @@ mod tests {
             worker: WorkerConfig {
                 python: python.into(),
                 source: None,
+                hf_home: None,
                 max_size: 720,
                 script_dir: root.join("worker"),
                 script: Some(fake.clone()),

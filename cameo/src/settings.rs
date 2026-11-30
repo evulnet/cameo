@@ -120,6 +120,18 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// Where cameo keeps large things it downloads (MatAnyone 2's environment).
+pub fn data_dir() -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home).join("cameo")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/cameo")
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("cameo")
+    }
+}
+
 /// Finds a file or directory cameo ships with (models, gpu-runtime, matanyone2-env)
 /// given as a relative path: in the current directory, else next to the executable or in
 /// one of the three directories above it (so a build in target/release finds the
