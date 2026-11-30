@@ -33,3 +33,6 @@ rfd = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+
+[build-dependencies]
+winresource = "0.1"

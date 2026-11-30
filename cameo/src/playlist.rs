@@ -30,7 +30,7 @@ pub fn expand(inputs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| p.is_file() && is_video(p))
                 .collect();
-            videos.sort_by_key(|p| natural_key(&p.file_name().unwrap_or_default().to_string_lossy()));
+            sort_by_name(&mut videos);
             if videos.is_empty() {
                 log::warn!("no videos in {}", input.display());
             }
@@ -52,6 +52,11 @@ pub fn expand(inputs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
         bail!("nothing to play");
     }
     Ok(out)
+}
+
+/// Sorts by file name, with "clip 2" before "clip 10".
+pub fn sort_by_name(paths: &mut [PathBuf]) {
+    paths.sort_by_cached_key(|p| natural_key(&p.file_name().unwrap_or_default().to_string_lossy()));
 }
 
 /// Sorts "clip 2" before "clip 10".

@@ -105,6 +105,15 @@ impl Session {
     }
 }
 
+/// What playback reacts to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    /// From the overlay.
+    Control(Control),
+    /// More videos were added to the playlist (opened from Explorer while playing).
+    Added,
+}
+
 /// Why playback of a video stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -114,6 +123,8 @@ pub enum Outcome {
     Previous,
     /// The window closed.
     Closed,
+    /// Videos were added: play the first of them.
+    Added,
 }
 
 /// Number of seek bar slices to report.
@@ -127,7 +138,7 @@ const RESTART_AFTER: f64 = 3.0;
 pub fn run(
     provider: &mut Box<dyn Provider>,
     audio: Option<Audio>,
-    controls: &Receiver<Control>,
+    controls: &Receiver<Input>,
     overlay: &OverlayHandle,
     session: &mut Session,
 ) -> anyhow::Result<Outcome> {
@@ -143,7 +154,7 @@ pub fn run(
 
     macro_rules! handle {
         ($c:expr) => {
-            match player.apply($c, provider.as_mut(), session)? {
+            match player.take($c, provider.as_mut(), session)? {
                 Applied::Nothing => {}
                 Applied::Moved => show_still = player.paused,
                 Applied::Leave(outcome) => return Ok(outcome),
@@ -230,7 +241,7 @@ pub fn run(
             let mut moved = false;
             while let Some(left) = due.checked_duration_since(Instant::now()) {
                 match controls.recv_timeout(left) {
-                    Ok(c) => match player.apply(c, provider.as_mut(), session)? {
+                    Ok(c) => match player.take(c, provider.as_mut(), session)? {
                         Applied::Nothing => {}
                         Applied::Moved => {
                             moved = true;
@@ -288,6 +299,13 @@ impl Player {
         }
         let (start, base) = *self.clock.get_or_insert((now, self.pos));
         start + self.info.frame_duration().mul_f64(self.pos.saturating_sub(base) as f64)
+    }
+
+    fn take(&mut self, input: Input, provider: &mut dyn Provider, session: &mut Session) -> anyhow::Result<Applied> {
+        match input {
+            Input::Control(c) => self.apply(c, provider, session),
+            Input::Added => Ok(Applied::Leave(Outcome::Added)),
+        }
     }
 
     fn apply(&mut self, c: Control, provider: &mut dyn Provider, session: &mut Session) -> anyhow::Result<Applied> {

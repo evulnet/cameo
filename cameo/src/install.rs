@@ -76,7 +76,7 @@ mod imp {
             verb.set_value("", &label)?;
             verb.set_value("Icon", &format!("\"{}\",0", exe.display()))?;
             let (command, _) = verb.create_subkey("command")?;
-            command.set_value("", &format!("\"{}\" play \"{arg}\"", exe.display()))?;
+            command.set_value("", &format!("\"{}\" play --enqueue \"{arg}\"", exe.display()))?;
         }
         log::info!("added \"Play with Cameo\" to the right-click menu of videos and folders");
         make_shortcut(&exe)?;

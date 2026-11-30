@@ -1,0 +1,98 @@
+name: Release
+
+# Builds the downloadable packages. A tag like v0.2.0 makes a draft GitHub release with
+# them (to check before publishing); running it by hand just uploads them as artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            # DirectML works on any GPU; CUDA/TensorRT are used when the NVIDIA runtime is
+            # there (scripts\fetch-gpu-runtime.ps1).
+            features: cuda,tensorrt,directml
+          - name: macos-arm64
+            os: macos-latest
+            features: coreml
+          - name: linux-x64
+            os: ubuntu-latest
+            features: cuda
+    runs-on: ${{ matrix.os }}
+    env:
+      ORT_CUDA_VERSION: "13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Build
+        run: cargo build --release --locked -p cameo --features ${{ matrix.features }}
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          dir="cameo-${{ matrix.name }}"
+          mkdir -p "$dir/models" "$dir/scripts"
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp target/release/cameo.exe target/release/cameow.exe "$dir/"
+            # The ONNX Runtime provider and DirectML libraries (links in target/; copy the files).
+            for f in target/release/*.dll; do cp -L "$f" "$dir/"; done
+            cp scripts/fetch-models.ps1 scripts/fetch-gpu-runtime.ps1 scripts/setup-matanyone2.ps1 "$dir/scripts/"
+            pwsh -NoProfile -File scripts/fetch-models.ps1
+          else
+            cp target/release/cameo "$dir/"
+            for f in target/release/*.so target/release/*.dylib; do [ -e "$f" ] && cp -L "$f" "$dir/"; done
+            cp scripts/fetch-models.sh scripts/setup-matanyone2.sh "$dir/scripts/"
+            sh scripts/fetch-models.sh
+          fi
+          cp scripts/requirements.txt "$dir/scripts/" 2>/dev/null || true
+          cp models/rvm_mobilenetv3_fp32.onnx "$dir/models/"
+          cat > "$dir/models/LICENSE-RVM.txt" <<'EOF'
+          rvm_mobilenetv3_fp32.onnx is Robust Video Matting by Shanchuan Lin et al., distributed
+          under the GNU General Public License v3.0. Source, training code and the license text:
+          https://github.com/PeterL1n/RobustVideoMatting
+          EOF
+          cp README.md LICENSE-MIT LICENSE-APACHE "$dir/"
+          if [ "${{ runner.os }}" = Windows ]; then
+            7z a -tzip "$dir.zip" "$dir" > /dev/null
+            echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+          else
+            tar czf "$dir.tar.gz" "$dir"
+            echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cameo-${{ matrix.name }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --draft --generate-notes --title "Cameo ${{ github.ref_name }}"

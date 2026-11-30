@@ -18,7 +18,20 @@ renders the result with `wgpu`. Ways to use it:
 > Status: early prototype. The pipeline works end to end. The transparent window
 > still needs testing on each platform (see [Platform notes](#platform-notes)).
 
-## Quick start
+## Download
+
+Packages for Windows, macOS (Apple silicon) and Linux are on the
+[releases page](https://github.com/nkavassalis/cameo/releases). Unzip one anywhere. Cameo
+also needs [ffmpeg](https://ffmpeg.org): `winget install Gyan.FFmpeg` on Windows, `brew install
+ffmpeg` on macOS, your package manager on Linux (or put it in an `ffmpeg` folder next to
+Cameo). Then run `cameo` (on Windows, `cameow.exe`) for the launcher, and on Windows press
+**Add to right-click menu** there.
+
+The packages include the RVM model (GPL-3.0, see `models/LICENSE-RVM.txt`). On Windows,
+matting runs on any GPU through DirectML; for NVIDIA's faster CUDA/TensorRT, run
+`scripts\fetch-gpu-runtime.ps1` in the Cameo folder.
+
+## Quick start (from source)
 
 You need [Rust](https://rustup.rs) and `ffmpeg`/`ffprobe` on your `PATH`.
 

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 mod buffered;
 mod export;
 pub mod install;
+mod instance;
 mod launcher;
 mod player;
 pub mod playlist;
@@ -157,6 +158,11 @@ struct PlayArgs {
     /// Window position as X,Y in pixels, instead of standing the subject on the taskbar.
     #[arg(long, value_parser = parse_pos)]
     pos: Option<(i32, i32)>,
+    /// If cameo is already playing (one started with --enqueue), add the videos to its
+    /// playlist and play them there, instead of opening another overlay. Videos given to
+    /// several instances started together are played as one playlist.
+    #[arg(long)]
+    enqueue: bool,
     /// Overall opacity, 0 to 1 [default: 1].
     #[arg(long)]
     opacity: Option<f32>,
@@ -371,6 +377,7 @@ pub fn main(args: Vec<OsString>, gui: bool) -> std::process::ExitCode {
     init_logging(gui);
     #[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
     add_gpu_runtime_to_path();
+    add_ffmpeg_to_path();
     let result = match parse(args) {
         Ok(cmd) => run(cmd),
         Err(e) if gui && e.use_stderr() => Err(anyhow::anyhow!("{e}")),
@@ -454,8 +461,22 @@ fn add_gpu_runtime_to_path() {
         log::debug!("no gpu-runtime folder found; relying on PATH for the NVIDIA DLLs");
         return;
     };
-    let dir = std::path::absolute(&dir).unwrap_or(dir);
     log::info!("using NVIDIA runtime from {}", dir.display());
+    prepend_to_path(dir);
+}
+
+/// Uses ffmpeg from an `ffmpeg` folder next to cameo (or its `bin` folder), if there is one.
+fn add_ffmpeg_to_path() {
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let dir = find_resource(Path::new("ffmpeg"));
+    if let Some(dir) = [dir.join("bin"), dir].into_iter().find(|d| d.join(exe).is_file()) {
+        log::debug!("using ffmpeg from {}", dir.display());
+        prepend_to_path(dir);
+    }
+}
+
+fn prepend_to_path(dir: PathBuf) {
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
     let mut paths = vec![dir];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
     if let Ok(path) = std::env::join_paths(paths) {
@@ -466,7 +487,24 @@ fn add_gpu_runtime_to_path() {
 
 fn play(args: PlayArgs) -> anyhow::Result<()> {
     let settings = Settings::load();
-    let items = playlist::expand(&args.videos)?;
+    let mut videos = args.videos.clone();
+    let mut later = None;
+    if args.enqueue {
+        match instance::claim(&videos) {
+            instance::Claim::Handed => return Ok(()),
+            instance::Claim::First(v) => {
+                // Explorer starts one instance per selected file, in no useful order.
+                let others = v.gather(Duration::from_millis(700));
+                if !others.is_empty() {
+                    videos.extend(others);
+                    playlist::sort_by_name(&mut videos);
+                }
+                later = Some(v);
+            }
+            instance::Claim::Alone => {}
+        }
+    }
+    let mut items = playlist::expand(&videos)?;
     let matte = args.matte.resolve(&settings);
     let start = args.start.unwrap_or(0.0);
 
@@ -492,6 +530,18 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
     let overlay = Overlay::new()?;
     let handle = overlay.handle();
     let (controls, control_rx) = std::sync::mpsc::channel();
+    // Videos opened while playing, until the worker takes them.
+    let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+    if let Some(later) = later {
+        let (added, controls) = (added.clone(), controls.clone());
+        later.forward(move |videos| match playlist::expand(&videos) {
+            Ok(v) => {
+                added.lock().unwrap().extend(v);
+                let _ = controls.send(player::Input::Added);
+            }
+            Err(e) => log::error!("{e:#}"),
+        });
+    }
 
     let looping = if args.looping {
         true
@@ -520,7 +570,8 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         let mut failed = 0;
         let result = loop {
             session.index = index;
-            let video = &items[index];
+            let video = items[index].clone();
+            let video = &video;
             let opened = match provider.take() {
                 Some(p) => Ok(p),
                 None => {
@@ -564,6 +615,13 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             let n = items.len();
             index = match outcome {
                 Outcome::Closed => break Ok(()),
+                Outcome::Added => {
+                    let new = std::mem::take(&mut *added.lock().unwrap());
+                    log::info!("added {} video(s) to the playlist", new.len());
+                    items.extend(new);
+                    session.items = items.len();
+                    if n < items.len() { n } else { index }
+                }
                 Outcome::Ended | Outcome::Next if index + 1 < n => index + 1,
                 Outcome::Ended | Outcome::Next if session.looping => 0,
                 Outcome::Ended | Outcome::Next => break Ok(()),
@@ -597,7 +655,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
          Esc unfocus, Q quit"
     );
     let ui = overlay.run(info, opts, move |c| {
-        let _ = controls.send(c);
+        let _ = controls.send(player::Input::Control(c));
     });
     let work = worker.join().map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
     ui.and(work)

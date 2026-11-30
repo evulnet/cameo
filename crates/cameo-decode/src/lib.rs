@@ -129,6 +129,22 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
     Ok(true)
 }
 
+const INSTALL_HINT: &str = if cfg!(windows) {
+    "ffmpeg isn't installed: install it with `winget install Gyan.FFmpeg` (then restart Explorer, or sign out and in), or put it in an ffmpeg folder next to cameo"
+} else if cfg!(target_os = "macos") {
+    "ffmpeg isn't installed: install it with `brew install ffmpeg`"
+} else {
+    "ffmpeg isn't installed: install it with your package manager, e.g. `sudo apt install ffmpeg`"
+};
+
+fn launch_error(name: &str, e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        INSTALL_HINT.to_string()
+    } else {
+        format!("failed to run {name}: {e}")
+    }
+}
+
 fn tool(opts: &DecodeOptions, name: &str) -> PathBuf {
     match &opts.ffmpeg_dir {
         Some(dir) => dir.join(name),
@@ -150,7 +166,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<StreamInfo> {
         ])
         .arg(path)
         .output()
-        .map_err(|e| Error::Decode(format!("failed to run ffprobe (is ffmpeg installed?): {e}")))?;
+        .map_err(|e| Error::Decode(launch_error("ffprobe", e)))?;
     if !out.status.success() {
         return Err(Error::Decode(format!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
@@ -208,7 +224,7 @@ fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64) -> Re
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| Error::Decode(format!("failed to run ffmpeg (is it installed?): {e}")))?;
+        .map_err(|e| Error::Decode(launch_error("ffmpeg", e)))?;
     let stdout = child.stdout.take().expect("piped stdout");
     let frame_bytes = info.width as usize * info.height as usize * 4;
     Ok((child, BufReader::with_capacity(frame_bytes.max(1 << 16), stdout)))
