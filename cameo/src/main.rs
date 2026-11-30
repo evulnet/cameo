@@ -7,7 +7,11 @@ use cameo_decode::{DecodeOptions, FfmpegSource};
 use cameo_overlay::{Overlay, OverlayOptions};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+mod buffered;
 mod export;
+mod player;
+
+use player::{Provider, Readiness};
 
 #[derive(Parser)]
 #[command(version, about = "Play video with the background removed, floating on your desktop")]
@@ -54,6 +58,32 @@ struct MatteArgs {
     /// Chroma key colour for `--matte chroma`, as hex RGB.
     #[arg(long, default_value = "00b140")]
     key: String,
+    #[command(flatten)]
+    ma2: Ma2Args,
+}
+
+/// Options for `--matte matanyone2`.
+#[derive(Args)]
+struct Ma2Args {
+    /// Python with PyTorch and MatAnyone 2 (see scripts/setup-matanyone2.*). Defaults to
+    /// matanyone2-env/ in the current directory or next to cameo, then `python`.
+    #[arg(long, env = "CAMEO_MA2_PYTHON")]
+    ma2_python: Option<PathBuf>,
+    /// MatAnyone 2 source checkout to import from (defaults to matanyone2-env/MatAnyone2).
+    #[arg(long, env = "CAMEO_MA2_SOURCE")]
+    ma2_source: Option<PathBuf>,
+    /// Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at
+    /// three times the speed.
+    #[arg(long, default_value_t = 720)]
+    ma2_size: u32,
+    /// Start playing after buffering this many seconds at most, even if playback will
+    /// have to stop and buffer again later. By default it waits until it can play to the
+    /// end without stopping.
+    #[arg(long)]
+    buffer_max: Option<f64>,
+    /// Where to keep matted frames (default: the user cache directory, or $CAMEO_CACHE).
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -63,10 +93,16 @@ struct PlayArgs {
     /// Restart from the beginning at the end of the video.
     #[arg(long = "loop")]
     looping: bool,
-    /// Catch mouse input so you can drag the subject and press Esc to quit.
-    /// By default clicks pass through to the windows underneath.
+    /// Take all mouse input over the window. By default clicks on transparent parts
+    /// pass through to the windows underneath, and clicking the subject focuses it.
     #[arg(long)]
     interactive: bool,
+    /// Global hotkey that focuses the overlay, for its playback controls. "none" for none.
+    #[arg(long, default_value = "ctrl+alt+C")]
+    hotkey: String,
+    /// Start at this time, in seconds or as M:SS / H:MM:SS.
+    #[arg(long, value_parser = parse_time)]
+    start: Option<f64>,
     /// Window size relative to the video.
     #[arg(long, default_value_t = 1.0)]
     scale: f64,
@@ -102,6 +138,10 @@ enum MatteKind {
     Rvm,
     /// Chroma key for green-screen footage.
     Chroma,
+    /// MatAnyone 2: much cleaner edges than RVM, but slower than real time on most GPUs,
+    /// so playback buffers first. Needs Python and PyTorch (scripts/setup-matanyone2.*).
+    /// Non-commercial license.
+    Matanyone2,
     /// No matting; keep the source's own alpha.
     None,
 }
@@ -121,6 +161,18 @@ fn parse_pos(s: &str) -> Result<(i32, i32), String> {
     Ok((x.trim().parse().map_err(|e| format!("{e}"))?, y.trim().parse().map_err(|e| format!("{e}"))?))
 }
 
+fn parse_time(s: &str) -> Result<f64, String> {
+    let mut secs = 0.0;
+    for part in s.split(':') {
+        let v: f64 = part.trim().parse().map_err(|_| format!("invalid time {s:?}"))?;
+        secs = secs * 60.0 + v;
+    }
+    if secs < 0.0 || s.split(':').count() > 3 {
+        return Err(format!("invalid time {s:?}"));
+    }
+    Ok(secs)
+}
+
 fn parse_hex_rgb(s: &str) -> anyhow::Result<[u8; 3]> {
     let s = s.trim_start_matches('#');
     if s.len() != 6 {
@@ -130,11 +182,12 @@ fn parse_hex_rgb(s: &str) -> anyhow::Result<[u8; 3]> {
     Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
+/// The matter for live matting, or for `matanyone2` the one that seeds each run.
 fn build_matter(args: &MatteArgs) -> anyhow::Result<Box<dyn Matter>> {
     Ok(match args.matte {
         MatteKind::None => Box::new(cameo_matte::Passthrough),
         MatteKind::Chroma => Box::new(cameo_matte::ChromaKey::new(parse_hex_rgb(&args.key)?)),
-        MatteKind::Rvm => rvm(args)?,
+        MatteKind::Rvm | MatteKind::Matanyone2 => rvm(args)?,
     })
 }
 
@@ -158,12 +211,63 @@ fn rvm(_: &MatteArgs) -> anyhow::Result<Box<dyn Matter>> {
     bail!("this build has no ONNX support; rebuild with `--features onnx` or use `--matte chroma`")
 }
 
-fn open(input: &Input, looping: bool) -> anyhow::Result<(FfmpegSource, Box<dyn Matter>)> {
-    let opts = DecodeOptions { width: input.width, looping, ..Default::default() };
-    let source =
-        FfmpegSource::open(&input.video, opts).with_context(|| format!("opening {}", input.video.display()))?;
+/// Opens the video with the configured matting, starting at frame `start`.
+fn open(input: &Input, start: f64) -> anyhow::Result<Box<dyn Provider>> {
     let matter = build_matter(&input.matte)?;
-    Ok((source, matter))
+    // Models specialized to one resolution get frames of exactly that size (letterboxed).
+    let mut decode = DecodeOptions { width: input.width, size: matter.fixed_size(), ..Default::default() };
+    let probe = FfmpegSource::open(&input.video, decode.clone())
+        .with_context(|| format!("opening {}", input.video.display()))?;
+    let info = probe.info();
+    decode.start_frame = (start * info.fps).round() as u64;
+    if let Some(n) = info.frames {
+        decode.start_frame = decode.start_frame.min(n.saturating_sub(1));
+    }
+    drop(probe);
+    Ok(match input.matte.matte {
+        MatteKind::Matanyone2 => {
+            let opts = buffer_options(&input.matte.ma2)?;
+            Box::new(buffered::Buffered::new(&input.video, decode, matter, opts)?)
+        }
+        _ => {
+            let source = FfmpegSource::open(&input.video, decode)?;
+            Box::new(player::Live::new(source, matter))
+        }
+    })
+}
+
+fn buffer_options(args: &Ma2Args) -> anyhow::Result<buffered::BufferOptions> {
+    // A matanyone2-env/ made by scripts/setup-matanyone2.*, here or next to the executable.
+    let env_dir = [Some(PathBuf::from(".")), std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from))]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("matanyone2-env"))
+        .find(|d| d.is_dir());
+    let venv_python = |env: &PathBuf| {
+        [env.join("venv/Scripts/python.exe"), env.join("venv/bin/python")].into_iter().find(|p| p.exists())
+    };
+    let python = args
+        .ma2_python
+        .clone()
+        .or_else(|| env_dir.as_ref().and_then(venv_python))
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+    let source = args
+        .ma2_source
+        .clone()
+        .or_else(|| env_dir.map(|d| d.join("MatAnyone2")))
+        .filter(|d| d.join("matanyone2").is_dir());
+    let cache_root = args.cache_dir.clone().unwrap_or_else(buffered::default_cache_root);
+    Ok(buffered::BufferOptions {
+        worker: buffered::WorkerConfig {
+            python,
+            source,
+            max_size: args.ma2_size,
+            script_dir: cache_root.join("worker"),
+            script: None,
+        },
+        cache_root,
+        max_wait: args.buffer_max.map(Duration::from_secs_f64),
+    })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -200,36 +304,16 @@ fn add_gpu_runtime_to_path() {
 }
 
 fn play(args: PlayArgs) -> anyhow::Result<()> {
-    let (mut source, mut matter) = open(&args.input, args.looping)?;
-    let info = source.info();
+    let provider = open(&args.input, args.start.unwrap_or(0.0))?;
+    let info = provider.info();
     let overlay = Overlay::new()?;
     let handle = overlay.handle();
+    let (controls, control_rx) = std::sync::mpsc::channel();
 
-    // Decode + matte on a worker thread, paced to the video's frame rate.
-    // If matting can't keep up, frames are dropped to stay in sync.
+    // Decoding, matting and pacing run on their own thread; the window owns the main one.
+    let looping = args.looping;
     let worker = std::thread::spawn(move || -> anyhow::Result<()> {
-        let start = Instant::now();
-        let mut dropped = 0u64;
-        let result = (|| {
-            while let Some(mut frame) = source.next_frame()? {
-                let late = start.elapsed().saturating_sub(frame.pts);
-                if late > info.frame_duration() * 2 {
-                    dropped += 1;
-                    if dropped.is_power_of_two() {
-                        log::warn!("can't keep up: dropped {dropped} frames so far");
-                    }
-                    continue;
-                }
-                matter.process(&mut frame)?;
-                if let Some(wait) = frame.pts.checked_sub(start.elapsed()) {
-                    std::thread::sleep(wait);
-                }
-                if !handle.send(frame) {
-                    break; // window closed
-                }
-            }
-            Ok(())
-        })();
+        let result = player::run(provider, control_rx, handle.clone(), player::Options { looping });
         handle.finish();
         result
     });
@@ -239,15 +323,37 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         scale: args.scale,
         position: args.pos,
         opacity: args.opacity,
+        hotkey: Some(args.hotkey).filter(|h| !h.eq_ignore_ascii_case("none")),
     };
-    let ui = overlay.run(info, opts);
+    log::info!(
+        "click the subject (or press the hotkey) for controls: Space pause, Left/Right seek 5 s \
+         (Shift: 30 s), 0-9 jump, click the bar to seek, Esc unfocus, Q quit"
+    );
+    let ui = overlay.run(info, opts, move |c| {
+        let _ = controls.send(c);
+    });
     let work = worker.join().map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
     ui.and(work)
 }
 
+/// Waits until `provider` has frame `index` (for offline use of a buffered matte).
+fn wait_ready(provider: &mut dyn Provider, index: u64) -> anyhow::Result<()> {
+    while let Readiness::Buffering(_) = provider.readiness(index, false)? {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 fn bench(args: BenchArgs) -> anyhow::Result<()> {
-    let (mut source, mut matter) = open(&args.input, true)?;
-    let StreamInfo { width, height, fps } = source.info();
+    if let MatteKind::Matanyone2 = args.input.matte.matte {
+        return bench_buffered(args);
+    }
+    let matter = build_matter(&args.input.matte)?;
+    let decode =
+        DecodeOptions { width: args.input.width, size: matter.fixed_size(), looping: true, ..Default::default() };
+    let mut source = FfmpegSource::open(&args.input.video, decode)?;
+    let mut matter = matter;
+    let StreamInfo { width, height, fps, .. } = source.info();
     let (mut decode, mut matte, mut n) = (Duration::ZERO, Duration::ZERO, 0u64);
     // The first frame includes one-off setup (e.g. TensorRT engine build), so time it separately.
     let mut warmup = None;
@@ -282,14 +388,35 @@ fn bench(args: BenchArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Throughput of the buffered matte: mattes `--frames` frames from the start into the cache.
+fn bench_buffered(args: BenchArgs) -> anyhow::Result<()> {
+    let mut provider = open(&args.input, 0.0)?;
+    let info = provider.info();
+    let n = info.frames.map_or(args.frames, |t| t.min(args.frames));
+    let start = Instant::now();
+    wait_ready(provider.as_mut(), 0)?;
+    let first = start.elapsed();
+    wait_ready(provider.as_mut(), n.saturating_sub(1))?;
+    let all = start.elapsed();
+    println!("{}x{} source @ {:.2} fps, matte=matanyone2, {n} frames", info.width, info.height, info.fps);
+    println!("start-up and first frame: {:.1} s", first.as_secs_f64());
+    let fps = (n.saturating_sub(1)) as f64 / (all - first).as_secs_f64().max(1e-9);
+    println!(
+        "matting: {fps:.1} fps ({})",
+        if fps >= info.fps { "real-time" } else { "slower than real-time: playback buffers" }
+    );
+    Ok(())
+}
+
 fn render(args: RenderArgs) -> anyhow::Result<()> {
-    let (mut source, mut matter) = open(&args.input, false)?;
-    let info = source.info();
+    let mut provider = open(&args.input, 0.0)?;
+    let info = provider.info();
     let mut sink = export::Sink::create(&args.output, info)?;
     let start = Instant::now();
     let mut n = 0u64;
-    while let Some(mut frame) = source.next_frame()? {
-        matter.process(&mut frame)?;
+    loop {
+        wait_ready(provider.as_mut(), n)?;
+        let Some(frame) = provider.next()? else { break };
         sink.write(&frame)?;
         n += 1;
         if n.is_multiple_of(100) {

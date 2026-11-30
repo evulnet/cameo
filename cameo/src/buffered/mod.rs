@@ -1,0 +1,620 @@
+//! Playback with a matting model too slow for real time (MatAnyone 2): a producer mattes
+//! ahead of the playhead into a disk cache, and playback waits until enough is ready to
+//! play to the end without stopping (or for `--buffer-max` seconds at most).
+//!
+//! Seeking into matted parts is instant. Seeking elsewhere restarts the producer there,
+//! seeded with a mask from RVM, and buffers again.
+
+mod cache;
+mod worker;
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use cameo_core::{Frame, FrameSource, Matter, StreamInfo};
+use cameo_decode::{DecodeOptions, FfmpegSource};
+
+use cache::AlphaCache;
+pub use worker::WorkerConfig;
+
+use crate::player::{Provider, Readiness, format_time};
+
+#[derive(Debug, Clone)]
+pub struct BufferOptions {
+    pub worker: WorkerConfig,
+    /// Directory for the matte cache.
+    pub cache_root: PathBuf,
+    /// Start playing after at most this long, even if playback will have to stop and
+    /// buffer again later. `None` waits until it can play to the end without stopping.
+    pub max_wait: Option<Duration>,
+}
+
+pub struct Buffered {
+    source: FfmpegSource,
+    shared: Arc<Shared>,
+    info: StreamInfo,
+    max_wait: Option<Duration>,
+    alpha: Vec<u8>,
+    /// Last time a buffering message was logged.
+    logged: Option<Instant>,
+    producer: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    cache: AlphaCache,
+    total: Option<u64>,
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// Where the player wants frames from (set on seek); taken by the producer.
+    request: Option<u64>,
+    loading: bool,
+    error: Option<String>,
+    /// Where the video really ends, once the producer has decoded that far. The frame
+    /// count from the container is only an estimate.
+    end: Option<u64>,
+    stop: bool,
+    rate: Rate,
+}
+
+impl Buffered {
+    /// `seed` gives a rough first-frame mask for each run (RVM). `decode` must give frames
+    /// of the size `seed` accepts.
+    pub fn new(
+        video: &Path,
+        decode: DecodeOptions,
+        seed: Box<dyn Matter>,
+        opts: BufferOptions,
+    ) -> anyhow::Result<Self> {
+        let source = FfmpegSource::open(video, decode.clone())?;
+        let info = source.info();
+        let key = cache_key(video, &info, &opts.worker)?;
+        let path = opts.cache_root.join(key).join("alpha.cache");
+        let cache = AlphaCache::open(&path, info.width, info.height)?;
+        if cache.len() > 0 {
+            log::info!("matte cache has {} frames already ({})", cache.len(), path.display());
+        }
+        let shared = Arc::new(Shared {
+            cache,
+            total: info.frames,
+            state: Mutex::new(State { request: Some(decode.start_frame), loading: true, ..Default::default() }),
+            wake: Condvar::new(),
+        });
+        let producer = {
+            let shared = shared.clone();
+            let video = video.to_path_buf();
+            let worker = opts.worker.clone();
+            std::thread::Builder::new().name("matanyone2".into()).spawn(move || {
+                let result = produce(&shared, &video, decode, seed, &worker);
+                let mut st = shared.state.lock().unwrap();
+                st.loading = false;
+                if let Err(e) = result {
+                    st.error = Some(format!("{e:#}"));
+                }
+                drop(st);
+                shared.wake.notify_all();
+            })?
+        };
+        Ok(Self {
+            source,
+            shared,
+            info,
+            max_wait: opts.max_wait,
+            alpha: vec![0; info.width as usize * info.height as usize],
+            logged: None,
+            producer: Some(producer),
+        })
+    }
+}
+
+impl Drop for Buffered {
+    fn drop(&mut self) {
+        self.shared.state.lock().unwrap().stop = true;
+        self.shared.wake.notify_all();
+        // Don't wait for the producer: it may be in the middle of a slow model call. It
+        // stops at its next step, and the worker exits when its input closes.
+        drop(self.producer.take());
+    }
+}
+
+impl Provider for Buffered {
+    fn info(&self) -> StreamInfo {
+        self.info
+    }
+
+    fn seek(&mut self, index: u64) -> anyhow::Result<()> {
+        self.source.seek(index)?;
+        self.shared.state.lock().unwrap().request = Some(index);
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+
+    fn readiness(&mut self, index: u64, lead: bool) -> anyhow::Result<Readiness> {
+        let (rate, loading, error, end) = {
+            let st = self.shared.state.lock().unwrap();
+            (st.rate.fps(), st.loading, st.error.clone(), st.end)
+        };
+        if end.is_some_and(|e| index >= e) {
+            return Ok(Readiness::Ready); // the end: the next frame is None
+        }
+        let have = self.shared.cache.first_missing(index) - index;
+        let remaining = end.or(self.shared.total).map(|t| t.saturating_sub(index));
+        if let Some(e) = error {
+            // Without the producer, only what's cached can play.
+            if have == 0 && remaining != Some(0) {
+                anyhow::bail!("MatAnyone 2 failed: {e}");
+            }
+            return Ok(Readiness::Ready);
+        }
+        if !lead || remaining.is_some_and(|r| have >= r) {
+            return Ok(if have > 0 { Readiness::Ready } else { Readiness::Buffering(0.0) });
+        }
+        let need = needed_lead(remaining, rate, self.info.fps, self.max_wait);
+        let ready = need.is_some_and(|n| have >= n);
+        if !ready && self.logged.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            self.logged = Some(Instant::now());
+            match (rate, need) {
+                (Some(r), Some(n)) => log::info!(
+                    "buffering: matting at {r:.1} fps (video is {:.0} fps), {} of {} ready; about {} to go",
+                    self.info.fps,
+                    format_time(have as f64 / self.info.fps),
+                    format_time(n as f64 / self.info.fps),
+                    format_time((n - have) as f64 / r),
+                ),
+                _ if loading && have == 0 => log::info!("buffering: starting MatAnyone 2..."),
+                _ => log::info!("buffering: measuring matting speed..."),
+            }
+        }
+        Ok(match need {
+            _ if ready => {
+                self.logged = None;
+                Readiness::Ready
+            }
+            Some(n) => Readiness::Buffering((have as f32 / n.max(1) as f32).min(0.99)),
+            None => Readiness::Buffering(0.0),
+        })
+    }
+
+    fn next(&mut self) -> anyhow::Result<Option<Frame>> {
+        let index = self.source.position();
+        let Some(mut frame) = self.source.next_frame()? else { return Ok(None) };
+        // Readiness said it's there; if it isn't (a race with a seek), wait for it.
+        if !self.shared.cache.get(index, &mut self.alpha)? {
+            if !self.shared.cache.wait_for(index, Duration::from_secs(30)) {
+                anyhow::bail!("frame {index} never got matted");
+            }
+            self.shared.cache.get(index, &mut self.alpha)?;
+        }
+        frame.set_alpha(&self.alpha);
+        Ok(Some(frame))
+    }
+
+    fn skip(&mut self) -> anyhow::Result<bool> {
+        Ok(self.source.next_frame()?.is_some())
+    }
+
+    fn ready_slices(&self, slices: usize) -> Vec<u8> {
+        match self.shared.total {
+            Some(t) => self.shared.cache.coverage(t, slices),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// How many frames must be matted ahead before playing from a point with `remaining`
+/// frames left, if matting runs at `rate` fps and the video at `fps`. `None` while the
+/// rate is unknown. Playback consumes `fps` frames a second while matting adds `rate`,
+/// so with a lead of `L` frames it runs dry after `L / (fps - rate)` seconds; playing
+/// `remaining` frames without stopping needs `L = remaining * (1 - rate / fps)`.
+fn needed_lead(remaining: Option<u64>, rate: Option<f64>, fps: f64, max_wait: Option<Duration>) -> Option<u64> {
+    let rate = rate?;
+    // A couple of seconds' margin for speed changes (memory frames, other GPU users).
+    let margin = 2.0 * fps;
+    let shortfall = (1.0 - rate / fps).max(0.0) * 1.1;
+    let mut need = match remaining {
+        Some(r) => r as f64 * shortfall + margin,
+        // Unknown length: buffer a minute's worth of the shortfall.
+        None => 60.0 * fps * shortfall + margin,
+    };
+    if let Some(w) = max_wait {
+        need = need.min((rate * w.as_secs_f64()).max(margin));
+    }
+    if let Some(r) = remaining {
+        need = need.min(r as f64);
+    }
+    Some(need.ceil() as u64)
+}
+
+/// Throughput over the last few seconds.
+#[derive(Default)]
+struct Rate {
+    done: VecDeque<Instant>,
+    /// The measurement before the last restart, used until there's a new one.
+    previous: Option<f64>,
+}
+
+impl Rate {
+    const WINDOW: Duration = Duration::from_secs(6);
+    /// Frames to see before trusting the measurement.
+    const MIN_FRAMES: usize = 12;
+
+    fn add(&mut self, t: Instant) {
+        self.done.push_back(t);
+        while self.done.len() > Self::MIN_FRAMES && t.duration_since(self.done[0]) > Self::WINDOW {
+            self.done.pop_front();
+        }
+    }
+
+    /// Start measuring afresh (a new run's first frame is slow), keeping the last
+    /// measurement as an estimate meanwhile.
+    fn restart(&mut self) {
+        self.previous = self.measured().or(self.previous);
+        self.done.clear();
+    }
+
+    fn fps(&self) -> Option<f64> {
+        self.measured().or(self.previous)
+    }
+
+    fn measured(&self) -> Option<f64> {
+        let (first, last) = (self.done.front()?, self.done.back()?);
+        let span = last.duration_since(*first).as_secs_f64();
+        (self.done.len() >= Self::MIN_FRAMES && span > 0.0).then(|| (self.done.len() - 1) as f64 / span)
+    }
+}
+
+/// The producer: keeps the worker busy matting frames from the last requested position
+/// onwards, skipping frames already in the cache.
+fn produce(
+    shared: &Arc<Shared>,
+    video: &Path,
+    decode: DecodeOptions,
+    mut seed: Box<dyn Matter>,
+    cfg: &WorkerConfig,
+) -> anyhow::Result<()> {
+    let mut source = FfmpegSource::open(video, decode)?;
+    let info = source.info();
+    let (w, h) = (info.width, info.height);
+    let (mut input, mut output) = worker::spawn(cfg)?;
+    shared.state.lock().unwrap().loading = false;
+    log::info!("MatAnyone 2 ready");
+
+    // Frames sent to the worker, in order, so results can be matched up.
+    let (sent_tx, sent_rx) = std::sync::mpsc::channel::<u64>();
+    let reader = {
+        let shared = shared.clone();
+        std::thread::Builder::new().name("matanyone2-out".into()).spawn(move || -> anyhow::Result<()> {
+            let mut alpha = vec![0; w as usize * h as usize];
+            for index in sent_rx {
+                if !output.read(&mut alpha) {
+                    anyhow::bail!("the MatAnyone 2 worker stopped; see its messages above");
+                }
+                shared.cache.insert(index, &alpha)?;
+                shared.state.lock().unwrap().rate.add(Instant::now());
+            }
+            Ok(())
+        })?
+    };
+
+    // Next frame to send, and whether the worker is in a run that continues to it.
+    let mut next: Option<u64> = None;
+    let mut seeded = false;
+    let mut rgb = vec![0u8; w as usize * h as usize * 3];
+    let result = loop {
+        // Follow the player's latest seek.
+        let request = {
+            let mut st = shared.state.lock().unwrap();
+            loop {
+                if st.stop {
+                    break None;
+                }
+                if let Some(r) = st.request.take() {
+                    break Some(Some(r));
+                }
+                if next.is_some() {
+                    break Some(None);
+                }
+                st = shared.wake.wait(st).unwrap();
+            }
+        };
+        let Some(request) = request else { break Ok(()) };
+        if let Some(from) = request {
+            let start = shared.cache.first_missing(from);
+            if Some(start) != next {
+                next = Some(start);
+                seeded = false;
+            }
+        }
+        let Some(index) = next else { continue };
+        if shared.state.lock().unwrap().end.is_some_and(|e| index >= e) {
+            next = None;
+            continue;
+        }
+        if shared.cache.contains(index) {
+            // Ran into frames matted earlier: carry on after them.
+            next = Some(shared.cache.first_missing(index));
+            seeded = false;
+            continue;
+        }
+        if source.position() != index {
+            source.seek(index)?;
+        }
+        let Some(frame) = source.next_frame()? else {
+            // The end of the video (possibly earlier than its estimated length).
+            let mut st = shared.state.lock().unwrap();
+            st.end = Some(st.end.map_or(index, |e| e.min(index)));
+            next = None;
+            continue;
+        };
+        if !seeded {
+            let mask = seed_mask(seed.as_mut(), &frame)?;
+            let coverage = mask.iter().filter(|m| **m > 0).count() as f64 / mask.len() as f64;
+            log::info!(
+                "matting from {} (subject covers {:.0}% of the first frame)",
+                format_time(index as f64 / info.fps),
+                coverage * 100.0
+            );
+            if coverage < 0.002 {
+                log::warn!("RVM found no one in this frame to start from; the matte may be empty");
+            }
+            input.start(w, h, &mask)?;
+            shared.state.lock().unwrap().rate.restart();
+            seeded = true;
+        }
+        for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
+            dst.copy_from_slice(&src[..3]);
+        }
+        if let Err(e) = input.frame(w, h, &rgb) {
+            break Err(e);
+        }
+        if sent_tx.send(index).is_err() {
+            break Err(anyhow::anyhow!("lost the MatAnyone 2 reader"));
+        }
+        next = Some(index + 1);
+    };
+    drop(sent_tx);
+    drop(input);
+    match reader.join() {
+        Ok(Err(e)) => return Err(e),
+        Err(_) => anyhow::bail!("MatAnyone 2 reader panicked"),
+        Ok(Ok(())) => {}
+    }
+    result
+}
+
+/// A rough mask of the subject in `frame` (0 or 255 per pixel), from a few passes of a
+/// live matter (so RVM's recurrent state settles on this frame).
+fn seed_mask(seed: &mut dyn Matter, frame: &Frame) -> anyhow::Result<Vec<u8>> {
+    seed.reset();
+    let mut f = frame.clone();
+    for _ in 0..6 {
+        f = frame.clone();
+        seed.process(&mut f)?;
+    }
+    Ok(f.rgba.as_chunks::<4>().0.iter().map(|p| if p[3] > 128 { 255 } else { 0 }).collect())
+}
+
+/// Identifies a video and the settings its matte depends on, so the cache is reused only
+/// when it would give the same result.
+fn cache_key(video: &Path, info: &StreamInfo, cfg: &WorkerConfig) -> anyhow::Result<String> {
+    let path = std::path::absolute(video)?;
+    let meta = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let text = format!(
+        "{}|{}|{:?}|{}x{}|matanyone2|{}|v1",
+        path.display(),
+        meta.len(),
+        modified.map(|d| d.as_secs()),
+        info.width,
+        info.height,
+        cfg.max_size
+    );
+    // FNV-1a: stable across Rust versions, unlike DefaultHasher.
+    let hash = text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let stem: String = path
+        .file_stem()
+        .map(|s| {
+            s.to_string_lossy()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(40)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(format!("{stem}-{hash:016x}"))
+}
+
+/// The per-user cache directory: `$CAMEO_CACHE`, or the platform's usual place.
+pub fn default_cache_root() -> PathBuf {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = env("CAMEO_CACHE") {
+        return dir;
+    }
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library/Caches"))
+    } else {
+        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))
+    };
+    base.unwrap_or_else(std::env::temp_dir).join("cameo")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn python() -> Option<&'static str> {
+        ["python3", "python"]
+            .into_iter()
+            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+    }
+
+    fn wait(b: &mut Buffered, index: u64, lead: bool) -> anyhow::Result<()> {
+        let t0 = Instant::now();
+        while b.readiness(index, lead)? != Readiness::Ready {
+            anyhow::ensure!(t0.elapsed() < Duration::from_secs(30), "timed out waiting for frame {index}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    /// The fake worker's "alpha" is the red channel, so every frame can be checked.
+    fn check(frame: &Frame, what: &str) {
+        for p in frame.rgba.as_chunks::<4>().0 {
+            assert_eq!(p[3], p[0], "{what}: alpha doesn't match the frame");
+        }
+    }
+
+    /// The whole buffered path with a stand-in worker: matting ahead, seeking to unmatted
+    /// parts, reusing the cache in a later session, and failing cleanly.
+    #[test]
+    fn mattes_ahead_seeks_and_reuses_the_cache() {
+        let Some(python) = python() else {
+            eprintln!("python not found; skipping");
+            return;
+        };
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("cameo-buffered-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=96x64:rate=25:duration=4"])
+                .args(["-g", "10", "-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ma2_worker.py");
+        let opts = |python: &str, cache: &str| BufferOptions {
+            worker: WorkerConfig {
+                python: python.into(),
+                source: None,
+                max_size: 720,
+                script_dir: root.join("worker"),
+                script: Some(fake.clone()),
+            },
+            cache_root: root.join(cache),
+            max_wait: None,
+        };
+        let open = |o: BufferOptions, start: u64| {
+            let decode = DecodeOptions { start_frame: start, ..Default::default() };
+            Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), o).unwrap()
+        };
+
+        // Start part-way in, play a little, then seek back to the (unmatted) start.
+        let mut b = open(opts(python, "cache"), 40);
+        wait(&mut b, 40, true).unwrap();
+        for i in 40..50 {
+            check(&b.next().unwrap().unwrap(), &format!("frame {i}"));
+        }
+        assert!(!b.shared.cache.contains(0), "nothing before the start should be matted yet");
+        b.seek(0).unwrap();
+        wait(&mut b, 0, true).unwrap();
+        check(&b.next().unwrap().unwrap(), "frame 0 after seeking");
+        // The producer fills the gap, then stops at the part already matted.
+        wait(&mut b, 0, true).unwrap();
+        let t0 = Instant::now();
+        while b.shared.cache.len() < 100 {
+            assert!(t0.elapsed() < Duration::from_secs(30), "only {} frames matted", b.shared.cache.len());
+            b.seek(b.shared.cache.first_missing(0).min(99)).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(b);
+
+        // A later session plays from the cache, even with no working worker.
+        let mut b = open(opts("/nonexistent/python", "cache"), 0);
+        wait(&mut b, 0, true).unwrap();
+        b.seek(77).unwrap();
+        for i in 77..100 {
+            wait(&mut b, i, false).unwrap();
+            check(&b.next().unwrap().unwrap(), &format!("cached frame {i}"));
+        }
+        drop(b);
+
+        // Reaching the end is ready (the next frame is None), not an endless wait.
+        let mut b = open(opts(python, "cache"), 95);
+        for _ in 95..100 {
+            assert!(b.next().unwrap().is_some());
+        }
+        wait(&mut b, 100, true).unwrap();
+        assert!(b.next().unwrap().is_none());
+        drop(b);
+
+        // Nothing cached and no worker: an error, not an endless wait.
+        let mut b = open(opts("/nonexistent/python", "empty"), 0);
+        let t0 = Instant::now();
+        let err = loop {
+            match b.readiness(0, true) {
+                Err(e) => break e,
+                Ok(_) => assert!(t0.elapsed() < Duration::from_secs(10), "no error reported"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(format!("{err:#}").contains("MatAnyone 2"), "{err:#}");
+        drop(b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lead_lets_playback_reach_the_end() {
+        // 20 fps matting, 25 fps video, 1000 frames left: needs 1000 * 0.2 * 1.1 + 50.
+        assert_eq!(needed_lead(Some(1000), Some(20.0), 25.0, None), Some(270));
+        // Faster than real time: just the margin.
+        assert_eq!(needed_lead(Some(1000), Some(30.0), 25.0, None), Some(50));
+        // Never more than what's left.
+        assert_eq!(needed_lead(Some(30), Some(5.0), 25.0, None), Some(30));
+        // Unknown speed: wait.
+        assert_eq!(needed_lead(Some(1000), None, 25.0, None), None);
+        // A cap on the wait: at most 10 s of matting at 20 fps.
+        assert_eq!(needed_lead(Some(100_000), Some(20.0), 25.0, Some(Duration::from_secs(10))), Some(200));
+    }
+
+    /// Check the arithmetic by simulation: with the computed lead, playback never catches up.
+    #[test]
+    fn simulated_playback_never_stalls() {
+        let (rate, fps, total) = (17.6, 25.0, 6000u64);
+        let lead = needed_lead(Some(total), Some(rate), fps, None).unwrap() as f64;
+        let wait = lead / rate;
+        for frame in 0..total {
+            let shown_at = wait + frame as f64 / fps;
+            let matted = (shown_at * rate).floor() as u64;
+            assert!(matted > frame, "frame {frame} shown at {shown_at:.1}s before it was matted");
+        }
+    }
+
+    #[test]
+    fn rate_needs_enough_samples() {
+        let mut r = Rate::default();
+        let t0 = Instant::now();
+        for i in 0..5 {
+            r.add(t0 + Duration::from_millis(50 * i));
+        }
+        assert_eq!(r.fps(), None);
+        for i in 5..20 {
+            r.add(t0 + Duration::from_millis(50 * i));
+        }
+        assert!((r.fps().unwrap() - 20.0).abs() < 0.01);
+        // After a restart the old figure stands in until there's a new one.
+        r.restart();
+        assert!((r.fps().unwrap() - 20.0).abs() < 0.01);
+        for i in 0..13 {
+            r.add(t0 + Duration::from_secs(10) + Duration::from_millis(100 * i));
+        }
+        assert!((r.fps().unwrap() - 10.0).abs() < 0.01);
+    }
+}

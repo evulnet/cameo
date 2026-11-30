@@ -85,3 +85,47 @@ fn letterboxes_to_exact_size() {
     assert!(px(160, 90) > 235, "centre should be white");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn seeks_to_exact_frames() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cameo-test-seek-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("testsrc.mp4");
+    // Keyframes every 8 frames, so seeks land between keyframes and must decode forward.
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=2"])
+        .args(["-g", "8", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "failed to generate test clip");
+
+    let mut src = FfmpegSource::open(&clip, DecodeOptions::default()).unwrap();
+    assert_eq!(src.info().frames, Some(50));
+    let mut all = Vec::new();
+    while let Some(f) = src.next_frame().unwrap() {
+        all.push(f.rgba);
+    }
+    assert_eq!(all.len(), 50);
+
+    for index in [13u64, 3, 40, 49, 0, 21] {
+        src.seek(index).unwrap();
+        let f = src.next_frame().unwrap().unwrap();
+        assert!(f.rgba == all[index as usize], "frame after seeking to {index} differs");
+        assert_eq!(f.pts, src.info().pts(index));
+        let next = src.next_frame().unwrap();
+        if let Some(n) = next {
+            assert!(n.rgba == all[index as usize + 1], "frame after {index} differs");
+        } else {
+            assert_eq!(index, 49);
+        }
+    }
+    let mut late = FfmpegSource::open(&clip, DecodeOptions { start_frame: 30, ..Default::default() }).unwrap();
+    assert!(late.next_frame().unwrap().unwrap().rgba == all[30]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

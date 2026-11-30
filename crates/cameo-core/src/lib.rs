@@ -47,11 +47,18 @@ pub struct StreamInfo {
     pub height: u32,
     /// Frames per second. Falls back to 30 if the container doesn't say.
     pub fps: f64,
+    /// Number of frames, if known (estimated from the duration for most containers).
+    pub frames: Option<u64>,
 }
 
 impl StreamInfo {
     pub fn frame_duration(&self) -> Duration {
         Duration::from_secs_f64(1.0 / self.fps)
+    }
+
+    /// Presentation time of frame `index`.
+    pub fn pts(&self, index: u64) -> Duration {
+        Duration::from_secs_f64(index as f64 / self.fps)
     }
 }
 
@@ -72,6 +79,8 @@ pub trait FrameSource: Send {
     fn info(&self) -> StreamInfo;
     /// Returns `Ok(None)` at end of stream.
     fn next_frame(&mut self) -> Result<Option<Frame>>;
+    /// Continue from frame `index` (0-based); the next `next_frame` returns that frame.
+    fn seek(&mut self, index: u64) -> Result<()>;
 }
 
 /// Writes a subject matte into a frame's alpha channel.
@@ -107,7 +116,8 @@ mod tests {
 
     #[test]
     fn frame_duration_from_fps() {
-        let info = StreamInfo { width: 1, height: 1, fps: 25.0 };
+        let info = StreamInfo { width: 1, height: 1, fps: 25.0, frames: None };
         assert_eq!(info.frame_duration(), Duration::from_millis(40));
+        assert_eq!(info.pts(50), Duration::from_secs(2));
     }
 }

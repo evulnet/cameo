@@ -18,7 +18,7 @@ anyhow = "1"
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 pollster = "1"
 # Forwards tracing events (used by ort) to the `log` crate, so env_logger shows them.
 tracing = { version = "0.1", default-features = false, features = ["std", "log"] }

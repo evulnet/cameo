@@ -4,11 +4,14 @@ Play a video with the background removed, so the subject floats on your desktop
 in a transparent, always-on-top, click-through window.
 
 Cameo separates the subject with [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting)
-(or a simple chroma key) and renders the result with `wgpu`. It works in two modes:
+(fast, real time), [MatAnyone 2](https://github.com/pq-yang/MatAnyone2) (much cleaner
+edges, slower than real time, so playback buffers first), or a simple chroma key. It
+renders the result with `wgpu`. Ways to use it:
 
-- **Real time** (`cameo play`): decode, matte, and show each frame live.
-- **Offline** (`cameo render`): matte the whole video once, at any speed, and write a
-  file with an alpha channel. Play that back later with `--matte none`, at no inference cost.
+- **Play** (`cameo play`): show the video as an overlay, matting as it goes, with
+  pause and seeking.
+- **Offline** (`cameo render`): matte the whole video once and write a file with an
+  alpha channel. Play that back later with `--matte none`, at no inference cost.
 
 > Status: early prototype. The pipeline works end to end. The transparent window
 > still needs testing on each platform (see [Platform notes](#platform-notes)).
@@ -22,8 +25,23 @@ You need [Rust](https://rustup.rs) and `ffmpeg`/`ffprobe` on your `PATH`.
 cargo run --release -- play my-video.mp4 --loop
 ```
 
-By default clicks pass through the overlay. To move it, pass `--interactive`; then you
-can drag the subject around and press Esc to quit. Otherwise press Ctrl+C in the terminal.
+Clicks on the transparent parts of the overlay go to the windows underneath. Click the
+subject (or press **Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and a seek
+bar, and these controls work:
+
+| Input | Action |
+|---|---|
+| Space or K | Pause / play |
+| Left / Right | Back / forward 5 s (with Shift: 30 s) |
+| J / L | Back / forward 10 s |
+| 0-9, Home | Jump to 0%-90%, to the start |
+| Click or drag on the bar | Seek |
+| Drag the subject | Move the overlay |
+| Esc, or click anywhere else | Unfocus |
+| Q | Quit (or Ctrl+C in the terminal) |
+
+`--interactive` makes the whole window take the mouse instead. `--start 1:30` starts part-way in.
+On Linux the overlay can't see where the mouse is while clicks pass through, so use the hotkey.
 
 ```sh
 # How fast is matting on this machine? (no window, works over SSH)
@@ -109,6 +127,46 @@ With TensorRT the whole pipeline, decode included, runs at about 110 fps. About 
 the 5.7 ms is copying the frame to and from the GPU, which a zero-copy pipeline
 (see the roadmap) would remove.
 
+## High-quality matting: MatAnyone 2
+
+RVM is fast but its edges are soft: a pale halo of background shows around the subject,
+most visibly on a busy desktop. [MatAnyone 2](https://github.com/pq-yang/MatAnyone2)
+(CVPR 2026) gives much tighter edges, but it runs slower than real time. With
+`--matte matanyone2`, Cameo mattes ahead of playback into a cache on disk and starts
+playing once it can play through to the end without stopping:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup-matanyone2.ps1   # or scripts/setup-matanyone2.sh
+cameo play my-video.mp4 --matte matanyone2
+```
+
+The setup script makes `matanyone2-env/` with Python, PyTorch and MatAnyone 2 (about 6 GB).
+Cameo finds it in the current directory or next to the executable (or set
+`--ma2-python` and `--ma2-source`). The model weights download on first use.
+
+- Each frame is matted once. The cache (about 40 KB per 1080p frame, in the user cache
+  directory or `--cache-dir`) is reused when you seek back or play the video again.
+  The seek bar shows which parts are ready.
+- Seeking into an unmatted part restarts matting there and buffers again. MatAnyone 2
+  needs to be told who to follow, so RVM (`--model`, `--accel`) finds the subject in the first frame.
+- How long the first wait is depends on the video's length: with matting at 70% of real
+  time, playing to the end needs about a third of the remaining video matted first.
+  `--buffer-max 60` starts after at most a minute, buffering again later if needed.
+- `--ma2-size` sets the resolution MatAnyone 2 works at (the shorter side, default 720).
+
+RTX 5070 Ti, 1080p source at 25 fps:
+
+| `--ma2-size` | Matting speed | Wait before playing to the end of a 10-minute video |
+|---|---|---|
+| 1080 | 5.5 fps | about 40 min |
+| 720 (default) | 16-17 fps | about 6 min |
+| 540 | 21 fps | about 2 min |
+
+At 720 the edges look nearly as sharp as at 1080; at 540 they're slightly softer.
+
+MatAnyone 2 is under the [NTU S-Lab License 1.0](https://github.com/pq-yang/MatAnyone2/blob/main/LICENSE.txt):
+**non-commercial use only**. It isn't bundled with Cameo; the setup script downloads it.
+
 ## How it works
 
 ```
@@ -119,24 +177,28 @@ cameo-matte     writes the subject matte into the alpha channel (RVM via ONNX Ru
 cameo-overlay   winit window (transparent, borderless, always on top, click-through) + wgpu
 ```
 
-Decoding and matting run on a worker thread, paced to the video's frame rate. If matting
-can't keep up, frames are dropped so playback stays in sync.
+Decoding and matting run on a worker thread, paced to the video's frame rate. If live
+matting can't keep up, frames are dropped so playback stays in sync. MatAnyone 2 runs in
+a Python process that Cameo feeds frames to; its mattes go into the disk cache, and
+playback reads them from there.
 
 ## Platform notes
 
 | Platform | Transparent overlay |
 |---|---|
-| macOS | Expected to work (Metal) |
-| Windows | Needs testing. wgpu surfaces may report opaque-only alpha on some backends; DirectComposition support may be needed |
+| macOS | Expected to work (Metal); not yet tested |
+| Windows | Works (DX12 presenting through DirectComposition) |
 | Linux X11 | Needs a running compositor |
 | Linux Wayland | Works on compositors that allow transparent windows; GNOME doesn't keep it always on top |
 
 ## Roadmap
 
-- [ ] Verify the overlay on Windows, macOS, and Linux
-- [ ] Global hotkey to show/hide and toggle click-through
+- [x] Overlay on Windows
+- [ ] Verify the overlay on macOS and Linux
+- [x] Global hotkey, click-to-focus, pause and seeking
+- [x] Higher-quality matting (MatAnyone 2) with buffered playback
+- [ ] Faster MatAnyone 2 (CUDA graphs or an ONNX/TensorRT export) to buffer less
 - [ ] Zero-copy GPU path (hardware decode -> inference -> present without CPU copies)
-- [ ] Higher-quality offline models (BiRefNet / BEN2) with temporal smoothing
 - [ ] Wallpaper mode (render behind desktop icons)
 - [ ] Multi-monitor placement and per-monitor DPI
 
@@ -145,5 +207,6 @@ can't keep up, frames are dropped so playback stays in sync.
 Cameo is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 The Robust Video Matting models are **not** included. They are downloaded separately by
-`scripts/fetch-models.*` and are licensed under GPL-3.0 by their authors. The NVIDIA
+`scripts/fetch-models.*` and are licensed under GPL-3.0 by their authors. MatAnyone 2,
+downloaded by `scripts/setup-matanyone2.*`, is for non-commercial use only (NTU S-Lab License 1.0). The NVIDIA
 libraries fetched by `scripts/fetch-gpu-runtime.ps1` are under NVIDIA's licenses.

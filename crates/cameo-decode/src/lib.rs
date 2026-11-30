@@ -21,6 +21,8 @@ pub struct DecodeOptions {
     pub size: Option<(u32, u32)>,
     /// Restart from the beginning at end of stream.
     pub looping: bool,
+    /// Start at this frame instead of the first.
+    pub start_frame: u64,
     /// Path to the ffmpeg binary directory; defaults to looking up `PATH`.
     pub ffmpeg_dir: Option<PathBuf>,
 }
@@ -31,6 +33,7 @@ pub struct FfmpegSource {
     info: StreamInfo,
     child: Child,
     reader: BufReader<ChildStdout>,
+    /// Index of the next frame to be read.
     frame_index: u64,
     /// PTS offset accumulated across loops.
     loop_offset: Duration,
@@ -41,26 +44,31 @@ impl FfmpegSource {
         let path = path.as_ref().to_path_buf();
         let probed = probe(&path, &opts)?;
         let info = match (opts.size, opts.width) {
-            (Some((width, height)), _) => StreamInfo { width, height, fps: probed.fps },
+            (Some((width, height)), _) => StreamInfo { width, height, ..probed },
             (None, Some(w)) => {
                 let h = ((probed.height as f64 * w as f64 / probed.width as f64) / 2.0).round() as u32 * 2;
-                StreamInfo { width: w, height: h.max(2), fps: probed.fps }
+                StreamInfo { width: w, height: h.max(2), ..probed }
             }
             (None, None) => probed,
         };
-        let (child, reader) = spawn(&path, &opts, &info)?;
-        log::info!("decoding {} as {}x{} @ {:.3} fps", path.display(), info.width, info.height, info.fps);
-        Ok(Self { path, opts, info, child, reader, frame_index: 0, loop_offset: Duration::ZERO })
+        let start = opts.start_frame;
+        let (child, reader) = spawn(&path, &opts, &info, start)?;
+        log::debug!("decoding {} as {}x{} @ {:.3} fps", path.display(), info.width, info.height, info.fps);
+        Ok(Self { path, opts, info, child, reader, frame_index: start, loop_offset: Duration::ZERO })
     }
 
-    fn restart(&mut self) -> Result<()> {
+    /// Index of the frame the next `next_frame` call returns.
+    pub fn position(&self) -> u64 {
+        self.frame_index
+    }
+
+    fn respawn(&mut self, index: u64) -> Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let (child, reader) = spawn(&self.path, &self.opts, &self.info)?;
+        let (child, reader) = spawn(&self.path, &self.opts, &self.info, index)?;
         self.child = child;
         self.reader = reader;
-        self.loop_offset += self.info.frame_duration() * self.frame_index as u32;
-        self.frame_index = 0;
+        self.frame_index = index;
         Ok(())
     }
 }
@@ -71,7 +79,7 @@ impl FrameSource for FfmpegSource {
     }
 
     fn next_frame(&mut self) -> Result<Option<Frame>> {
-        let pts = self.loop_offset + self.info.frame_duration() * self.frame_index as u32;
+        let pts = self.loop_offset + self.info.pts(self.frame_index);
         let mut frame = Frame::new(self.info.width, self.info.height, pts);
         match read_full(&mut self.reader, &mut frame.rgba)? {
             true => {
@@ -79,7 +87,8 @@ impl FrameSource for FfmpegSource {
                 Ok(Some(frame))
             }
             false if self.opts.looping && self.frame_index > 0 => {
-                self.restart()?;
+                self.loop_offset += self.info.pts(self.frame_index);
+                self.respawn(0)?;
                 self.next_frame()
             }
             false => {
@@ -90,6 +99,13 @@ impl FrameSource for FfmpegSource {
                 Ok(None)
             }
         }
+    }
+
+    fn seek(&mut self, index: u64) -> Result<()> {
+        if index != self.frame_index {
+            self.respawn(index)?;
+        }
+        Ok(())
     }
 }
 
@@ -128,7 +144,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<StreamInfo> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames:format=duration",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -142,18 +158,22 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<StreamInfo> {
 }
 
 fn parse_probe(text: &str) -> Result<StreamInfo> {
-    let (mut width, mut height, mut avg, mut real) = (None, None, None, None);
+    let (mut width, mut height, mut avg, mut real, mut count, mut duration) = (None, None, None, None, None, None);
     for line in text.lines() {
         match line.split_once('=') {
             Some(("width", v)) => width = v.trim().parse().ok(),
             Some(("height", v)) => height = v.trim().parse().ok(),
             Some(("avg_frame_rate", v)) => avg = parse_rate(v),
             Some(("r_frame_rate", v)) => real = parse_rate(v),
+            Some(("nb_frames", v)) => count = v.trim().parse::<u64>().ok().filter(|n| *n > 0),
+            Some(("duration", v)) => duration = v.trim().parse::<f64>().ok().filter(|d| *d > 0.0),
             _ => {}
         }
     }
+    let fps = avg.or(real).unwrap_or(30.0);
+    let frames = count.or(duration.map(|d| (d * fps).round() as u64));
     match (width, height) {
-        (Some(width), Some(height)) => Ok(StreamInfo { width, height, fps: avg.or(real).unwrap_or(30.0) }),
+        (Some(width), Some(height)) => Ok(StreamInfo { width, height, fps, frames }),
         _ => Err(Error::Decode("no video stream found".into())),
     }
 }
@@ -164,9 +184,16 @@ fn parse_rate(s: &str) -> Option<f64> {
     (n > 0.0 && d > 0.0).then(|| n / d)
 }
 
-fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo) -> Result<(Child, BufReader<ChildStdout>)> {
+fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64) -> Result<(Child, BufReader<ChildStdout>)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]).arg(path);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if start > 0 {
+        // As an input option -ss is frame-accurate: ffmpeg seeks to the keyframe before and
+        // discards frames earlier than the target. Aim half a frame early so rounding in the
+        // container's timestamps can't skip the wanted frame.
+        cmd.args(["-ss", &format!("{:.6}", (start as f64 - 0.5) / info.fps)]);
+    }
+    cmd.arg("-i").arg(path);
     let (w, h) = (info.width, info.height);
     let filter = match opts.size {
         Some(_) => format!(
@@ -192,9 +219,15 @@ mod tests {
 
     #[test]
     fn parses_probe_output() {
-        let info = parse_probe("width=1920\nheight=1080\nr_frame_rate=30000/1001\navg_frame_rate=0/0\n").unwrap();
+        let info = parse_probe(
+            "width=1920\nheight=1080\nr_frame_rate=30000/1001\navg_frame_rate=0/0\nnb_frames=N/A\nduration=10.010000\n",
+        )
+        .unwrap();
         assert_eq!((info.width, info.height), (1920, 1080));
         assert!((info.fps - 29.97).abs() < 0.01);
+        assert_eq!(info.frames, Some(300));
+        let info = parse_probe("width=2\nheight=2\navg_frame_rate=25/1\nnb_frames=7\nduration=1.0\n").unwrap();
+        assert_eq!(info.frames, Some(7));
     }
 
     #[test]

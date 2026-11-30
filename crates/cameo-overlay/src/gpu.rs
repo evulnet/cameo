@@ -4,6 +4,22 @@ use anyhow::Context;
 use cameo_core::{Frame, StreamInfo};
 use winit::window::Window;
 
+/// Slices of the timeline in the seek bar's "ready" texture.
+pub const READY_SLICES: u32 = 512;
+
+/// Per-frame drawing parameters. Keep in sync with `Params` in shader.wgsl.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Ui {
+    pub highlight: bool,
+    pub show_bar: bool,
+    pub progress: f32,
+    /// Progress towards being able to play, 0..1, while buffering.
+    pub buffering: Option<f32>,
+    pub paused: bool,
+    /// Seek bar track in window pixels: x0, y0, x1, y1.
+    pub bar: [f32; 4],
+}
+
 pub struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -14,6 +30,10 @@ pub struct Gpu {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     texture: wgpu::Texture,
+    params: wgpu::Buffer,
+    ready: wgpu::Texture,
+    premultiply: f32,
+    opacity: f32,
     size: (u32, u32),
 }
 
@@ -84,16 +104,25 @@ impl Gpu {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let ready = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ready"),
+            size: wgpu::Extent3d { width: READY_SLICES, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let ready_view = ready.create_view(&wgpu::TextureViewDescriptor::default());
+
         let premultiply = matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied) as u32 as f32;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
-            size: 16,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bytes: Vec<u8> =
-            [premultiply, opacity.clamp(0.0, 1.0), 0.0, 0.0].iter().flat_map(|f| f.to_ne_bytes()).collect();
-        queue.write_buffer(&params, 0, &bytes);
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -127,10 +156,11 @@ impl Gpu {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ready_view) },
             ],
         });
 
-        Ok(Self {
+        let gpu = Self {
             surface,
             device,
             queue,
@@ -139,8 +169,56 @@ impl Gpu {
             pipeline,
             bind_group,
             texture,
+            params,
+            ready,
+            premultiply,
+            opacity: opacity.clamp(0.0, 1.0),
             size: (info.width, info.height),
-        })
+        };
+        gpu.set_ui(&Ui::default());
+        gpu.set_ready(&[]);
+        Ok(gpu)
+    }
+
+    pub fn set_ui(&self, ui: &Ui) {
+        let flag = |b: bool| b as u32 as f32;
+        let values = [
+            self.premultiply,
+            self.opacity,
+            flag(ui.highlight),
+            flag(ui.show_bar),
+            ui.progress,
+            ui.buffering.unwrap_or(-1.0),
+            flag(ui.paused),
+            self.config.width as f32,
+            ui.bar[0],
+            ui.bar[1],
+            ui.bar[2],
+            ui.bar[3],
+        ];
+        let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        self.queue.write_buffer(&self.params, 0, &bytes);
+    }
+
+    /// How ready each slice of the timeline is, 0..255; resampled to [`READY_SLICES`].
+    pub fn set_ready(&self, slices: &[u8]) {
+        let data: Vec<u8> = (0..READY_SLICES as usize)
+            .map(|i| match slices.len() {
+                0 => 0,
+                n => slices[i * n / READY_SLICES as usize],
+            })
+            .collect();
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.ready,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(READY_SLICES), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: READY_SLICES, height: 1, depth_or_array_layers: 1 },
+        );
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

@@ -9,3 +9,4 @@
 /gpu-runtime/
 /target-*/
 __pycache__/
+/matanyone2-env/

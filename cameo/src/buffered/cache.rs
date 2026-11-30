@@ -1,0 +1,256 @@
+//! Matted alpha planes on disk, one compressed record per frame, so a slow model only
+//! ever processes each frame once: replays and seeks into matted parts are instant.
+//!
+//! The file is append-only: a header, then records of (frame index u64, length u32,
+//! LZ4 data). The index lives in memory and is rebuilt by scanning the file on open;
+//! a torn record at the end (from a crash) is cut off.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+
+const MAGIC: &[u8; 8] = b"CAMEOAC1";
+const HEADER: u64 = 16;
+const RECORD_HEADER: usize = 12;
+
+pub struct AlphaCache {
+    width: u32,
+    height: u32,
+    inner: Mutex<Inner>,
+    added: Condvar,
+}
+
+struct Inner {
+    file: File,
+    end: u64,
+    /// (offset of the data, compressed length) per frame.
+    index: Vec<Option<(u64, u32)>>,
+    count: u64,
+}
+
+impl AlphaCache {
+    /// Opens the cache at `path`, or creates it. A file for a different frame size is replaced.
+    pub fn open(path: &Path, width: u32, height: u32) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let mut inner = Inner { file: file.try_clone()?, end: HEADER, index: Vec::new(), count: 0 };
+        match read_header(&mut file)? {
+            Some((w, h)) if (w, h) == (width, height) => inner.scan(width as usize * height as usize)?,
+            found => {
+                if found.is_some() {
+                    log::warn!("matte cache {} is for another frame size; starting over", path.display());
+                }
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(MAGIC)?;
+                file.write_all(&width.to_le_bytes())?;
+                file.write_all(&height.to_le_bytes())?;
+            }
+        }
+        Ok(Self { width, height, inner: Mutex::new(inner), added: Condvar::new() })
+    }
+
+    fn plane(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    pub fn insert(&self, frame: u64, alpha: &[u8]) -> anyhow::Result<()> {
+        if alpha.len() != self.plane() {
+            bail!("alpha plane is {} bytes, expected {}", alpha.len(), self.plane());
+        }
+        let data = lz4_flex::block::compress(alpha);
+        let mut record = Vec::with_capacity(RECORD_HEADER + data.len());
+        record.extend_from_slice(&frame.to_le_bytes());
+        record.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        record.extend_from_slice(&data);
+        let mut inner = self.inner.lock().unwrap();
+        let at = inner.end;
+        inner.file.seek(SeekFrom::Start(at))?;
+        inner.file.write_all(&record).context("writing the matte cache")?;
+        inner.end += record.len() as u64;
+        inner.set(frame, at + RECORD_HEADER as u64, data.len() as u32);
+        drop(inner);
+        self.added.notify_all();
+        Ok(())
+    }
+
+    pub fn contains(&self, frame: u64) -> bool {
+        self.inner.lock().unwrap().has(frame)
+    }
+
+    /// Reads frame `frame`'s alpha into `out`; `false` if it isn't cached.
+    pub fn get(&self, frame: u64, out: &mut [u8]) -> anyhow::Result<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some((offset, len)) = inner.index.get(frame as usize).copied().flatten() else { return Ok(false) };
+        let mut data = vec![0; len as usize];
+        inner.file.seek(SeekFrom::Start(offset))?;
+        inner.file.read_exact(&mut data)?;
+        drop(inner);
+        let n = lz4_flex::block::decompress_into(&data, out).context("corrupt matte cache record")?;
+        if n != self.plane() {
+            bail!("matte cache record has {n} bytes, expected {}", self.plane());
+        }
+        Ok(true)
+    }
+
+    /// Waits up to `timeout` for frame `frame` to be added.
+    pub fn wait_for(&self, frame: u64, timeout: Duration) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let (inner, _) = self.added.wait_timeout_while(inner, timeout, |i| !i.has(frame)).unwrap();
+        inner.has(frame)
+    }
+
+    /// The first frame at or after `from` that isn't cached (`from` itself if it isn't).
+    pub fn first_missing(&self, from: u64) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        (from..).find(|f| !inner.has(*f)).unwrap()
+    }
+
+    /// Fraction of each of `slices` equal parts of frames `0..total` that is cached, 0..255.
+    pub fn coverage(&self, total: u64, slices: usize) -> Vec<u8> {
+        let inner = self.inner.lock().unwrap();
+        (0..slices as u64)
+            .map(|s| {
+                let (a, b) =
+                    (s * total / slices as u64, ((s + 1) * total / slices as u64).max(s * total / slices as u64 + 1));
+                let have = (a..b).filter(|f| inner.has(*f)).count() as u64;
+                (have * 255 / (b - a)) as u8
+            })
+            .collect()
+    }
+
+    pub fn len(&self) -> u64 {
+        self.inner.lock().unwrap().count
+    }
+}
+
+impl Inner {
+    fn has(&self, frame: u64) -> bool {
+        matches!(self.index.get(frame as usize), Some(Some(_)))
+    }
+
+    fn set(&mut self, frame: u64, offset: u64, len: u32) {
+        let i = frame as usize;
+        if i >= self.index.len() {
+            self.index.resize(i + 1, None);
+        }
+        if self.index[i].replace((offset, len)).is_none() {
+            self.count += 1;
+        }
+    }
+
+    /// Rebuilds the index from the records after the header.
+    fn scan(&mut self, plane: usize) -> anyhow::Result<()> {
+        let size = self.file.metadata()?.len();
+        let mut pos = HEADER;
+        let mut head = [0u8; RECORD_HEADER];
+        while pos + RECORD_HEADER as u64 <= size {
+            self.file.seek(SeekFrom::Start(pos))?;
+            self.file.read_exact(&mut head)?;
+            let frame = u64::from_le_bytes(head[..8].try_into().unwrap());
+            let len = u32::from_le_bytes(head[8..].try_into().unwrap());
+            let data = pos + RECORD_HEADER as u64;
+            // LZ4 never grows data by more than a small fraction; anything bigger is garbage.
+            if data + len as u64 > size || len as usize > plane + plane / 64 + 64 || frame > 1 << 40 {
+                break;
+            }
+            self.set(frame, data, len);
+            pos = data + len as u64;
+        }
+        if pos < size {
+            log::warn!("matte cache: discarding {} bytes of incomplete data at the end", size - pos);
+            self.file.set_len(pos)?;
+        }
+        self.end = pos;
+        Ok(())
+    }
+}
+
+fn read_header(file: &mut File) -> anyhow::Result<Option<(u32, u32)>> {
+    let mut h = [0u8; HEADER as usize];
+    file.seek(SeekFrom::Start(0))?;
+    if file.read_exact(&mut h).is_err() || &h[..8] != MAGIC {
+        return Ok(None);
+    }
+    Ok(Some((u32::from_le_bytes(h[8..12].try_into().unwrap()), u32::from_le_bytes(h[12..].try_into().unwrap()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cameo-cache-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("alpha.cache")
+    }
+
+    fn plane(seed: u8) -> Vec<u8> {
+        (0..64 * 32).map(|i| if (i % 64) < 20 + seed as usize { 255 } else { (i % 7) as u8 * seed }).collect()
+    }
+
+    #[test]
+    fn stores_reloads_and_survives_a_torn_write() {
+        let path = temp("reload");
+        let cache = AlphaCache::open(&path, 64, 32).unwrap();
+        for f in [0u64, 1, 2, 10] {
+            cache.insert(f, &plane(f as u8)).unwrap();
+        }
+        assert_eq!(cache.first_missing(0), 3);
+        assert_eq!(cache.first_missing(10), 11);
+        assert_eq!(cache.len(), 4);
+        drop(cache);
+
+        // Simulate a crash halfway through writing a record.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[11, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 1, 2, 3]).unwrap();
+        drop(f);
+
+        let cache = AlphaCache::open(&path, 64, 32).unwrap();
+        assert_eq!(cache.len(), 4);
+        let mut out = vec![0; 64 * 32];
+        for f in [0u64, 1, 2, 10] {
+            assert!(cache.get(f, &mut out).unwrap());
+            assert_eq!(out, plane(f as u8), "frame {f}");
+        }
+        assert!(!cache.get(3, &mut out).unwrap());
+        cache.insert(3, &plane(3)).unwrap();
+        assert_eq!(cache.first_missing(0), 4);
+        drop(cache);
+        assert!(AlphaCache::open(&path, 64, 32).unwrap().contains(3));
+
+        // Another size starts over.
+        let cache = AlphaCache::open(&path, 32, 32).unwrap();
+        assert_eq!(cache.len(), 0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reports_coverage_per_slice() {
+        let path = temp("coverage");
+        let cache = AlphaCache::open(&path, 8, 8).unwrap();
+        for f in 0..5 {
+            cache.insert(f, &[0; 64]).unwrap();
+        }
+        // 10 frames in 2 slices: the first is fully cached, the second empty.
+        assert_eq!(cache.coverage(10, 2), vec![255, 0]);
+        assert_eq!(cache.coverage(10, 4), vec![255, 255, 0, 0]);
+        // More slices than frames still works.
+        assert_eq!(cache.coverage(2, 4).len(), 4);
+        assert!(cache.wait_for(4, Duration::ZERO));
+        assert!(!cache.wait_for(5, Duration::from_millis(1)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

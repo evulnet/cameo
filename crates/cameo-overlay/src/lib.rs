@@ -2,23 +2,30 @@
 //!
 //! Frames arrive through an [`OverlayHandle`] from any thread; the event loop
 //! must own the main thread (a requirement on macOS).
+//!
+//! Clicks pass through the transparent parts of the window. Clicking the subject
+//! focuses the overlay: it gets an outline and a seek bar, and takes keyboard
+//! controls (see [`Control`]). Clicking anywhere else, or pressing Esc, unfocuses it.
+//! A global hotkey toggles focus too.
 
+mod cursor;
 mod gpu;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cameo_core::{Frame, StreamInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::event::{ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 #[derive(Debug, Clone)]
 pub struct OverlayOptions {
-    /// Let mouse clicks pass through to the windows underneath.
-    /// When off, you can drag the subject around and press Esc to quit.
+    /// Let clicks on transparent pixels pass through to the windows underneath.
+    /// When off, the whole window takes the mouse.
     pub click_through: bool,
     /// Window size as a fraction of the video's size.
     pub scale: f64,
@@ -26,18 +33,45 @@ pub struct OverlayOptions {
     pub position: Option<(i32, i32)>,
     /// Overall opacity multiplier, 0..1.
     pub opacity: f32,
+    /// Global hotkey that toggles focus, e.g. "ctrl+alt+KeyC"; `None` for none.
+    pub hotkey: Option<String>,
 }
 
 impl Default for OverlayOptions {
     fn default() -> Self {
-        Self { click_through: true, scale: 1.0, position: None, opacity: 1.0 }
+        Self { click_through: true, scale: 1.0, position: None, opacity: 1.0, hotkey: None }
     }
+}
+
+/// What the user asked for through the overlay's controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Control {
+    TogglePause,
+    /// Jump by this many seconds (negative for back).
+    SeekBy(f64),
+    /// Jump to this fraction of the video, 0..1.
+    SeekTo(f64),
+}
+
+/// Playback state shown in the seek bar.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlaybackStatus {
+    /// Position as a fraction of the video, 0..1.
+    pub progress: f32,
+    pub paused: bool,
+    /// While waiting for enough matted frames to play smoothly: progress towards that, 0..1.
+    pub buffering: Option<f32>,
+    /// How much of each slice of the timeline is matted already, 0..255. Empty if
+    /// matting happens live.
+    pub ready: Vec<u8>,
 }
 
 pub enum OverlayEvent {
     Frame(Frame),
+    Status(PlaybackStatus),
     /// The stream ended or failed; close the window.
     Finished,
+    Hotkey,
 }
 
 /// Cheap to clone; send frames to the overlay from any thread.
@@ -48,6 +82,10 @@ impl OverlayHandle {
     /// Returns `false` once the window has closed.
     pub fn send(&self, frame: Frame) -> bool {
         self.0.send_event(OverlayEvent::Frame(frame)).is_ok()
+    }
+
+    pub fn status(&self, status: PlaybackStatus) {
+        let _ = self.0.send_event(OverlayEvent::Status(status));
     }
 
     pub fn finish(&self) {
@@ -70,8 +108,32 @@ impl Overlay {
     }
 
     /// Runs until the window is closed or [`OverlayHandle::finish`] is called.
-    pub fn run(self, info: StreamInfo, opts: OverlayOptions) -> anyhow::Result<()> {
-        let mut app = App { info, opts, window: None, gpu: None, pending: None, error: None };
+    /// `controls` receives the user's playback requests.
+    pub fn run(
+        self,
+        info: StreamInfo,
+        opts: OverlayOptions,
+        controls: impl FnMut(Control) + 'static,
+    ) -> anyhow::Result<()> {
+        let mut app = App {
+            info,
+            opts,
+            proxy: self.event_loop.create_proxy(),
+            controls: Box::new(controls),
+            window: None,
+            gpu: None,
+            pending: None,
+            shown: None,
+            status: PlaybackStatus::default(),
+            focused: false,
+            hittest: true,
+            cursor: None,
+            modifiers: ModifiersState::empty(),
+            scrubbing: false,
+            ui: gpu::Ui::default(),
+            hotkey: None,
+            error: None,
+        };
         self.event_loop.run_app(&mut app)?;
         match app.error {
             Some(e) => Err(e),
@@ -80,13 +142,34 @@ impl Overlay {
     }
 }
 
+/// How often to check what's under the mouse while clicks pass through.
+const CURSOR_POLL: Duration = Duration::from_millis(16);
+/// Alpha above which a pixel counts as part of the subject for clicks, 0..255.
+const HIT_ALPHA: u8 = 96;
+
 struct App {
     info: StreamInfo,
     opts: OverlayOptions,
+    proxy: EventLoopProxy<OverlayEvent>,
+    controls: Box<dyn FnMut(Control)>,
     window: Option<Arc<Window>>,
     gpu: Option<gpu::Gpu>,
     /// Latest frame not yet drawn. Older undrawn frames are dropped.
     pending: Option<Frame>,
+    /// The frame on screen, for hit testing.
+    shown: Option<Frame>,
+    status: PlaybackStatus,
+    /// The user is interacting with the overlay: outline, seek bar and keys are on.
+    focused: bool,
+    /// Whether the window currently takes mouse input.
+    hittest: bool,
+    /// Mouse position in window pixels, while it's over the window and taking input.
+    cursor: Option<PhysicalPosition<f64>>,
+    modifiers: ModifiersState,
+    /// Dragging the playhead.
+    scrubbing: bool,
+    ui: gpu::Ui,
+    hotkey: Option<global_hotkey::GlobalHotKeyManager>,
     error: Option<anyhow::Error>,
 }
 
@@ -108,14 +191,40 @@ impl App {
         }
         attrs = platform::attributes(attrs);
         let window = Arc::new(el.create_window(attrs)?);
-        if self.opts.click_through
-            && let Err(e) = window.set_cursor_hittest(false)
-        {
-            log::warn!("click-through not supported here: {e}");
-        }
         self.gpu = Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity)?);
         self.window = Some(window);
+        if self.opts.click_through {
+            if !cursor::AVAILABLE {
+                log::info!("can't track the mouse here: clicks pass through until the hotkey focuses the overlay");
+            }
+            self.set_hittest(false);
+        }
+        self.register_hotkey();
         Ok(())
+    }
+
+    fn register_hotkey(&mut self) {
+        use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+        let Some(text) = self.opts.hotkey.clone() else { return };
+        let result = (|| -> anyhow::Result<GlobalHotKeyManager> {
+            let key: HotKey = text.parse()?;
+            let manager = GlobalHotKeyManager::new()?;
+            manager.register(key)?;
+            Ok(manager)
+        })();
+        match result {
+            Ok(manager) => {
+                let proxy = self.proxy.clone();
+                GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                    if e.state == HotKeyState::Pressed {
+                        let _ = proxy.send_event(OverlayEvent::Hotkey);
+                    }
+                }));
+                log::info!("press {text} to focus the overlay");
+                self.hotkey = Some(manager);
+            }
+            Err(e) => log::warn!("couldn't register the hotkey {text}: {e}"),
+        }
     }
 
     fn position(&self, el: &ActiveEventLoop, size: PhysicalSize<u32>) -> Option<PhysicalPosition<i32>> {
@@ -135,14 +244,193 @@ impl App {
         self.error = Some(e);
         el.exit();
     }
+
+    fn set_hittest(&mut self, on: bool) {
+        if on == self.hittest {
+            return;
+        }
+        let Some(w) = &self.window else { return };
+        match w.set_cursor_hittest(on) {
+            Ok(()) => self.hittest = on,
+            Err(e) => log::warn!("click-through not supported here: {e}"),
+        }
+        if !on {
+            self.cursor = None;
+        }
+    }
+
+    /// The seek bar's track, in window pixels.
+    fn bar_rect(&self) -> [f32; 4] {
+        let Some(w) = &self.window else { return [0.0; 4] };
+        let size = w.inner_size();
+        let (wd, ht) = (size.width as f32, size.height as f32);
+        let unit = (w.scale_factor() as f32).max(1.0);
+        let h = 6.0 * unit;
+        let margin = 24.0 * unit;
+        // Leave room on the left for the pause/buffering icon.
+        [margin + 4.0 * h, ht - margin - h, wd - margin, ht - margin]
+    }
+
+    /// Generous hit area around the bar, so it's easy to click.
+    fn on_bar(&self, p: PhysicalPosition<f64>) -> bool {
+        let [x0, y0, x1, y1] = self.bar_rect();
+        let slack = (y1 - y0) * 2.0;
+        let (x, y) = (p.x as f32, p.y as f32);
+        self.bar_visible() && x >= x0 - slack && x <= x1 + slack && y >= y0 - slack && y <= y1 + slack
+    }
+
+    fn bar_fraction(&self, p: PhysicalPosition<f64>) -> f64 {
+        let [x0, _, x1, _] = self.bar_rect();
+        ((p.x as f32 - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) as f64
+    }
+
+    fn bar_visible(&self) -> bool {
+        self.focused || self.status.buffering.is_some()
+    }
+
+    /// Whether window pixel `p` shows the subject.
+    fn on_subject(&self, p: PhysicalPosition<f64>) -> bool {
+        let (Some(frame), Some(w)) = (&self.shown, &self.window) else { return false };
+        let size = w.inner_size();
+        let fx = p.x * frame.width as f64 / size.width.max(1) as f64;
+        let fy = p.y * frame.height as f64 / size.height.max(1) as f64;
+        // Look at a few pixels around the point, so thin limbs and soft edges still count.
+        [(0, 0), (-2, 0), (2, 0), (0, -2), (0, 2)].iter().any(|(dx, dy)| {
+            let (x, y) = (fx as i64 + dx, fy as i64 + dy);
+            (0..frame.width as i64).contains(&x)
+                && (0..frame.height as i64).contains(&y)
+                && frame.rgba[(y as usize * frame.width as usize + x as usize) * 4 + 3] >= HIT_ALPHA
+        })
+    }
+
+    /// While clicks pass through, take the mouse only over the subject (and the seek bar
+    /// when it's shown), so clicks anywhere else reach the windows underneath.
+    fn poll_cursor(&mut self) {
+        if !self.opts.click_through || self.scrubbing {
+            return;
+        }
+        let Some(w) = &self.window else { return };
+        let inside = cursor::global_position(w.scale_factor()).and_then(|global| {
+            let origin = w.inner_position().ok()?;
+            let size = w.inner_size();
+            let p = PhysicalPosition::new(global.0 - origin.x as f64, global.1 - origin.y as f64);
+            (p.x >= 0.0 && p.y >= 0.0 && p.x < size.width as f64 && p.y < size.height as f64).then_some(p)
+        });
+        let take = match inside {
+            Some(p) => self.on_subject(p) || self.on_bar(p),
+            // Mouse position unknown on this platform: take input only while focused.
+            None if !cursor::AVAILABLE => self.focused,
+            None => false,
+        };
+        self.set_hittest(take);
+        if take && inside.is_some() {
+            // The window may not have had a CursorMoved yet when the click comes.
+            self.cursor = inside;
+        }
+    }
+
+    fn set_focus(&mut self, on: bool) {
+        if on == self.focused {
+            return;
+        }
+        self.focused = on;
+        log::debug!("overlay {}", if on { "focused" } else { "unfocused" });
+        if !on {
+            self.scrubbing = false;
+        }
+        self.refresh_ui();
+    }
+
+    fn refresh_ui(&mut self) {
+        let ui = gpu::Ui {
+            highlight: self.focused,
+            show_bar: self.bar_visible(),
+            progress: self.status.progress,
+            buffering: self.status.buffering,
+            paused: self.status.paused,
+            bar: self.bar_rect(),
+        };
+        if ui != self.ui {
+            self.ui = ui;
+            if let Some(gpu) = &self.gpu {
+                gpu.set_ui(&ui);
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn key(&mut self, el: &ActiveEventLoop, key: &Key) {
+        let shift = self.modifiers.shift_key();
+        let step = if shift { 30.0 } else { 5.0 };
+        let control = match key {
+            Key::Named(NamedKey::Escape) => {
+                self.set_focus(false);
+                return;
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("q") => {
+                el.exit();
+                return;
+            }
+            Key::Named(NamedKey::Space) => Control::TogglePause,
+            Key::Character(c) if c == "k" => Control::TogglePause,
+            Key::Named(NamedKey::ArrowLeft) => Control::SeekBy(-step),
+            Key::Named(NamedKey::ArrowRight) => Control::SeekBy(step),
+            Key::Character(c) if c == "j" => Control::SeekBy(-10.0),
+            Key::Character(c) if c == "l" => Control::SeekBy(10.0),
+            Key::Named(NamedKey::Home) => Control::SeekTo(0.0),
+            Key::Character(c) if c.len() == 1 && c.as_bytes()[0].is_ascii_digit() => {
+                Control::SeekTo((c.as_bytes()[0] - b'0') as f64 / 10.0)
+            }
+            _ => return,
+        };
+        (self.controls)(control);
+    }
+
+    fn mouse_down(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        if !self.focused {
+            w.focus_window();
+            self.set_focus(true);
+        }
+        match self.cursor {
+            Some(p) if self.on_bar(p) => {
+                self.scrubbing = true;
+                self.preview_seek(p);
+            }
+            // Anywhere else that takes clicks: move the window by dragging.
+            _ => {
+                let _ = w.drag_window();
+            }
+        }
+    }
+
+    /// Move the playhead under the mouse while scrubbing; seek on release.
+    fn preview_seek(&mut self, p: PhysicalPosition<f64>) {
+        self.status.progress = self.bar_fraction(p) as f32;
+        self.refresh_ui();
+    }
 }
 
 impl ApplicationHandler<OverlayEvent> for App {
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.poll_cursor();
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_none()
             && let Err(e) = self.create_window(el)
         {
             self.fail(el, e);
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.opts.click_through && cursor::AVAILABLE {
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + CURSOR_POLL));
         }
     }
 
@@ -154,6 +442,27 @@ impl ApplicationHandler<OverlayEvent> for App {
                     w.request_redraw();
                 }
             }
+            OverlayEvent::Status(status) => {
+                if status.ready != self.status.ready
+                    && let Some(gpu) = &self.gpu
+                {
+                    gpu.set_ready(&status.ready);
+                }
+                let scrub = self.status.progress;
+                self.status = status;
+                if self.scrubbing {
+                    self.status.progress = scrub;
+                }
+                self.refresh_ui();
+            }
+            OverlayEvent::Hotkey => {
+                let on = !self.focused;
+                if on && let Some(w) = &self.window {
+                    w.focus_window();
+                }
+                self.set_focus(on);
+                self.poll_cursor();
+            }
             OverlayEvent::Finished => el.exit(),
         }
     }
@@ -161,24 +470,45 @@ impl ApplicationHandler<OverlayEvent> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Focused(on) => self.set_focus(on),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput {
-                event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state: ElementState::Pressed, .. },
-                ..
-            } => el.exit(),
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                if let Some(w) = &self.window {
-                    let _ = w.drag_window();
+                event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, ..
+            } => {
+                if self.focused {
+                    self.key(el, &logical_key);
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some(position);
+                if self.scrubbing {
+                    self.preview_seek(position);
+                }
+            }
+            WindowEvent::CursorLeft { .. } if !self.scrubbing => self.cursor = None,
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
+                ElementState::Pressed => self.mouse_down(),
+                ElementState::Released if self.scrubbing => {
+                    self.scrubbing = false;
+                    if let Some(p) = self.cursor {
+                        let fraction = self.bar_fraction(p);
+                        (self.controls)(Control::SeekTo(fraction));
+                    }
+                    self.poll_cursor();
+                }
+                ElementState::Released => {}
+            },
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.refresh_ui();
             }
             WindowEvent::RedrawRequested => {
                 let (Some(gpu), Some(window)) = (&mut self.gpu, &self.window) else { return };
                 if let Some(frame) = self.pending.take() {
                     gpu.upload(&frame);
+                    self.shown = Some(frame);
                 }
                 window.pre_present_notify();
                 if let Err(e) = gpu.render() {

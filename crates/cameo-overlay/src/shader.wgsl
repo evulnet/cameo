@@ -16,13 +16,29 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 // Straight-alpha RGBA8, sRGB-encoded values (deliberately not an sRGB texture: see gpu.rs).
 @group(0) @binding(0) var frame_tex: texture_2d<f32>;
 
+// Keep in sync with `Params` in gpu.rs.
 struct Params {
     // 1.0 if the compositor expects premultiplied alpha, 0.0 for straight alpha.
     premultiply: f32,
     opacity: f32,
-    _pad: vec2<f32>,
+    // 1.0 to outline the subject (the overlay has focus).
+    highlight: f32,
+    // 1.0 to draw the seek bar.
+    show_bar: f32,
+    // Playback position, 0..1.
+    progress: f32,
+    // Progress towards enough buffered matte to play, 0..1; negative when not buffering.
+    buffering: f32,
+    paused: f32,
+    // Window width in pixels.
+    window_width: f32,
+    // Seek bar track in window pixels: x0, y0, x1, y1.
+    bar: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
+
+// How much of each slice of the timeline is ready to play (matted), one texel per slice.
+@group(0) @binding(2) var ready_tex: texture_2d<f32>;
 
 fn premultiplied(p: vec2<i32>) -> vec4<f32> {
     let last = vec2<i32>(textureDimensions(frame_tex)) - 1;
@@ -33,15 +49,98 @@ fn premultiplied(p: vec2<i32>) -> vec4<f32> {
 // Bilinear filtering by hand, on premultiplied texels. Hardware filtering would blend
 // straight-alpha texels, letting the (meaningless) colour of transparent pixels bleed
 // into the subject's edges whenever the overlay is scaled.
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let pos = in.uv * vec2<f32>(textureDimensions(frame_tex)) - 0.5;
+fn subject(uv: vec2<f32>) -> vec4<f32> {
+    let pos = uv * vec2<f32>(textureDimensions(frame_tex)) - 0.5;
     let base = floor(pos);
     let f = pos - base;
     let i = vec2<i32>(base);
     let top = mix(premultiplied(i), premultiplied(i + vec2<i32>(1, 0)), f.x);
     let bottom = mix(premultiplied(i + vec2<i32>(0, 1)), premultiplied(i + vec2<i32>(1, 1)), f.x);
-    let c = mix(top, bottom, f.y) * params.opacity;
+    return mix(top, bottom, f.y);
+}
+
+fn alpha_at(p: vec2<f32>) -> f32 {
+    let last = vec2<i32>(textureDimensions(frame_tex)) - 1;
+    return textureLoad(frame_tex, clamp(vec2<i32>(p), vec2<i32>(0), last), 0).a;
+}
+
+// A glow just outside the subject's edge: the strongest alpha nearby, where this pixel
+// itself is transparent. Reaches about 4 window pixels out, whatever the overlay's scale.
+fn outline(uv: vec2<f32>) -> f32 {
+    let dims = vec2<f32>(textureDimensions(frame_tex));
+    let step = 2.0 * dims.x / max(params.window_width, 1.0);
+    let center = uv * dims;
+    var near = 0.0;
+    for (var k = 0; k < 12; k++) {
+        let angle = f32(k) * 0.5235988;
+        let dir = vec2<f32>(cos(angle), sin(angle)) * step;
+        near = max(near, max(alpha_at(center + dir), alpha_at(center + dir * 2.0)));
+    }
+    return clamp(near - alpha_at(center), 0.0, 1.0);
+}
+
+fn over(top: vec4<f32>, bottom: vec4<f32>) -> vec4<f32> {
+    return top + bottom * (1.0 - top.a);
+}
+
+fn rgba(rgb: vec3<f32>, a: f32) -> vec4<f32> {
+    return vec4<f32>(rgb * a, a);
+}
+
+fn inside(p: vec2<f32>, r: vec4<f32>) -> bool {
+    return p.x >= r.x && p.x <= r.z && p.y >= r.y && p.y <= r.w;
+}
+
+const ACCENT = vec3<f32>(0.45, 0.8, 1.0);
+const AMBER = vec3<f32>(1.0, 0.75, 0.3);
+
+// The seek bar on a dark backdrop: track, ready (matted) slices, played part, playhead,
+// and to its left a pause icon or a ring that fills up while buffering. Premultiplied.
+fn seek_bar(p: vec2<f32>) -> vec4<f32> {
+    let b = params.bar;
+    let h = b.w - b.y;
+    let mid = (b.y + b.w) * 0.5;
+    let accent = select(ACCENT, AMBER, params.paused > 0.5);
+    let pad = h * 1.2;
+    let icon = vec2<f32>(b.x - pad - h, mid);
+    var c = vec4<f32>(0.0);
+    if inside(p, vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad, b.w + pad)) {
+        c = rgba(vec3<f32>(0.0), 0.5);
+    }
+    let q = p - icon;
+    if params.buffering >= 0.0 {
+        let ring = 1.0 - smoothstep(0.5, 1.5, abs(length(q) - h * 0.8));
+        let turn = atan2(q.x, -q.y) / 6.2831853 + 0.5;
+        c = over(rgba(AMBER, ring * select(0.3, 1.0, turn <= params.buffering)), c);
+    } else if params.paused > 0.5 {
+        if abs(abs(q.x) - h * 0.45) < h * 0.2 && abs(q.y) < h * 0.8 {
+            c = over(rgba(accent, 1.0), c);
+        }
+    }
+    if inside(p, b) {
+        let t = (p.x - b.x) / max(b.z - b.x, 1.0);
+        let n = i32(textureDimensions(ready_tex).x);
+        let ready = textureLoad(ready_tex, vec2<i32>(clamp(i32(t * f32(n)), 0, n - 1), 0), 0).r;
+        c = over(rgba(vec3<f32>(1.0), 0.2 + 0.35 * ready), c);
+        if t <= params.progress {
+            c = over(rgba(accent, 0.95), c);
+        }
+    }
+    let head = vec2<f32>(mix(b.x, b.z, clamp(params.progress, 0.0, 1.0)), mid);
+    let knob = 1.0 - smoothstep(h - 1.0, h, length(p - head));
+    return over(rgba(vec3<f32>(1.0), knob), c);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    var c = subject(in.uv);
+    if params.highlight > 0.5 {
+        c = over(c, rgba(ACCENT, outline(in.uv) * 0.9));
+    }
+    c *= params.opacity;
+    if params.show_bar > 0.5 {
+        c = over(seek_bar(in.pos.xy), c);
+    }
     if params.premultiply > 0.5 {
         return c;
     }
