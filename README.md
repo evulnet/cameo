@@ -164,17 +164,24 @@ frames, and only the frame itself crosses the bus.
 | RTX 5070 Ti, Windows 11 | CUDA | | 12.0 ms | 11.7 ms |
 | M4 Pro, macOS | CPU / CoreML | 51 ms / 53 ms | not yet measured | |
 
-With TensorRT the whole pipeline, decode included, runs at about 110 fps. About half of
-the 5.7 ms is copying the frame to and from the GPU, which a zero-copy pipeline
-(see the roadmap) would remove.
+With TensorRT the whole pipeline, decode included, runs at about 110 fps.
+
+When playing (not in `cameo bench`) on Windows with CUDA or TensorRT and a specialized
+model, the matted frame doesn't come back to the CPU: TensorRT writes it into a D3D12
+buffer the overlay shares with CUDA, and the overlay copies it into place on the GPU.
+That takes the 1080p TensorRT time from 6.3 to 5.2 ms per frame, with about a quarter
+less CPU use. The overlay reads a frame back a few times a second, for clicks and placement.
+It needs the video width to be a multiple of 64 pixels; otherwise, or with
+`CAMEO_NO_GPU_SHARE=1`, frames go through the CPU as before. Decoding still happens
+on the CPU, so the frame still goes up to the GPU once.
 
 ## High-quality matting: MatAnyone 2
 
 RVM is fast but its edges are soft: a pale halo of background shows around the subject,
 most visibly on a busy desktop. [MatAnyone 2](https://github.com/pq-yang/MatAnyone2)
-(CVPR 2026) gives much tighter edges, but it runs slower than real time. With
-`--matte matanyone2`, Cameo mattes ahead of playback into a cache on disk and starts
-playing once it can play through to the end without stopping:
+(CVPR 2026) gives much tighter edges, but it's heavier. With `--matte matanyone2`, Cameo
+mattes ahead of playback into a cache on disk and starts playing once it can play through
+to the end without stopping:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\setup-matanyone2.ps1   # or scripts/setup-matanyone2.sh
@@ -190,20 +197,29 @@ Cameo finds it in the current directory or next to the executable (or set
   The seek bar shows which parts are ready.
 - Seeking into an unmatted part restarts matting there and buffers again. MatAnyone 2
   needs to be told who to follow, so RVM (`--model`, `--accel`) finds the subject in the first frame.
-- How long the first wait is depends on the video's length: with matting at 70% of real
-  time, playing to the end needs about a third of the remaining video matted first.
-  `--buffer-max 60` starts after at most a minute, buffering again later if needed.
+- When matting is slower than the video, how long the first wait is depends on the
+  video's length: with matting at 70% of real time, playing to the end needs about a third
+  of the remaining video matted first. `--buffer-max 60` starts after at most a minute,
+  buffering again later if needed.
 - `--ma2-size` sets the resolution MatAnyone 2 works at (the shorter side, default 720).
 
 RTX 5070 Ti, 1080p source at 25 fps:
 
-| `--ma2-size` | Matting speed | Wait before playing to the end of a 10-minute video |
-|---|---|---|
-| 1080 | 5.5 fps | about 40 min |
-| 720 (default) | 16-17 fps | about 6 min |
-| 540 | 21 fps | about 2 min |
+| `--ma2-size` | Matting speed | With `CAMEO_MA2_COMPILE=1` | Wait before playing a 10-minute video |
+|---|---|---|---|
+| 1080 | 22 fps | 29 fps | about 1.5 min (none when compiled) |
+| 720 (default) | 48 fps | 66 fps | none |
+| 540 | 83 fps | | none |
 
 At 720 the edges look nearly as sharp as at 1080; at 540 they're slightly softer.
+
+On NVIDIA GPUs the worker replays each part of the network as a recorded CUDA graph,
+keeps the weights in fp16 and uses a faster memory read-out; the mattes match the
+original code's to within fp16 rounding. `CAMEO_MA2_COMPILE=1` also compiles the decoder
+with `torch.compile`. That's about a third faster again, but it needs Triton
+(`pip install "triton-windows<3.8"` on Windows; it comes with PyTorch on Linux).
+Compiling takes over a minute for each new frame size; later runs take about 5 s,
+using PyTorch's cache. Other GPUs and the CPU run the original code.
 
 MatAnyone 2 is under the [NTU S-Lab License 1.0](https://github.com/pq-yang/MatAnyone2/blob/main/LICENSE.txt):
 **non-commercial use only**. It isn't bundled with Cameo; the setup script downloads it.
@@ -241,8 +257,9 @@ playback reads them from there.
 - [x] Global hotkey, click-to-focus, pause and seeking
 - [x] Higher-quality matting (MatAnyone 2) with buffered playback
 - [x] Sound, volume, playlists, a launcher and Windows right-click menu entries
-- [ ] Faster MatAnyone 2 (CUDA graphs or an ONNX/TensorRT export) to buffer less
-- [ ] Zero-copy GPU path (hardware decode -> inference -> present without CPU copies)
+- [x] Faster MatAnyone 2 (CUDA graphs, fp16 weights): real time at 720p
+- [x] Matted frames stay on the GPU (CUDA -> D3D12) on Windows
+- [ ] Hardware decoding straight into GPU memory (NVDEC), for a fully zero-copy pipeline
 - [ ] Wallpaper mode (render behind desktop icons)
 - [ ] Multi-monitor placement and per-monitor DPI
 
@@ -250,7 +267,8 @@ playback reads them from there.
 
 Cameo is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-The Robust Video Matting models are **not** included. They are downloaded separately by
-`scripts/fetch-models.*` and are licensed under GPL-3.0 by their authors. MatAnyone 2,
+The Robust Video Matting models are licensed under GPL-3.0 by their authors. They aren't
+in this repository (`scripts/fetch-models.*` downloads them); the release packages include
+the standard model, with its license note in `models/LICENSE-RVM.txt`. MatAnyone 2,
 downloaded by `scripts/setup-matanyone2.*`, is for non-commercial use only (NTU S-Lab License 1.0). The NVIDIA
 libraries fetched by `scripts/fetch-gpu-runtime.ps1` are under NVIDIA's licenses.

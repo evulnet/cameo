@@ -10,28 +10,296 @@ Protocol, all integers little-endian u32:
     b"S" w h + w*h bytes   start a new run with this mask (0/255) for its first frame
     b"F" w h + w*h*3 bytes RGB frame; the worker answers with w*h bytes of alpha
     b"Q"                   quit
+Cameo may send several frames before reading their results; they come back in order.
 Errors go to stderr, and the worker exits.
+
+On NVIDIA GPUs the model runs much faster than MatAnyone 2's own inference code, with the
+same results (to within fp16 rounding); see speed_up(). --plain turns that off.
 
 MatAnyone 2 (https://github.com/pq-yang/MatAnyone2) is under the NTU S-Lab License 1.0:
 non-commercial use only.
 """
 import argparse
+import os
+import queue
 import struct
 import sys
+import threading
 
 PROTOCOL = 1
 
 
-def read_exact(stream, n):
-    buf = bytearray(n)
-    view = memoryview(buf)
+def read_exact(stream, view):
     got = 0
-    while got < n:
+    while got < len(view):
         k = stream.readinto(view[got:])
         if not k:
             raise EOFError
         got += k
-    return buf
+
+
+def log(msg):
+    print(f"matanyone2 worker: {msg}", file=sys.stderr, flush=True)
+
+
+def speed_up(net, dev):
+    """Makes MatAnyone 2 (at the commit the setup scripts install) fast on CUDA.
+
+    Its inference code launches over a thousand small GPU kernels per frame, and Python
+    spends longer launching them than the GPU spends running them. So:
+    - The network's parts run as CUDA graphs: each is recorded once per input shape and then
+      replayed with a single launch.
+    - Memory read-out computes the similarity with the query on the rows, so the top-k runs
+      along contiguous memory (about 3x faster), and reads out only the top-k values
+      instead of multiplying by a mostly zero affinity matrix.
+    - Weights are stored in fp16 where autocast would convert them on every use, batch norms
+      are folded into the convolutions before them, bilinear upsampling stays in fp16, and
+      "area" downsampling by whole factors uses a plain average pool.
+    - A data-dependent index (a host sync, which CUDA graphs can't contain) is replaced by
+      the equivalent masking.
+    """
+    import math
+    import types
+
+    import torch
+    import torch.nn.functional as F
+    from torch.utils._pytree import tree_flatten, tree_unflatten
+    from matanyone2 import InferenceCore
+    from matanyone2.inference import memory_manager
+    from matanyone2.model import group_modules, modules
+    from matanyone2.model.transformer import object_transformer
+
+    # --- Changes that give the same results, without host syncs or wasted work.
+
+    def get_aux_mask(self, logits, selector, seg_pass=False):
+        # As QueryTransformer._get_aux_mask, but rows that would block attention to
+        # everything are unblocked by masking instead of indexing.
+        prob = logits.sigmoid() if selector is None else logits.sigmoid() * selector
+        logits = object_transformer.aggregate(prob, dim=1)
+        foreground = (logits[:, 1:] >= logits.max(dim=1, keepdim=True)[0]).flatten(start_dim=2)
+        rep = (1, 1, self.num_heads, self.num_queries // 2, 1)
+        fg = (~foreground).unsqueeze(2).unsqueeze(2).repeat(*rep).flatten(start_dim=0, end_dim=2)
+        bg = foreground.unsqueeze(2).unsqueeze(2).repeat(*rep).flatten(start_dim=0, end_dim=2)
+        mask = torch.cat([fg, bg], dim=1)
+        return mask & ~mask.all(-1, keepdim=True)
+
+    object_transformer.QueryTransformer._get_aux_mask = get_aux_mask
+
+    def interpolate(input, size=None, scale_factor=None, mode="nearest", align_corners=None, **kw):
+        # "area" by a whole factor is an average pool, which is much faster than the
+        # adaptive pooling F.interpolate uses. (Sizes are padded to multiples of 16.)
+        if mode == "area" and input.dim() == 4 and not kw:
+            ih, iw = input.shape[-2:]
+            if size is not None:
+                oh, ow = (size, size) if isinstance(size, int) else size
+            elif scale_factor is not None:
+                sh, sw = ((scale_factor, scale_factor) if isinstance(scale_factor, (int, float))
+                          else scale_factor)
+                oh, ow = math.floor(ih * sh), math.floor(iw * sw)
+            else:
+                oh = ow = 0
+            if oh > 0 and ow > 0 and ih % oh == 0 and iw % ow == 0:
+                return input if (oh, ow) == (ih, iw) else F.avg_pool2d(input, (ih // oh, iw // ow))
+        return F.interpolate(input, size, scale_factor, mode, align_corners, **kw)
+
+    fast_f = types.ModuleType("matanyone2_functional")
+    fast_f.__dict__.update(F.__dict__)
+    fast_f.interpolate = interpolate
+    for name, mod in list(sys.modules.items()):
+        if name.startswith("matanyone2.") and getattr(mod, "F", None) is F:
+            mod.F = fast_f
+
+    def upsample_groups(g, ratio=2, mode="bilinear", align_corners=False):
+        # Autocast would do this in fp32, widening the decoder's full-resolution features
+        # only for the next convolution to narrow them again.
+        with torch.autocast("cuda", enabled=False):
+            return group_modules.interpolate_groups(g, ratio, mode, align_corners)
+
+    group_modules.upsample_groups = upsample_groups
+    modules.upsample_groups = upsample_groups
+
+    # --- Weights: find the layers that run under autocast (MatAnyone 2 turns it off for some)
+    # and the batch norms that take a convolution's output, with a short run on a dummy image.
+    layers = [m for m in net.modules()
+              if isinstance(m, (torch.nn.Conv2d, torch.nn.Linear, torch.nn.MultiheadAttention))]
+    convs = [m for m in layers if isinstance(m, torch.nn.Conv2d)]
+    bns = [m for m in net.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+    autocast_in = {}
+    conv_out = {}
+    bn_in = {}
+
+    def note_autocast(mod, _):
+        autocast_in.setdefault(id(mod), set()).add(torch.is_autocast_enabled("cuda"))
+
+    def note_conv(mod, _, out):
+        conv_out[id(out)] = mod
+
+    def note_bn(mod, inp):
+        bn_in.setdefault(id(mod), set()).add(conv_out.get(id(inp[0])))
+
+    hooks = [m.register_forward_pre_hook(note_autocast) for m in layers]
+    hooks += [m.register_forward_hook(note_conv) for m in convs]
+    hooks += [m.register_forward_pre_hook(note_bn) for m in bns]
+    with torch.inference_mode(), torch.amp.autocast("cuda"):
+        core = InferenceCore(net, device=dev)
+        img = torch.rand(3, 128, 128, device=dev)
+        mask = torch.zeros(128, 128, device=dev)
+        mask[32:96, 48:80] = 255
+        core.step(img, mask, objects=[1])
+        core.step(img, first_frame_pred=True)
+        for _ in range(7):  # past a memory frame
+            core.step(img)
+        del core
+    for h in hooks:
+        h.remove()
+
+    with torch.no_grad():
+        from torch.nn.utils.fusion import fuse_conv_bn_weights
+        fold = {}
+        for bn in bns:
+            src = bn_in.get(id(bn), set())
+            if len(src) == 1 and None not in src:
+                fold.setdefault(id(next(iter(src))), []).append(bn)
+        folded = set()
+        for conv in convs:
+            bn = fold.get(id(conv))
+            if bn and len(bn) == 1:
+                bn = bn[0]
+                conv.weight, conv.bias = fuse_conv_bn_weights(
+                    conv.weight, conv.bias, bn.running_mean, bn.running_var, bn.eps, bn.weight, bn.bias)
+                folded.add(id(bn))
+        for parent in list(net.modules()):
+            for name, child in list(parent.named_children()):
+                if id(child) in folded:
+                    setattr(parent, name, torch.nn.Identity())
+        half = [m for m in layers if autocast_in.get(id(m)) == {True}]
+        for m in half:
+            for p in m.parameters(recurse=False):
+                p.data = p.data.half()
+
+    # --- Memory read-out.
+
+    def read_core(qk, qe, mk, ms, v, k: int):
+        # qk, qe: B x CK x HW (query key, selection); mk: B x CK x N (memory keys);
+        # ms: B x 1 x N (shrinkage); v: B x CV x N (values). Returns B x CV x HW.
+        # MatAnyone 2's similarity, -|mk|^2.qe + 2 mk.(qk*qe) - qe.qk^2, times ms/sqrt(CK),
+        # as one matmul (padded to a multiple of 8 for tensor cores).
+        ck = mk.shape[1]
+        b_sq = (qe * qk.pow(2)).sum(1, keepdim=True)
+        pad = -(2 * ck + 1) % 8
+        q = torch.cat([qe, 2 * qk * qe, -b_sq, qe.new_zeros(qe.shape[0], pad, qe.shape[2])], 1)
+        m = torch.cat([-mk.pow(2), mk, torch.ones_like(ms), ms.new_zeros(ms.shape[0], pad, ms.shape[2])], 1)
+        m = m * (ms / math.sqrt(ck))
+        sim = torch.bmm(q.transpose(1, 2).half(), m.half())  # B x HW x N, fp16 like the original's
+        top, idx = torch.topk(sim, k=k, dim=2, sorted=False)
+        w = top.exp_()
+        w /= w.sum(2, keepdim=True)
+        b, cv, _ = v.shape
+        hw = idx.shape[1]
+        g = torch.gather(v, 2, idx.view(b, 1, hw * k).expand(b, cv, hw * k)).view(b, cv, hw, k)
+        return (g * w.to(g.dtype).unsqueeze(1)).sum(-1)
+
+    orig_read = memory_manager.MemoryManager.read
+
+    def read(self, pix_feat, query_key, selection, last_mask, network, uncert_output=None,
+             last_msk_value=None, ti=None, last_pix_feat=None, last_pred_mask=None):
+        # MemoryManager.read for what Cameo uses: one object, no long-term memory.
+        buckets = self.work_mem.buckets
+        if (self.use_long_term or uncert_output is not None or len(buckets) != 1
+                or self.chunk_size >= 1 or self.save_aux or len(next(iter(buckets.values()))) != 1):
+            return orig_read(self, pix_feat, query_key, selection, last_mask, network, uncert_output,
+                             last_msk_value, ti, last_pix_feat, last_pred_mask)
+        h, w = pix_feat.shape[-2:]
+        bucket, objects = next(iter(buckets.items()))
+        visual = read_core(query_key.flatten(start_dim=2), selection.flatten(start_dim=2),
+                           self.work_mem.key[bucket], self.work_mem.shrinkage[bucket],
+                           self.work_mem.value[objects[0]], self.top_k)
+        visual = visual.view(pix_feat.shape[0], 1, self.CV, h, w)
+        uncert = network.pred_uncertainty(last_pix_feat, pix_feat, last_pred_mask,
+                                          visual[:, 0] - last_msk_value[:, 0])
+        prob = uncert["prob"].unsqueeze(1)
+        visual = visual * prob + last_msk_value * (1 - prob)
+        pixel = network.pixel_fusion(pix_feat, visual, self._get_sensory_by_ids(objects),
+                                     self._get_mask_by_ids(last_mask, objects))
+        readout, _ = network.readout_query(pixel, self._get_object_mem_by_ids(objects).unsqueeze(2))
+        return {objects[0]: readout[:, 0]}
+
+    memory_manager.MemoryManager.read = read
+
+    # --- CUDA graphs.
+
+    class Graphed:
+        """Runs fn eagerly the first time it sees an input signature, records it as a CUDA
+        graph the second time, and replays that from then on. fn must have no side effects
+        or host syncs. Outputs are copied out of the graph's buffers, so callers can keep
+        them."""
+
+        def __init__(self, fn, pool):
+            self.fn, self.pool = fn, pool
+            self.seen = {}
+
+        def __call__(self, *args, **kwargs):
+            flat, spec = tree_flatten((args, kwargs))
+            key = (repr(spec), tuple((tuple(x.shape), x.dtype, x.stride(), x.device)
+                                     if isinstance(x, torch.Tensor) else x for x in flat))
+            entry = self.seen.get(key)
+            if entry is None:
+                self.seen[key] = False
+                return self.fn(*args, **kwargs)
+            if entry is False:
+                try:
+                    entry = self._capture(flat, spec)
+                except Exception as e:
+                    log(f"running {getattr(self.fn, '__name__', '?')} without a CUDA graph ({e})")
+                    entry = "eager"
+                self.seen[key] = entry
+            if entry == "eager":
+                return self.fn(*args, **kwargs)
+            graph, static_in, static_out, out_spec = entry
+            for s, x in zip(static_in, flat):
+                if s is not None:
+                    s.copy_(x)
+            graph.replay()
+            return tree_unflatten([o.clone() if isinstance(o, torch.Tensor) else o
+                                   for o in static_out], out_spec)
+
+        def _capture(self, flat, spec):
+            static_in = [x.clone() if isinstance(x, torch.Tensor) else None for x in flat]
+            args, kwargs = tree_unflatten([x if s is None else s for s, x in zip(static_in, flat)], spec)
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                self.fn(*args, **kwargs)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self.pool):
+                out = self.fn(*args, **kwargs)
+            out_flat, out_spec = tree_flatten(out)
+            return graph, static_in, out_flat, out_spec
+
+    # Optionally, torch.compile (which needs Triton) fuses the many small element-wise steps
+    # too. It takes a minute or two the first time for each frame size (later runs reuse
+    # its on-disk cache, a few seconds). Not the object transformer: compiled, its results
+    # drift visibly from the original's.
+    compiled = os.environ.get("CAMEO_MA2_COMPILE") == "1"
+    if compiled:
+        import importlib.util
+        if importlib.util.find_spec("triton") is None:
+            log("CAMEO_MA2_COMPILE needs Triton (on Windows: pip install \"triton-windows<3.8\"); not compiling")
+            compiled = False
+
+    def wrap(fn, compile_it):
+        if compiled and compile_it:
+            fn = torch.compile(fn, dynamic=False)
+        return Graphed(fn, pool)
+
+    pool = torch.cuda.graph_pool_handle()
+    read_core = wrap(read_core, True)
+    for name in ["encode_image", "transform_key", "encode_mask", "pred_uncertainty",
+                 "pixel_fusion", "readout_query", "segment"]:
+        setattr(net, name, wrap(getattr(net, name), name != "readout_query"))
+    log(f"sped up: CUDA graphs{', torch.compile' if compiled else ''}, "
+        f"{len(half)} of {len(layers)} layers in fp16, {len(folded)} batch norms folded")
 
 
 def main():
@@ -40,6 +308,8 @@ def main():
                     help="shorter side of the frames the model sees; larger is sharper and slower")
     ap.add_argument("--warmup", type=int, default=10, help="extra passes over each run's first frame")
     ap.add_argument("--device", default=None)
+    ap.add_argument("--plain", action="store_true",
+                    help="run MatAnyone 2's inference code as it is (much slower on CUDA)")
     a = ap.parse_args()
 
     import numpy as np
@@ -51,17 +321,79 @@ def main():
 
     dev = a.device or ("cuda:0" if torch.cuda.is_available() else
                        "mps" if torch.backends.mps.is_available() else "cpu")
-    print(f"matanyone2 worker: loading model on {dev}", file=sys.stderr, flush=True)
+    cuda = dev.startswith("cuda")
+    log(f"loading model on {dev}")
     net = MatAnyone2.from_pretrained("PeiqingYang/MatAnyone2").to(dev).eval()
-    autocast = torch.amp.autocast("cuda", enabled=dev.startswith("cuda"))
+    if cuda and not a.plain:
+        speed_up(net, dev)
 
     inp, out = sys.stdin.buffer, sys.stdout.buffer
     out.write(b"CAMEOMA2" + struct.pack("<I", PROTOCOL))
     out.flush()
 
-    core = None
-    mask = None
-    first = False
+    # stdin and stdout have threads of their own, so the next frame is read while the GPU
+    # works on this one, and results are written while it works on the next. On CUDA the
+    # buffers are pinned, so copies to and from the GPU don't wait for each other.
+    nbuf = 3
+    inbox = queue.Queue()
+    free_in = queue.Queue()
+    in_bufs = []
+
+    def in_buf(n):
+        b = free_in.get() if len(in_bufs) >= nbuf or not free_in.empty() else None
+        if b is None or b.numel() < n:
+            b = torch.empty(n, dtype=torch.uint8, pin_memory=cuda)
+            in_bufs.append(b)
+        return b
+
+    def reader():
+        try:
+            while True:
+                kind = bytearray(1)
+                read_exact(inp, memoryview(kind))
+                if kind == b"Q":
+                    break
+                hdr = bytearray(8)
+                read_exact(inp, memoryview(hdr))
+                w, h = struct.unpack("<II", hdr)
+                n = w * h * 3 if kind == b"F" else w * h
+                buf = in_buf(n) if kind == b"F" else torch.empty(n, dtype=torch.uint8)
+                read_exact(inp, memoryview(buf.numpy())[:n])
+                inbox.put((bytes(kind), w, h, buf))
+        except EOFError:
+            pass
+        except Exception as e:
+            log(f"reading input: {type(e).__name__}: {e}")
+            os._exit(1)
+        inbox.put(None)
+
+    outbox = queue.Queue()
+    free_out = queue.Queue()
+    out_bufs = []
+
+    def out_buf(n):
+        b = free_out.get() if len(out_bufs) >= nbuf else None
+        if b is None or b.numel() < n:
+            b = torch.empty(n, dtype=torch.uint8, pin_memory=cuda)
+            out_bufs.append(b)
+        return b
+
+    def writer():
+        try:
+            while (item := outbox.get()) is not None:
+                done, buf, n = item
+                if done is not None:
+                    done.synchronize()
+                out.write(memoryview(buf.numpy())[:n])
+                out.flush()
+                free_out.put(buf)
+        except Exception as e:
+            log(f"writing output: {type(e).__name__}: {e}")
+            os._exit(1)
+
+    threading.Thread(target=reader, daemon=True).start()
+    writing = threading.Thread(target=writer, daemon=True)
+    writing.start()
 
     def inference_size(h, w):
         s = min(h, w)
@@ -69,52 +401,65 @@ def main():
             return int(h / s * a.max_size), int(w / s * a.max_size)
         return h, w
 
-    with torch.inference_mode(), autocast:
-        while True:
-            try:
-                kind = read_exact(inp, 1)
-            except EOFError:
-                return
-            if kind == b"Q":
-                return
-            w, h = struct.unpack("<II", read_exact(inp, 8))
-            nh, nw = inference_size(h, w)
-            if kind == b"S":
-                m = np.frombuffer(read_exact(inp, w * h), np.uint8).reshape(h, w)
-                # Same clean-up as MatAnyone 2's own video pipeline.
-                m = gen_erosion(gen_dilate(m, 10, 10), 10, 10)
-                mask = torch.from_numpy(np.ascontiguousarray(m)).float().to(dev)
-                if (nh, nw) != (h, w):
-                    mask = F.interpolate(mask[None, None], size=(nh, nw), mode="nearest")[0, 0]
-                core = InferenceCore(net, device=dev)
-                first = True
-            elif kind == b"F":
-                rgb = np.frombuffer(read_exact(inp, w * h * 3), np.uint8).reshape(h, w, 3)
-                if core is None:
-                    raise RuntimeError("frame before the first mask")
-                img = torch.from_numpy(rgb).to(dev).permute(2, 0, 1).float() / 255.0
-                if (nh, nw) != (h, w):
-                    img = F.interpolate(img[None], size=(nh, nw), mode="area")[0]
-                if first:
-                    core.step(img, mask, objects=[1])
-                    for _ in range(a.warmup):
-                        prob = core.step(img, first_frame_pred=True)
-                    first = False
+    core = None
+    mask = None
+    first = False
+    autocast = torch.amp.autocast("cuda", enabled=cuda)
+    try:
+        with torch.inference_mode(), autocast:
+            while (item := inbox.get()) is not None:
+                kind, w, h, buf = item
+                nh, nw = inference_size(h, w)
+                if kind == b"S":
+                    m = buf.numpy().reshape(h, w)
+                    # Same clean-up as MatAnyone 2's own video pipeline.
+                    m = gen_erosion(gen_dilate(m, 10, 10), 10, 10)
+                    mask = torch.from_numpy(np.ascontiguousarray(m)).float().to(dev)
+                    if (nh, nw) != (h, w):
+                        mask = F.interpolate(mask[None, None], size=(nh, nw), mode="nearest")[0, 0]
+                    core = InferenceCore(net, device=dev)
+                    first = True
+                elif kind == b"F":
+                    if core is None:
+                        raise RuntimeError("frame before the first mask")
+                    rgb = buf[:w * h * 3].to(dev, non_blocking=True)
+                    if cuda:
+                        copied = torch.cuda.Event()
+                        copied.record()
+                    img = rgb.view(h, w, 3).permute(2, 0, 1).float() / 255.0
+                    if (nh, nw) != (h, w):
+                        img = F.interpolate(img[None], size=(nh, nw), mode="area")[0]
+                    if first:
+                        core.step(img, mask, objects=[1])
+                        for _ in range(a.warmup):
+                            prob = core.step(img, first_frame_pred=True)
+                        first = False
+                    else:
+                        prob = core.step(img)
+                    pha = core.output_prob_to_mask(prob).float()
+                    if (nh, nw) != (h, w):
+                        pha = F.interpolate(pha[None, None], size=(h, w), mode="bilinear")[0, 0]
+                    pha = (pha.clamp(0, 1) * 255).round().to(torch.uint8).view(-1)
+                    res = out_buf(w * h)
+                    res[:w * h].copy_(pha, non_blocking=cuda)
+                    done = None
+                    if cuda:
+                        done = torch.cuda.Event()
+                        done.record()
+                        copied.synchronize()
+                    free_in.put(buf)
+                    outbox.put((done, res, w * h))
                 else:
-                    prob = core.step(img)
-                pha = core.output_prob_to_mask(prob).float()
-                if (nh, nw) != (h, w):
-                    pha = F.interpolate(pha[None, None], size=(h, w), mode="bilinear")[0, 0]
-                pha = (pha.clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy()
-                out.write(pha.tobytes())
-                out.flush()
-            else:
-                raise RuntimeError(f"unknown message {kind!r}")
+                    raise RuntimeError(f"unknown message {kind!r}")
+    finally:
+        outbox.put(None)
+        writing.join()
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        print(f"matanyone2 worker: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-        raise SystemExit(1)
+        log(f"{type(e).__name__}: {e}")
+        sys.stderr.flush()
+        os._exit(1)
