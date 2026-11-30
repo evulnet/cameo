@@ -91,6 +91,12 @@ fn inside(p: vec2<f32>, r: vec4<f32>) -> bool {
     return p.x >= r.x && p.x <= r.z && p.y >= r.y && p.y <= r.w;
 }
 
+// Signed distance from `p` to a box with corners rounded by `radius`; negative inside.
+fn rounded_box(p: vec2<f32>, r: vec4<f32>, radius: f32) -> f32 {
+    let q = abs(p - (r.xy + r.zw) * 0.5) - ((r.zw - r.xy) * 0.5 - radius);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
 const ACCENT = vec3<f32>(0.45, 0.8, 1.0);
 const AMBER = vec3<f32>(1.0, 0.75, 0.3);
 
@@ -103,10 +109,9 @@ fn seek_bar(p: vec2<f32>) -> vec4<f32> {
     let accent = select(ACCENT, AMBER, params.paused > 0.5);
     let pad = h * 1.2;
     let icon = vec2<f32>(b.x - pad - h, mid);
-    var c = vec4<f32>(0.0);
-    if inside(p, vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad, b.w + pad)) {
-        c = rgba(vec3<f32>(0.0), 0.5);
-    }
+    let back = vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad, b.w + pad);
+    let edge = rounded_box(p, back, (back.w - back.y) * 0.5);
+    var c = rgba(vec3<f32>(0.0), 0.55 * (1.0 - smoothstep(-0.5, 0.5, edge)));
     let q = p - icon;
     if params.buffering >= 0.0 {
         let ring = 1.0 - smoothstep(0.5, 1.5, abs(length(q) - h * 0.8));

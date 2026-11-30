@@ -25,9 +25,11 @@ You need [Rust](https://rustup.rs) and `ffmpeg`/`ffprobe` on your `PATH`.
 cargo run --release -- play my-video.mp4 --loop
 ```
 
-Clicks on the transparent parts of the overlay go to the windows underneath. Click the
-subject (or press **Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and a seek
-bar, and these controls work:
+The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
+at the bottom middle of the screen; `--position X,Y` puts it somewhere else). Clicks on the
+transparent parts of the overlay go to the windows underneath. Click the subject (or press
+**Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and these controls work. A
+seek bar appears over its head while it's paused, seeking or buffering.
 
 | Input | Action |
 |---|---|
@@ -35,9 +37,9 @@ bar, and these controls work:
 | Left / Right | Back / forward 5 s (with Shift: 30 s) |
 | J / L | Back / forward 10 s |
 | 0-9, Home | Jump to 0%-90%, to the start |
-| Click or drag on the bar | Seek |
+| Click or drag on the seek bar | Seek |
 | Drag the subject | Move the overlay |
-| Esc, or click anywhere else | Unfocus |
+| Esc or the hotkey, or click anywhere else | Unfocus |
 | Q | Quit (or Ctrl+C in the terminal) |
 
 `--interactive` makes the whole window take the mouse instead. `--start 1:30` starts part-way in.

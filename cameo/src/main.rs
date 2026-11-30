@@ -106,7 +106,7 @@ struct PlayArgs {
     /// Window size relative to the video.
     #[arg(long, default_value_t = 1.0)]
     scale: f64,
-    /// Window position as X,Y in pixels (default: centred).
+    /// Window position as X,Y in pixels (default: the subject stands on the taskbar).
     #[arg(long, value_parser = parse_pos)]
     pos: Option<(i32, i32)>,
     /// Overall opacity, 0 to 1.

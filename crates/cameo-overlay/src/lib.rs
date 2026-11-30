@@ -3,12 +3,16 @@
 //! Frames arrive through an [`OverlayHandle`] from any thread; the event loop
 //! must own the main thread (a requirement on macOS).
 //!
+//! By default the subject stands on top of the taskbar, over the Start button.
+//!
 //! Clicks pass through the transparent parts of the window. Clicking the subject
-//! focuses the overlay: it gets an outline and a seek bar, and takes keyboard
-//! controls (see [`Control`]). Clicking anywhere else, or pressing Esc, unfocuses it.
-//! A global hotkey toggles focus too.
+//! focuses the overlay: it gets an outline and takes keyboard controls (see
+//! [`Control`]). Clicking anywhere else, or pressing Esc, unfocuses it. A global
+//! hotkey toggles focus too. A seek bar appears over the subject's head while paused,
+//! seeking or buffering.
 
 mod cursor;
+mod desktop;
 mod gpu;
 
 use std::sync::Arc;
@@ -29,7 +33,7 @@ pub struct OverlayOptions {
     pub click_through: bool,
     /// Window size as a fraction of the video's size.
     pub scale: f64,
-    /// Top-left position in physical pixels; centred on the primary monitor if `None`.
+    /// Top-left position in physical pixels. If `None`, the subject stands on the taskbar.
     pub position: Option<(i32, i32)>,
     /// Overall opacity multiplier, 0..1.
     pub opacity: f32,
@@ -131,6 +135,11 @@ impl Overlay {
             modifiers: ModifiersState::empty(),
             scrubbing: false,
             ui: gpu::Ui::default(),
+            spot: None,
+            placed: false,
+            previous: None,
+            bar_anchor: None,
+            seek_until: None,
             hotkey: None,
             error: None,
         };
@@ -146,6 +155,8 @@ impl Overlay {
 const CURSOR_POLL: Duration = Duration::from_millis(16);
 /// Alpha above which a pixel counts as part of the subject for clicks, 0..255.
 const HIT_ALPHA: u8 = 96;
+/// How long the seek bar stays up after a seek.
+const SEEK_LINGER: Duration = Duration::from_millis(2500);
 
 struct App {
     info: StreamInfo,
@@ -169,6 +180,17 @@ struct App {
     /// Dragging the playhead.
     scrubbing: bool,
     ui: gpu::Ui,
+    /// Where the subject should stand, while it hasn't been placed there yet.
+    spot: Option<desktop::Spot>,
+    /// Moved so the subject stands on `spot` (or the user chose the position).
+    placed: bool,
+    /// The window that had keyboard focus before the overlay, to give it back.
+    previous: Option<desktop::WindowRef>,
+    /// Where the seek bar is while it's shown (it stays put so it's easy to hit), and
+    /// whether that was worked out from the subject.
+    bar_anchor: Option<([f32; 4], bool)>,
+    /// Keep the seek bar up until then, after a seek.
+    seek_until: Option<Instant>,
     hotkey: Option<global_hotkey::GlobalHotKeyManager>,
     error: Option<anyhow::Error>,
 }
@@ -185,6 +207,8 @@ impl App {
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
+            // Don't take the keyboard from whatever the user is doing.
+            .with_active(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
         if let Some(pos) = self.position(el, size) {
             attrs = attrs.with_position(pos);
@@ -227,16 +251,55 @@ impl App {
         }
     }
 
-    fn position(&self, el: &ActiveEventLoop, size: PhysicalSize<u32>) -> Option<PhysicalPosition<i32>> {
+    /// Where the window starts. Without a position from the user, it sits on the taskbar
+    /// until the first frame shows where the subject's feet are (see [`App::place`]).
+    fn position(&mut self, el: &ActiveEventLoop, size: PhysicalSize<u32>) -> Option<PhysicalPosition<i32>> {
         if let Some((x, y)) = self.opts.position {
+            self.placed = true;
             return Some(PhysicalPosition::new(x, y));
         }
-        let mon = el.primary_monitor().or_else(|| el.available_monitors().next())?;
-        let (m, p) = (mon.size(), mon.position());
-        Some(PhysicalPosition::new(
-            p.x + (m.width as i32 - size.width as i32) / 2,
-            p.y + (m.height as i32 - size.height as i32) / 2,
-        ))
+        let spot = desktop::spot().or_else(|| {
+            // No taskbar to stand on: the bottom middle of the screen.
+            let mon = el.primary_monitor().or_else(|| el.available_monitors().next())?;
+            let (m, p) = (mon.size(), mon.position());
+            Some(desktop::Spot {
+                floor: p.y + m.height as i32,
+                x: p.x + m.width as i32 / 2,
+                left: p.x,
+                right: p.x + m.width as i32,
+            })
+        })?;
+        log::debug!("standing the subject on {spot:?}");
+        self.spot = Some(spot);
+        let (w, h) = (size.width as i32, size.height as i32);
+        Some(PhysicalPosition::new((spot.x - w / 2).clamp(spot.left, (spot.right - w).max(spot.left)), spot.floor - h))
+    }
+
+    /// The subject in window pixels, from the frame on screen.
+    fn subject_rect(&self) -> Option<[f32; 4]> {
+        let (frame, w) = (self.shown.as_ref()?, self.window.as_ref()?);
+        let b = desktop::subject_bounds(&frame.rgba, frame.width, frame.height, HIT_ALPHA)?;
+        let size = w.inner_size();
+        let sx = size.width as f32 / frame.width.max(1) as f32;
+        let sy = size.height as f32 / frame.height.max(1) as f32;
+        Some([b.left as f32 * sx, b.top as f32 * sy, b.right as f32 * sx, b.bottom as f32 * sy])
+    }
+
+    /// Once the first frame with a subject is on screen, move the window so the subject's
+    /// feet are on the taskbar and it's over the Start button (but entirely on screen).
+    fn place(&mut self) {
+        if self.placed {
+            return;
+        }
+        let (Some(spot), Some(rect), Some(w)) = (self.spot, self.subject_rect(), &self.window) else { return };
+        self.placed = true;
+        let margin = (8.0 * w.scale_factor()) as i32;
+        let [l, _, r, bottom] = rect.map(|v| v.round() as i32);
+        let mut x = spot.x - (l + r) / 2;
+        x = x.min(spot.right - margin - r).max(spot.left + margin - l);
+        let pos = PhysicalPosition::new(x, spot.floor - bottom);
+        log::debug!("moving the overlay to {pos:?} so the subject stands on the taskbar");
+        w.set_outer_position(pos);
     }
 
     fn fail(&mut self, el: &ActiveEventLoop, e: anyhow::Error) {
@@ -261,14 +324,31 @@ impl App {
 
     /// The seek bar's track, in window pixels.
     fn bar_rect(&self) -> [f32; 4] {
+        self.bar_anchor.map_or_else(|| self.layout_bar(self.subject_rect()), |(r, _)| r)
+    }
+
+    /// A short seek bar just above the subject's head, centred on it. Its backdrop
+    /// reaches 4.4 bar heights left of the track (room for the pause icon) and 1.2 bar
+    /// heights around the rest (see shader.wgsl).
+    fn layout_bar(&self, subject: Option<[f32; 4]>) -> [f32; 4] {
         let Some(w) = &self.window else { return [0.0; 4] };
         let size = w.inner_size();
         let (wd, ht) = (size.width as f32, size.height as f32);
         let unit = (w.scale_factor() as f32).max(1.0);
         let h = 6.0 * unit;
-        let margin = 24.0 * unit;
-        // Leave room on the left for the pause/buffering icon.
-        [margin + 4.0 * h, ht - margin - h, wd - margin, ht - margin]
+        let (left_pad, pad) = (4.4 * h, 1.2 * h);
+        let margin = 8.0 * unit;
+        let gap = 16.0 * unit;
+        // Without a subject, the middle of the window.
+        let [sl, st, sr, sb] = subject.unwrap_or([wd * 0.3, ht * 0.5, wd * 0.7, ht * 0.5]);
+        let width = ((sr - sl) * 1.2).clamp(220.0 * unit, 420.0 * unit).min(wd - 2.0 * margin);
+        let left = ((sl + sr - width) / 2.0).clamp(margin, (wd - margin - width).max(margin));
+        let mut top = st - gap - pad - h;
+        if top - pad < margin {
+            // No room above the head: over the lower legs.
+            top = (sb - gap - pad - h).clamp(margin + pad, (ht - margin - pad - h).max(margin + pad));
+        }
+        [left + left_pad, top, left + width - pad, top + h]
     }
 
     /// Generous hit area around the bar, so it's easy to click.
@@ -285,7 +365,10 @@ impl App {
     }
 
     fn bar_visible(&self) -> bool {
-        self.focused || self.status.buffering.is_some()
+        self.status.paused
+            || self.scrubbing
+            || self.status.buffering.is_some()
+            || self.seek_until.is_some_and(|t| Instant::now() < t)
     }
 
     /// Whether window pixel `p` shows the subject.
@@ -310,6 +393,11 @@ impl App {
             return;
         }
         let Some(w) = &self.window else { return };
+        if let Some(fg) = desktop::WindowRef::foreground()
+            && Some(fg) != desktop::WindowRef::of(w)
+        {
+            self.previous = Some(fg);
+        }
         let inside = cursor::global_position(w.scale_factor()).and_then(|global| {
             let origin = w.inner_position().ok()?;
             let size = w.inner_size();
@@ -341,10 +429,46 @@ impl App {
         self.refresh_ui();
     }
 
+    /// Takes the keyboard, from a hotkey press (which lets a background app do that).
+    fn focus(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        if !w.has_focus() {
+            if let Some(fg) = desktop::WindowRef::foreground()
+                && Some(fg) != desktop::WindowRef::of(&w)
+            {
+                self.previous = Some(fg);
+            }
+            // winit's focus_window fakes an Alt press to get around Windows' focus rules,
+            // which the app being left can take as opening its menu; the hotkey makes that
+            // unnecessary.
+            if !desktop::WindowRef::of(&w).is_some_and(|me| me.activate()) {
+                w.focus_window();
+            }
+        }
+        self.set_focus(true);
+    }
+
+    /// Stops taking keys and hands the keyboard back to the app that had it.
+    fn unfocus(&mut self) {
+        self.set_focus(false);
+        let has_keyboard = self.window.as_ref().is_some_and(|w| w.has_focus());
+        if has_keyboard && let Some(prev) = self.previous.take() {
+            prev.activate();
+        }
+    }
+
     fn refresh_ui(&mut self) {
+        let show_bar = self.bar_visible();
+        if !show_bar {
+            self.bar_anchor = None;
+        } else if !self.bar_anchor.is_some_and(|(_, on_subject)| on_subject) {
+            // Pin the bar where it appears; place it again once there's a subject.
+            let subject = self.subject_rect();
+            self.bar_anchor = Some((self.layout_bar(subject), subject.is_some()));
+        }
         let ui = gpu::Ui {
             highlight: self.focused,
-            show_bar: self.bar_visible(),
+            show_bar,
             progress: self.status.progress,
             buffering: self.status.buffering,
             paused: self.status.paused,
@@ -366,7 +490,7 @@ impl App {
         let step = if shift { 30.0 } else { 5.0 };
         let control = match key {
             Key::Named(NamedKey::Escape) => {
-                self.set_focus(false);
+                self.unfocus();
                 return;
             }
             Key::Character(c) if c.eq_ignore_ascii_case("q") => {
@@ -385,7 +509,15 @@ impl App {
             }
             _ => return,
         };
-        (self.controls)(control);
+        self.control(control);
+    }
+
+    fn control(&mut self, c: Control) {
+        if matches!(c, Control::SeekBy(_) | Control::SeekTo(_)) {
+            self.seek_until = Some(Instant::now() + SEEK_LINGER);
+        }
+        (self.controls)(c);
+        self.refresh_ui();
     }
 
     fn mouse_down(&mut self) {
@@ -417,6 +549,7 @@ impl ApplicationHandler<OverlayEvent> for App {
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.poll_cursor();
+            self.refresh_ui(); // the seek bar may be due to go
         }
     }
 
@@ -429,8 +562,11 @@ impl ApplicationHandler<OverlayEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.opts.click_through && cursor::AVAILABLE {
-            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + CURSOR_POLL));
+        let poll = (self.opts.click_through && cursor::AVAILABLE).then(|| Instant::now() + CURSOR_POLL);
+        let hide_bar = self.seek_until.filter(|t| *t > Instant::now());
+        match poll.into_iter().chain(hide_bar).min() {
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => el.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -456,11 +592,14 @@ impl ApplicationHandler<OverlayEvent> for App {
                 self.refresh_ui();
             }
             OverlayEvent::Hotkey => {
-                let on = !self.focused;
-                if on && let Some(w) = &self.window {
-                    w.focus_window();
+                // Focused means having the keyboard too; if something took it, focus again.
+                let on = !(self.focused && self.window.as_ref().is_some_and(|w| w.has_focus()));
+                log::debug!("hotkey pressed: {}", if on { "focusing" } else { "unfocusing" });
+                if on {
+                    self.focus();
+                } else {
+                    self.unfocus();
                 }
-                self.set_focus(on);
                 self.poll_cursor();
             }
             OverlayEvent::Finished => el.exit(),
@@ -470,7 +609,10 @@ impl ApplicationHandler<OverlayEvent> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Focused(on) => self.set_focus(on),
+            WindowEvent::Focused(on) => {
+                log::debug!("window {}", if on { "activated" } else { "deactivated" });
+                self.set_focus(on)
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput {
                 event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, ..
@@ -492,7 +634,7 @@ impl ApplicationHandler<OverlayEvent> for App {
                     self.scrubbing = false;
                     if let Some(p) = self.cursor {
                         let fraction = self.bar_fraction(p);
-                        (self.controls)(Control::SeekTo(fraction));
+                        self.control(Control::SeekTo(fraction));
                     }
                     self.poll_cursor();
                 }
@@ -505,11 +647,15 @@ impl ApplicationHandler<OverlayEvent> for App {
                 self.refresh_ui();
             }
             WindowEvent::RedrawRequested => {
-                let (Some(gpu), Some(window)) = (&mut self.gpu, &self.window) else { return };
-                if let Some(frame) = self.pending.take() {
+                if let (Some(gpu), Some(frame)) = (&mut self.gpu, self.pending.take()) {
                     gpu.upload(&frame);
                     self.shown = Some(frame);
+                    if !self.placed {
+                        self.place();
+                        self.refresh_ui();
+                    }
                 }
+                let (Some(gpu), Some(window)) = (&mut self.gpu, &self.window) else { return };
                 window.pre_present_notify();
                 if let Err(e) = gpu.render() {
                     self.fail(el, e);
