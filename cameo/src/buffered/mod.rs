@@ -84,7 +84,7 @@ impl Buffered {
     ) -> anyhow::Result<Self> {
         let source = FfmpegSource::open(video, decode.clone())?;
         let info = source.info();
-        let key = cache_key(video, &info, &opts.worker)?;
+        let key = cache_key(video, &info, source.retimed(), &opts.worker)?;
         let path = opts.cache_root.join(key).join("alpha.cache");
         let cache = AlphaCache::open(&path, info.width, info.height)?;
         housekeeping::touch(&path);
@@ -341,6 +341,8 @@ fn produce(
     // Next frame to send, and whether the worker is in a run that continues to it.
     let mut next: Option<u64> = None;
     let mut seeded = false;
+    // Where the worker's current run started.
+    let mut run_start = 0;
     let mut rgb = vec![0u8; w as usize * h as usize * 3];
     let result = loop {
         // Follow the player's latest seek.
@@ -362,7 +364,11 @@ fn produce(
         let Some(request) = request else { break Ok(()) };
         if let Some(from) = request {
             let start = shared.cache.first_missing(from);
-            if Some(start) != next {
+            // Frames from the run's start up to `next` are matted or on their way back
+            // from the worker, so a seek into them carries on with the run: a new one
+            // would start from a rough mask again.
+            let carry_on = seeded && next.is_some_and(|n| (run_start..=n).contains(&start));
+            if !carry_on {
                 next = Some(start);
                 seeded = false;
             }
@@ -402,6 +408,7 @@ fn produce(
             input.start(w, h, &mask)?;
             shared.state.lock().unwrap().rate.restart();
             seeded = true;
+            run_start = index;
         }
         for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
             dst.copy_from_slice(&src[..3]);
@@ -438,18 +445,21 @@ fn seed_mask(seed: &mut dyn Matter, frame: &Frame) -> anyhow::Result<Vec<u8>> {
 
 /// Identifies a video and the settings its matte depends on, so the cache is reused only
 /// when it would give the same result.
-fn cache_key(video: &Path, info: &StreamInfo, cfg: &WorkerConfig) -> anyhow::Result<String> {
+fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, cfg: &WorkerConfig) -> anyhow::Result<String> {
     let path = std::path::absolute(video)?;
     let meta = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     let text = format!(
-        "{}|{}|{:?}|{}x{}|matanyone2|{}|v1",
+        "{}|{}|{:?}|{}x{}|matanyone2|{}|v1{}",
         path.display(),
         meta.len(),
         modified.map(|d| d.as_secs()),
         info.width,
         info.height,
-        cfg.max_size
+        cfg.max_size,
+        // Variable frame rate videos used to be decoded with repeated frames, so the
+        // frame numbers of a cache from then don't match.
+        if retimed { "|retimed" } else { "" }
     );
     // FNV-1a: stable across Rust versions, unlike DefaultHasher.
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));

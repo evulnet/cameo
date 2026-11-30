@@ -38,6 +38,10 @@ pub struct FfmpegSource {
     /// PTS offset accumulated across loops.
     loop_offset: Duration,
     alpha: Alpha,
+    /// For a video with a variable frame rate, its average rate (as ffprobe gives it):
+    /// frames are retimed to it, so frame `n` is at `n / fps` and stays in step with the
+    /// sound. Left alone, ffmpeg would repeat frames up to the stream's highest rate.
+    retime: Option<String>,
 }
 
 /// Whether a video has its own alpha channel, and the decoder that keeps it.
@@ -52,7 +56,7 @@ struct Alpha {
 impl FfmpegSource {
     pub fn open(path: impl AsRef<Path>, opts: DecodeOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let (probed, alpha) = probe(&path, &opts)?;
+        let (probed, alpha, retime) = probe(&path, &opts)?;
         let info = match (opts.size, opts.width) {
             (Some((width, height)), _) => StreamInfo { width, height, ..probed },
             (None, Some(w)) => {
@@ -62,21 +66,27 @@ impl FfmpegSource {
             (None, None) => probed,
         };
         let start = opts.start_frame;
-        let (child, reader) = spawn(&path, &opts, &info, start, alpha)?;
+        let (child, reader) = spawn(&path, &opts, &info, start, alpha, retime.as_deref())?;
         log::debug!(
-            "decoding {} as {}x{} @ {:.3} fps{}",
+            "decoding {} as {}x{} @ {:.3} fps{}{}",
             path.display(),
             info.width,
             info.height,
             info.fps,
+            if retime.is_some() { " (variable frame rate, retimed)" } else { "" },
             if alpha.has { ", with its alpha" } else { "" }
         );
-        Ok(Self { path, opts, info, child, reader, frame_index: start, loop_offset: Duration::ZERO, alpha })
+        Ok(Self { path, opts, info, child, reader, frame_index: start, loop_offset: Duration::ZERO, alpha, retime })
     }
 
     /// Whether the video has its own transparency (an alpha channel), so needs no matting.
     pub fn has_alpha(&self) -> bool {
         self.alpha.has
+    }
+
+    /// Whether the video has a variable frame rate, decoded at its average rate.
+    pub fn retimed(&self) -> bool {
+        self.retime.is_some()
     }
 
     /// Index of the frame the next `next_frame` call returns.
@@ -87,7 +97,7 @@ impl FfmpegSource {
     fn respawn(&mut self, index: u64) -> Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let (child, reader) = spawn(&self.path, &self.opts, &self.info, index, self.alpha)?;
+        let (child, reader) = spawn(&self.path, &self.opts, &self.info, index, self.alpha, self.retime.as_deref())?;
         self.child = child;
         self.reader = reader;
         self.frame_index = index;
@@ -174,7 +184,7 @@ fn tool(opts: &DecodeOptions, name: &str) -> PathBuf {
     }
 }
 
-fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha)> {
+fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option<String>)> {
     let out = cameo_core::no_console(&mut Command::new(tool(opts, "ffprobe")))
         .args([
             "-v",
@@ -193,7 +203,8 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha)> {
         return Err(Error::Decode(format!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    Ok((parse_probe(&text)?, parse_alpha(&text)))
+    let (info, retime) = parse_probe(&text)?;
+    Ok((info, parse_alpha(&text), retime))
 }
 
 fn parse_alpha(text: &str) -> Alpha {
@@ -218,13 +229,19 @@ fn parse_alpha(text: &str) -> Alpha {
     }
 }
 
-fn parse_probe(text: &str) -> Result<StreamInfo> {
+/// The stream's size, rate and length, and its average rate if the frame rate varies
+/// (see `FfmpegSource::retime`).
+fn parse_probe(text: &str) -> Result<(StreamInfo, Option<String>)> {
     let (mut width, mut height, mut avg, mut real, mut count, mut duration) = (None, None, None, None, None, None);
+    let mut avg_text = "";
     for line in text.lines() {
         match line.split_once('=') {
             Some(("width", v)) => width = v.trim().parse().ok(),
             Some(("height", v)) => height = v.trim().parse().ok(),
-            Some(("avg_frame_rate", v)) => avg = parse_rate(v),
+            Some(("avg_frame_rate", v)) => {
+                avg = parse_rate(v);
+                avg_text = v.trim();
+            }
             Some(("r_frame_rate", v)) => real = parse_rate(v),
             Some(("nb_frames", v)) => count = v.trim().parse::<u64>().ok().filter(|n| *n > 0),
             Some(("duration", v)) => duration = v.trim().parse::<f64>().ok().filter(|d| *d > 0.0),
@@ -233,8 +250,14 @@ fn parse_probe(text: &str) -> Result<StreamInfo> {
     }
     let fps = avg.or(real).unwrap_or(30.0);
     let frames = count.or(duration.map(|d| (d * fps).round() as u64));
+    // r_frame_rate is the lowest rate all timestamps fit; if it's not the average, frames
+    // come at varying intervals.
+    let retime = match (avg, real) {
+        (Some(a), Some(r)) if (a - r).abs() > a * 1e-3 => Some(avg_text.to_string()),
+        _ => None,
+    };
     match (width, height) {
-        (Some(width), Some(height)) => Ok(StreamInfo { width, height, fps, frames }),
+        (Some(width), Some(height)) => Ok((StreamInfo { width, height, fps, frames }, retime)),
         _ => Err(Error::Decode("no video stream found".into())),
     }
 }
@@ -251,6 +274,7 @@ fn spawn(
     info: &StreamInfo,
     start: u64,
     alpha: Alpha,
+    retime: Option<&str>,
 ) -> Result<(Child, BufReader<ChildStdout>)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
@@ -266,13 +290,17 @@ fn spawn(
     }
     cmd.arg("-i").arg(path);
     let (w, h) = (info.width, info.height);
-    let filter = match opts.size {
+    let scale = match opts.size {
         Some(_) => format!(
             "scale={w}:{h}:flags=bicubic:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={}",
             // Bars around a video with its own alpha are see-through too.
             if alpha.has { "black@0" } else { "black" }
         ),
         None => format!("scale={w}:{h}:flags=bicubic"),
+    };
+    let filter = match retime {
+        Some(rate) => format!("fps={rate},{scale}"),
+        None => scale,
     };
     cmd.args(["-an", "-sn", "-vf", &filter]);
     cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
@@ -296,11 +324,19 @@ mod tests {
             "width=1920\nheight=1080\nr_frame_rate=30000/1001\navg_frame_rate=0/0\nnb_frames=N/A\nduration=10.010000\n",
         )
         .unwrap();
-        assert_eq!((info.width, info.height), (1920, 1080));
-        assert!((info.fps - 29.97).abs() < 0.01);
-        assert_eq!(info.frames, Some(300));
+        assert_eq!((info.0.width, info.0.height), (1920, 1080));
+        assert!((info.0.fps - 29.97).abs() < 0.01);
+        assert_eq!(info.0.frames, Some(300));
+        assert_eq!(info.1, None);
         let info = parse_probe("width=2\nheight=2\navg_frame_rate=25/1\nnb_frames=7\nduration=1.0\n").unwrap();
-        assert_eq!(info.frames, Some(7));
+        assert_eq!(info.0.frames, Some(7));
+        // A steady rate isn't retimed; a variable one is, to its average.
+        let steady = "width=2\nheight=2\nr_frame_rate=30000/1001\navg_frame_rate=30000/1001\n";
+        assert_eq!(parse_probe(steady).unwrap().1, None);
+        let varying = "width=2\nheight=2\nr_frame_rate=60/1\navg_frame_rate=12000/299\n";
+        let (info, retime) = parse_probe(varying).unwrap();
+        assert!((info.fps - 40.13).abs() < 0.01);
+        assert_eq!(retime.as_deref(), Some("12000/299"));
     }
 
     #[test]
