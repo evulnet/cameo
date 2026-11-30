@@ -208,6 +208,8 @@ the launcher).
   The seek bar shows which parts are ready.
 - Seeking into an unmatted part restarts matting there and buffers again. MatAnyone 2
   needs to be told who to follow, so RVM (`--model`, `--accel`) finds the subject in the first frame.
+  That first mask is rough, so after about 3 seconds MatAnyone 2 goes back over them,
+  starting from its own matte by then (`CAMEO_MA2_NO_REFINE=1` turns this off).
 - When matting is slower than the video, how long the first wait is depends on the
   video's length: with matting at 70% of real time, playing to the end needs about a third
   of the remaining video matted first. `--buffer-max 60` starts after at most a minute,
