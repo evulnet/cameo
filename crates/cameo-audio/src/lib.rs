@@ -323,7 +323,6 @@ fn spawn(shared: &Shared, start: f64, rate: u32, channels: u16) -> anyhow::Resul
     cmd.spawn().context("running ffmpeg for the sound")
 }
 
-/// Don't flash a console window for helper processes when Cameo runs without one.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,12 +335,16 @@ mod tests {
             .arg(&path)
             .status()
             .is_ok_and(|s| s.success());
-        assert!(ok, "ffmpeg is needed for this test");
+        assert!(ok, "making the test video failed");
         path
     }
 
     #[test]
     fn detects_sound() {
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("skipping: no ffmpeg");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("cameo-audio-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let with = tone(&dir);
