@@ -51,11 +51,13 @@ struct Launcher {
 }
 
 /// A running `cameo render`.
+/// A running `cameo render` (Save transparent), or `cameo prepare` (matting ahead).
 struct Render {
     child: Child,
-    output: PathBuf,
-    /// Frames written, and how many there are (0 if not known).
-    progress: Arc<Mutex<(u64, u64)>>,
+    /// Where it's saving to; `None` when matting ahead.
+    output: Option<PathBuf>,
+    /// Frames done and how many there are (0 if not known), and which video of how many.
+    progress: Arc<Mutex<[u64; 4]>>,
     /// What it logged, for when it fails.
     lines: Arc<Mutex<Vec<String>>>,
     cancelled: bool,
@@ -152,6 +154,14 @@ impl Launcher {
     fn play(&mut self) {
         self.stop();
         self.save();
+        // Both would be matting the same videos. What's matted ahead so far is kept.
+        if let Some(render) = &mut self.render
+            && render.output.is_none()
+        {
+            render.cancelled = true;
+            kill_tree(&mut render.child);
+            let _ = render.child.wait();
+        }
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {
@@ -438,6 +448,26 @@ impl Launcher {
         };
         let mut command = Command::new(exe);
         command.arg("render").arg(video).arg("-o").arg(&output).arg("--progress");
+        self.start_job(command, Some(output));
+    }
+
+    /// Mattes the playlist with MatAnyone 2 ahead of time.
+    fn start_prepare(&mut self) {
+        self.save();
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.message = Some((format!("Couldn't find cameo: {e}"), true));
+                return;
+            }
+        };
+        let mut command = Command::new(exe);
+        command.arg("prepare").args(&self.settings.playlist).arg("--progress");
+        self.start_job(command, None);
+    }
+
+    /// Runs `command` (render or prepare), following its progress.
+    fn start_job(&mut self, mut command: Command, output: Option<PathBuf>) {
         // Log to the pipe, to show what went wrong, rather than to cameo.log and a dialog.
         command.env_remove("CAMEO_GUI").env("RUST_LOG", "info");
         cameo_core::no_console(&mut command);
@@ -445,19 +475,31 @@ impl Launcher {
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
-                self.message = Some((format!("Couldn't start saving: {e}"), true));
+                self.message = Some((format!("Couldn't start cameo: {e}"), true));
                 return;
             }
         };
-        let progress = Arc::new(Mutex::new((0, 0)));
+        let progress = Arc::new(Mutex::new([0; 4]));
         let lines = Arc::new(Mutex::new(Vec::new()));
         let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let p = progress.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let mut words = line.strip_prefix("progress ").unwrap_or_default().split(' ');
-                if let (Some(Ok(n)), Some(Ok(total))) = (words.next().map(str::parse), words.next().map(str::parse)) {
-                    *p.lock().unwrap() = (n, total);
+                let (at, rest) = match line.split_once(' ') {
+                    Some(("progress", rest)) => (0, rest),
+                    Some(("video", rest)) => (2, rest),
+                    _ => continue,
+                };
+                let mut words = rest.split(' ').map(str::parse::<u64>);
+                if let (Some(Ok(a)), Some(Ok(b))) = (words.next(), words.next()) {
+                    let mut p = p.lock().unwrap();
+                    p[at] = a;
+                    p[at + 1] = b;
+                    if at == 2 {
+                        // A new video: its frames from 0.
+                        p[0] = 0;
+                        p[1] = 0;
+                    }
                 }
             }
         });
@@ -483,21 +525,27 @@ impl Launcher {
         std::thread::sleep(Duration::from_millis(100));
         let lines = render.lines.lock().unwrap().join("\n");
         let _ = std::fs::write(render_log(), &lines);
-        let name = render.output.file_name().unwrap_or_default().to_string_lossy().to_string();
-        if render.cancelled || !status.is_some_and(|s| s.success()) {
-            remove_output(&render.output);
+        let ok = status.is_some_and(|s| s.success());
+        if let Some(output) = &render.output
+            && (render.cancelled || !ok)
+        {
+            remove_output(output);
         }
-        self.message = if render.cancelled {
-            None
-        } else if status.is_some_and(|s| s.success()) {
-            self.saved_video = Some(render.output.clone());
-            Some((format!("Saved {name}."), false))
-        } else {
-            // Its last error line says what went wrong.
-            let why = lines.lines().rev().find(|l| l.contains("ERROR") || l.starts_with("Error")).unwrap_or("");
-            let why = why.split_once("] ").map_or(why, |(_, w)| w);
-            Some((format!("Saving failed: {why} (see {})", render_log().display()), true))
+        // Its last error line says what went wrong.
+        let why = lines.lines().rev().find(|l| l.contains("ERROR") || l.starts_with("Error")).unwrap_or("");
+        let why = why.split_once("] ").map_or(why, |(_, w)| w);
+        self.message = match &render.output {
+            _ if render.cancelled => None,
+            Some(output) if ok => {
+                self.saved_video = Some(output.clone());
+                let name = output.file_name().unwrap_or_default().to_string_lossy();
+                Some((format!("Saved {name}."), false))
+            }
+            Some(_) => Some((format!("Saving failed: {why} (see {})", render_log().display()), true)),
+            None if ok => Some(("Matted ahead: the playlist plays without buffering now.".into(), false)),
+            None => Some((format!("Matting ahead failed: {why} (see {})", render_log().display()), true)),
         };
+        self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
         self.render = None;
     }
 
@@ -505,13 +553,19 @@ impl Launcher {
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         if let Some(render) = &mut self.render {
             ui.horizontal(|ui| {
-                let (n, total) = *render.progress.lock().unwrap();
-                let name = render.output.file_name().unwrap_or_default().to_string_lossy();
+                let [n, total, item, items] = *render.progress.lock().unwrap();
+                let what = match &render.output {
+                    Some(output) => format!("Saving {}…", output.file_name().unwrap_or_default().to_string_lossy()),
+                    None if items > 1 => format!("Matting ahead, video {item} of {items}…"),
+                    None => "Matting ahead…".to_string(),
+                };
                 let bar = if total > 0 {
                     let f = (n as f32 / total as f32).min(1.0);
-                    egui::ProgressBar::new(f).text(format!("Saving {name}… {:.0}%", f * 100.0))
+                    egui::ProgressBar::new(f).text(format!("{what} {:.0}%", f * 100.0))
+                } else if n > 0 {
+                    egui::ProgressBar::new(0.0).text(format!("{what} {n} frames")).animate(true)
                 } else {
-                    egui::ProgressBar::new(0.0).text(format!("Saving {name}… {n} frames")).animate(true)
+                    egui::ProgressBar::new(0.0).text(format!("{what} starting MatAnyone 2")).animate(true)
                 };
                 ui.add(bar.desired_width(ui.available_width() - 70.0));
                 if ui.button("Cancel").clicked() {
@@ -749,11 +803,31 @@ impl Launcher {
             let save = ui
                 .add_enabled(video.is_some() && self.render.is_none(), egui::Button::new("Save transparent…").min_size([0.0, 34.0].into()))
                 .on_hover_text("Save the selected video with its background removed, as a video with transparency (WebM or MOV), with its sound")
-                .on_disabled_hover_text(if self.render.is_some() { "Already saving one" } else { "Select a video in the list first" });
+                .on_disabled_hover_text(if self.render.is_some() { "Busy saving or matting" } else { "Select a video in the list first" });
             if save.clicked()
                 && let Some(video) = video
             {
                 self.start_render(&video);
+            }
+            if self.settings.matte == MatteKind::Matanyone2 {
+                let s = &self.settings;
+                let ready = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_some();
+                let can = ready && !s.playlist.is_empty() && self.render.is_none() && self.child.is_none();
+                let button = ui
+                    .add_enabled(can, egui::Button::new("Matte ahead").min_size([0.0, 34.0].into()))
+                    .on_hover_text("Matte the whole playlist with MatAnyone 2 now, so it plays without buffering later. Stopped part way, it carries on from there next time. Videos are kept up to the cache's size limit (Advanced).")
+                    .on_disabled_hover_text(if self.render.is_some() {
+                        "Busy saving or matting"
+                    } else if self.child.is_some() {
+                        "Not while playing (it mattes as it plays)"
+                    } else if !ready {
+                        "Set up MatAnyone 2 first"
+                    } else {
+                        "Add videos first"
+                    });
+                if button.clicked() {
+                    self.start_prepare();
+                }
             }
             if cfg!(windows) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -937,7 +1011,9 @@ impl eframe::App for Launcher {
         if let Some(mut render) = self.render.take() {
             kill_tree(&mut render.child);
             let _ = render.child.wait();
-            remove_output(&render.output);
+            if let Some(output) = &render.output {
+                remove_output(output);
+            }
         }
     }
 }

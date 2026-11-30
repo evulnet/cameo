@@ -22,7 +22,7 @@ use cameo_decode::{DecodeOptions, FfmpegSource};
 use cache::AlphaCache;
 pub use worker::WorkerConfig;
 
-use crate::player::{Provider, Readiness, format_time};
+use crate::player::{Prepared, Provider, Readiness, format_time};
 
 #[derive(Debug, Clone)]
 pub struct BufferOptions {
@@ -271,6 +271,23 @@ impl Provider for Buffered {
         ))
     }
 
+    fn prepared(&self) -> anyhow::Result<Option<Prepared>> {
+        let st = self.shared.state.lock().unwrap();
+        // The producer always decodes to the end, so `end` is known once it's got there.
+        let total = st.end.or(self.shared.total);
+        let frames = self.shared.cache.len().min(total.unwrap_or(u64::MAX));
+        let all = |n: u64| self.shared.cache.first_missing(0) >= n;
+        let mut done = st.end.is_some_and(all) && st.refining.is_none();
+        if let Some(e) = &st.error {
+            // Matted in full before, as far as the container says, is good enough then.
+            done |= st.refining.is_none() && self.shared.total.is_some_and(all);
+            if !done {
+                anyhow::bail!("MatAnyone 2 failed: {e}");
+            }
+        }
+        Ok(Some(Prepared { frames, total, done }))
+    }
+
     fn ready_slices(&self, slices: usize) -> Vec<u8> {
         match self.shared.total {
             Some(t) => self.shared.cache.coverage(t, slices),
@@ -374,44 +391,50 @@ fn produce(
         Some(_) => 0,
         None => ((REFINE_SECONDS * info.fps).round() as u64).clamp(REFINE_MIN, REFINE_MAX),
     };
-    let (mut input, mut output) = worker::spawn(cfg)?;
+    // Started when there's something to matte (not at all for a video matted already).
     shared.state.lock().unwrap().loading = false;
-    log::info!("MatAnyone 2 ready");
-
-    // What's been sent to the worker, in order, so results can be matched up.
-    let (sent_tx, sent_rx) = std::sync::mpsc::channel::<Sent>();
-    let reader = {
+    let start_worker = || -> anyhow::Result<Running> {
+        shared.state.lock().unwrap().loading = true;
+        let started = worker::spawn(cfg);
+        shared.state.lock().unwrap().loading = false;
+        let (input, mut output) = started?;
+        log::info!("MatAnyone 2 ready");
+        // What's been sent to the worker, in order, so results can be matched up.
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<Sent>();
         let shared = shared.clone();
-        std::thread::Builder::new().name("matanyone2-out".into()).spawn(move || -> anyhow::Result<()> {
-            let mut alpha = vec![0; w as usize * h as usize];
-            for sent in sent_rx {
-                if !output.read(&mut alpha) {
-                    anyhow::bail!("the MatAnyone 2 worker stopped; see its messages above");
-                }
-                match sent {
-                    Sent::Frame(index) => {
-                        shared.cache.insert(index, &alpha)?;
-                        let mut st = shared.state.lock().unwrap();
-                        st.rate.add(Instant::now());
-                        if index.is_multiple_of(100)
-                            && let Some(fps) = st.rate.measured()
-                        {
-                            let _ = std::fs::write(&shared.rate_file, format!("{fps:.2}"));
+        let reader =
+            std::thread::Builder::new().name("matanyone2-out".into()).spawn(move || -> anyhow::Result<()> {
+                let mut alpha = vec![0; w as usize * h as usize];
+                for sent in sent_rx {
+                    if !output.read(&mut alpha) {
+                        anyhow::bail!("the MatAnyone 2 worker stopped; see its messages above");
+                    }
+                    match sent {
+                        Sent::Frame(index) => {
+                            shared.cache.insert(index, &alpha)?;
+                            let mut st = shared.state.lock().unwrap();
+                            st.rate.add(Instant::now());
+                            if index.is_multiple_of(100)
+                                && let Some(fps) = st.rate.measured()
+                            {
+                                let _ = std::fs::write(&shared.rate_file, format!("{fps:.2}"));
+                            }
+                        }
+                        Sent::Refined { index, run } => {
+                            shared.cache.insert(index, &alpha)?;
+                            let mut st = shared.state.lock().unwrap();
+                            st.refined += 1;
+                            if index == run && st.refining.as_ref().is_some_and(|r| r.start == run) {
+                                st.refining = None;
+                            }
                         }
                     }
-                    Sent::Refined { index, run } => {
-                        shared.cache.insert(index, &alpha)?;
-                        let mut st = shared.state.lock().unwrap();
-                        st.refined += 1;
-                        if index == run && st.refining.as_ref().is_some_and(|r| r.start == run) {
-                            st.refining = None;
-                        }
-                    }
                 }
-            }
-            Ok(())
-        })?
+                Ok(())
+            })?;
+        Ok(Running { input, sent_tx, reader })
     };
+    let mut running: Option<Running> = None;
 
     // Next frame to send, and whether the worker is in a run that continues to it.
     let mut next: Option<u64> = None;
@@ -424,10 +447,11 @@ fn produce(
     let lost = || anyhow::anyhow!("lost the MatAnyone 2 reader");
     // Ends the run from `run_start`, which got to `next - 1`: goes back over its start if it's still to be.
     let finish =
-        |input: &mut worker::WorkerInput, to_refine: &mut bool, run_start: u64, next: u64| -> anyhow::Result<()> {
+        |running: &mut Option<Running>, to_refine: &mut bool, run_start: u64, next: u64| -> anyhow::Result<()> {
             if !std::mem::take(to_refine) {
                 return Ok(());
             }
+            let Some(Running { input, sent_tx, .. }) = running else { return Ok(()) };
             let last = next.saturating_sub(1);
             let n = last.saturating_sub(run_start);
             if n < REFINE_MIN {
@@ -487,7 +511,7 @@ fn produce(
         }
         let Some(index) = next else { continue };
         if shared.state.lock().unwrap().end.is_some_and(|e| index >= e) {
-            if let Err(e) = finish(&mut input, &mut to_refine, run_start, index) {
+            if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
                 break Err(e);
             }
             next = None;
@@ -495,7 +519,7 @@ fn produce(
         }
         if shared.cache.contains(index) {
             // Ran into frames matted earlier: carry on after them.
-            if let Err(e) = finish(&mut input, &mut to_refine, run_start, index) {
+            if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
                 break Err(e);
             }
             next = Some(shared.cache.first_missing(index));
@@ -507,7 +531,7 @@ fn produce(
         }
         let Some(frame) = source.next_frame()? else {
             // The end of the video (possibly earlier than its estimated length).
-            if let Err(e) = finish(&mut input, &mut to_refine, run_start, index) {
+            if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
                 break Err(e);
             }
             let mut st = shared.state.lock().unwrap();
@@ -526,6 +550,13 @@ fn produce(
             if coverage < 0.002 {
                 log::warn!("RVM found no one in this frame to start from; the matte may be empty");
             }
+            if running.is_none() {
+                match start_worker() {
+                    Ok(r) => running = Some(r),
+                    Err(e) => break Err(e),
+                }
+            }
+            let Some(Running { input, .. }) = running.as_mut() else { unreachable!() };
             input.start(w, h, &mask)?;
             let mut st = shared.state.lock().unwrap();
             st.rate.restart();
@@ -539,6 +570,7 @@ fn produce(
         for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
             dst.copy_from_slice(&src[..3]);
         }
+        let Some(Running { input, sent_tx, .. }) = running.as_mut() else { unreachable!("seeded without a worker") };
         if let Err(e) = input.frame(w, h, &rgb) {
             break Err(e);
         }
@@ -548,19 +580,29 @@ fn produce(
         next = Some(index + 1);
         if to_refine
             && index - run_start >= refine_len
-            && let Err(e) = finish(&mut input, &mut to_refine, run_start, index + 1)
+            && let Err(e) = finish(&mut running, &mut to_refine, run_start, index + 1)
         {
             break Err(e);
         }
     };
-    drop(sent_tx);
-    drop(input);
-    match reader.join() {
-        Ok(Err(e)) => return Err(e),
-        Err(_) => anyhow::bail!("MatAnyone 2 reader panicked"),
-        Ok(Ok(())) => {}
+    if let Some(Running { input, sent_tx, reader }) = running {
+        drop(sent_tx);
+        drop(input);
+        match reader.join() {
+            Ok(Err(e)) => return Err(e),
+            Err(_) => anyhow::bail!("MatAnyone 2 reader panicked"),
+            Ok(Ok(())) => {}
+        }
     }
     result
+}
+
+/// The worker, and the thread reading its results.
+struct Running {
+    input: worker::WorkerInput,
+    /// What's been sent to it, in order.
+    sent_tx: std::sync::mpsc::Sender<Sent>,
+    reader: JoinHandle<anyhow::Result<()>>,
 }
 
 /// A rough mask of the subject in `frame` (0 or 255 per pixel), from a few passes of a
@@ -721,6 +763,29 @@ mod tests {
         // Each run's start was gone back over (the fake worker's results for those are
         // the frames' own red channels too, so `check` shows they went to the right frames).
         assert!(b.shared.state.lock().unwrap().refined > 0, "no run's start was gone back over");
+        drop(b);
+
+        // Matting it all ahead, as `cameo prepare` does.
+        let b = open(opts(python, "prepared"), 0);
+        let t0 = Instant::now();
+        let p = loop {
+            let p = b.prepared().unwrap().unwrap();
+            if p.done {
+                break p;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(30), "only got to {p:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(p, Prepared { frames: 100, total: Some(100), done: true });
+        assert!(b.shared.state.lock().unwrap().refined > 0);
+        drop(b);
+        // And done already, the next time, even without a working worker.
+        let b = open(opts("/nonexistent/python", "prepared"), 0);
+        let t0 = Instant::now();
+        while !b.prepared().is_ok_and(|p| p.unwrap().done) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", b.prepared());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         drop(b);
 
         // A later session plays from the cache, even with no working worker.

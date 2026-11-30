@@ -63,6 +63,9 @@ enum Command {
     /// Save a video with its background removed: matte it all and write a video with an
     /// alpha channel (transparency), and the sound.
     Render(RenderArgs),
+    /// Matte videos with MatAnyone 2 ahead of time, into the matte cache, so they play
+    /// without buffering later. Stopped part way, it carries on from there next time.
+    Prepare(PrepareArgs),
 }
 
 #[derive(Args)]
@@ -226,6 +229,21 @@ struct RenderArgs {
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Print `progress FRAMES TOTAL` lines on stdout, for the launcher.
+    #[arg(long, hide = true)]
+    progress: bool,
+}
+
+#[derive(Args)]
+struct PrepareArgs {
+    /// Videos to matte: files, folders of them, or .m3u playlists.
+    #[arg(required = true)]
+    videos: Vec<PathBuf>,
+    /// The `--width` they'll be played with, if any (the matte is kept per size).
+    #[arg(long)]
+    width: Option<u32>,
+    #[command(flatten)]
+    matte: MatteArgs,
+    /// Print `video I COUNT` and `progress FRAMES TOTAL` lines on stdout, for the launcher.
     #[arg(long, hide = true)]
     progress: bool,
 }
@@ -492,6 +510,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::SetupMatanyone2 { dest } => ma2::setup(dest.as_deref()),
         Command::Bench(args) => bench(args),
         Command::Render(args) => render(args),
+        Command::Prepare(args) => prepare(args),
     }
 }
 
@@ -911,6 +930,58 @@ fn bench_buffered(args: BenchArgs, matte: &Matte) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn prepare(args: PrepareArgs) -> anyhow::Result<()> {
+    use std::io::Write;
+    if args.matte.matte.is_some_and(|m| m != MatteKind::Matanyone2) {
+        bail!("only MatAnyone 2 is matted ahead: the others are quick enough to do while playing");
+    }
+    let mut matte = args.matte.resolve(&Settings::load());
+    matte.kind = MatteKind::Matanyone2;
+    if buffer_options(&matte).is_none() {
+        bail!("MatAnyone 2 isn't set up: run `cameo setup-matanyone2` (or give --ma2-python)");
+    }
+    let videos = playlist::expand(&args.videos)?;
+    anyhow::ensure!(!videos.is_empty(), "no videos there");
+    let mut failed = 0;
+    for (i, video) in videos.iter().enumerate() {
+        if args.progress {
+            println!("video {} {}", i + 1, videos.len());
+            let _ = std::io::stdout().flush();
+        }
+        let start = Instant::now();
+        let result = (|| -> anyhow::Result<()> {
+            // As playing would, so it's the same matte.
+            let opts =
+                OpenOptions { matte: &matte, width: args.width, size: None, start: 0.0, matter: None, gpu_edges: true };
+            let provider = open(video, opts)?;
+            let mut last = None;
+            loop {
+                let Some(p) = provider.prepared()? else {
+                    log::info!("{}: has its own transparency; nothing to do", video.display());
+                    return Ok(());
+                };
+                if args.progress && last != Some(p) {
+                    println!("progress {} {}", p.frames, p.total.unwrap_or(0));
+                    let _ = std::io::stdout().flush();
+                    last = Some(p);
+                }
+                if p.done {
+                    log::info!("{}: {} frames matted ({:.0?})", video.display(), p.frames, start.elapsed());
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        })();
+        if let Err(e) = result {
+            // The rest may be fine.
+            log::error!("{}: {e:#}", video.display());
+            failed += 1;
+        }
+    }
+    anyhow::ensure!(failed == 0, "{failed} of {} videos couldn't be matted", videos.len());
+    Ok(())
+}
+
 fn render(args: RenderArgs) -> anyhow::Result<()> {
     let mut provider = args.input.open(&args.input.matte.resolve(&Settings::load()), false)?;
     let info = provider.info();
@@ -964,5 +1035,7 @@ mod tests {
         assert!(matches!(parse_strs(&["setup-matanyone2"]), Ok(Command::SetupMatanyone2 { dest: None })));
         assert!(parse_strs(&["--help"]).is_err()); // shows help
         assert!(parse_strs(&["play"]).is_err()); // needs a video
+        let Ok(Command::Prepare(p)) = parse_strs(&["prepare", "dir", "--progress"]) else { panic!() };
+        assert!(p.progress && p.videos == [PathBuf::from("dir")]);
     }
 }

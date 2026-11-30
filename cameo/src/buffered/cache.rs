@@ -16,6 +16,8 @@ use anyhow::{Context, bail};
 const MAGIC: &[u8; 8] = b"CAMEOAC1";
 const HEADER: u64 = 16;
 const RECORD_HEADER: usize = 12;
+/// How long to wait for another user of the cache to let go of it.
+const LOCK_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
 
 pub struct AlphaCache {
     width: u32,
@@ -38,15 +40,34 @@ impl AlphaCache {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        let mut inner = Inner { file: file.try_clone()?, end: HEADER, index: Vec::new(), count: 0 };
-        match read_header(&mut file)? {
+        // Another cameo writing to it too would write over its records. The last one to
+        // have this video open may still be letting go of it (its matting stops at its
+        // next step), so wait a little.
+        let since = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if since.elapsed() < LOCK_WAIT => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("another Cameo is matting this video right now (matting ahead, or playing it)")
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("locking {}", path.display()));
+                }
+            }
+        }
+        let mut inner = Inner { file, end: HEADER, index: Vec::new(), count: 0 };
+        let file = &mut inner.file;
+        match read_header(file)? {
             Some((w, h)) if (w, h) == (width, height) => inner.scan(width as usize * height as usize)?,
             found => {
                 if found.is_some() {
@@ -238,6 +259,21 @@ mod tests {
     }
 
     #[test]
+    fn one_user_at_a_time() {
+        let path = temp("lock");
+        let cache = AlphaCache::open(&path, 8, 8).unwrap();
+        let err = AlphaCache::open(&path, 8, 8).err().expect("opened twice");
+        assert!(format!("{err}").contains("another Cameo"), "{err}");
+        // Let go of while waiting for it: then it opens.
+        let p = path.clone();
+        let waiting = std::thread::spawn(move || AlphaCache::open(&p, 8, 8).map(|_| ()));
+        std::thread::sleep(Duration::from_millis(100));
+        drop(cache);
+        waiting.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn reports_coverage_per_slice() {
         let path = temp("coverage");
         let cache = AlphaCache::open(&path, 8, 8).unwrap();
@@ -252,5 +288,43 @@ mod tests {
         assert!(cache.wait_for(4, Duration::ZERO));
         assert!(!cache.wait_for(5, Duration::from_millis(1)));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn time_get() {
+        let (w, h) = (1920u32, 1080u32);
+        let path = std::env::temp_dir().join("cameo-time-get/alpha.cache");
+        let _ = std::fs::remove_file(&path);
+        let cache = AlphaCache::open(&path, w, h).unwrap();
+        let plane: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as i32 - 960, (i / w) as i32 - 540);
+                let d = ((x * x + y * y) as f32).sqrt() - 300.0;
+                (255.0 - d.clamp(0.0, 3.0) * 85.0) as u8
+            })
+            .collect();
+        for f in 0..60 {
+            cache.insert(f, &plane).unwrap();
+        }
+        let mut out = vec![0; plane.len()];
+        let mut rgba = vec![0u8; plane.len() * 4];
+        let t = std::time::Instant::now();
+        for f in 0..60 {
+            cache.get(f, &mut out).unwrap();
+        }
+        let get = t.elapsed() / 60;
+        let t = std::time::Instant::now();
+        for _ in 0..60 {
+            for (px, a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&out) {
+                px[3] = *a;
+            }
+        }
+        eprintln!("get {get:?}, set_alpha {:?}", t.elapsed() / 60);
     }
 }

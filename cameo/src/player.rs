@@ -17,6 +17,16 @@ pub enum Readiness {
     Buffering(f32),
 }
 
+/// How much of a video is matted ahead, for `cameo prepare`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prepared {
+    pub frames: u64,
+    /// How many there are, once known.
+    pub total: Option<u64>,
+    /// All of them, gone back over where needed.
+    pub done: bool,
+}
+
 pub trait Provider: Send {
     fn info(&self) -> StreamInfo;
     /// The next frame produced will be frame `index`.
@@ -35,6 +45,11 @@ pub trait Provider: Send {
     /// How much of each slice of the timeline is matted, 0..255 (empty if not tracked).
     fn ready_slices(&self, _slices: usize) -> Vec<u8> {
         Vec::new()
+    }
+    /// For `cameo prepare`, with a matte that's done ahead: how far it's got. `None` for
+    /// others; an error if matting stopped.
+    fn prepared(&self) -> anyhow::Result<Option<Prepared>> {
+        Ok(None)
     }
     /// Time spent per step so far, for `cameo bench`.
     fn timing_report(&self) -> Option<String> {

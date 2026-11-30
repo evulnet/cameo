@@ -215,10 +215,15 @@ the launcher).
   of the remaining video matted first. `--buffer-max 60` starts after at most a minute,
   buffering again later if needed.
 - `--ma2-size` sets the resolution MatAnyone 2 works at (the shorter side, default 720).
+- **Matte ahead** in the launcher (or `cameo prepare VIDEOS...`, with files, folders or
+  playlists) mattes the whole playlist now, so it plays without buffering later.
+  Stopped part way, it carries on from there next time. Videos are kept up to the
+  cache's size limit (10 GB by default), dropping the ones played longest ago.
 - MatAnyone 2 gives only the matte, so at soft edges the video's pixels still hold some of
   the old background, which shows as a faint halo. Cameo estimates the subject's own colour
-  there instead (blur fusion, Forte and Pitié 2021), which takes about 10 ms per 1080p frame
-  on the CPU. `CAMEO_NO_FOREGROUND=1` turns it off, to compare.
+  there instead (blur fusion, Forte and Pitié 2021), on the GPU as each frame is drawn
+  (on the CPU for saved videos). **Edge clean-up** in the launcher (`--edge-cleanup`, 0
+  to 1) sets how much; `CAMEO_NO_FOREGROUND=1` turns it off, to compare.
 
 RTX 5070 Ti, 1080p source at 25 fps:
 
@@ -240,6 +245,21 @@ using PyTorch's cache. Other GPUs and the CPU run the original code.
 
 MatAnyone 2 is under the [NTU S-Lab License 1.0](https://github.com/pq-yang/MatAnyone2/blob/main/LICENSE.txt):
 **non-commercial use only**. It isn't bundled with Cameo; the setup script downloads it.
+
+## Touch-ups
+
+On screen (and in screengrabs, but not in saved videos):
+
+- **Edges** (`--edge-softness`, -1 to 1): below 0 makes the subject's outline crisper,
+  above 0 softer.
+- **Shadow** (`--shadow ground` or `--shadow drop`; off by default): a soft shadow under
+  the subject, so they look like they're standing on something. *Under the feet* is an
+  oval on the ground; *drop shadow* is their silhouette, blurred and moved away from the
+  light. `--shadow-strength` and `--shadow-softness` (0 to 1) set how dark and blurred it
+  is; for a drop shadow, `--shadow-angle` is where the light comes from (degrees from
+  straight above; -45, the default, is the top left) and `--shadow-distance` how far it
+  falls (a share of the video's height, 0.03 by default). It's drawn inside the video's
+  frame, so a subject whose feet are at the very bottom shows only the top of an oval.
 
 ## How it works
 
@@ -276,6 +296,7 @@ playback reads them from there.
 - [x] Sound, volume, playlists, a launcher and Windows right-click menu entries
 - [x] Faster MatAnyone 2 (CUDA graphs, fp16 weights): real time at 720p
 - [x] Matted frames stay on the GPU (CUDA -> D3D12) on Windows
+- [x] Matte ahead of time; edge touch-ups and a shadow under the subject
 - [ ] Hardware decoding straight into GPU memory (NVDEC), for a fully zero-copy pipeline
 - [ ] Wallpaper mode (render behind desktop icons)
 - [ ] Multi-monitor placement and per-monitor DPI
