@@ -548,7 +548,7 @@ impl Launcher {
                     let (label, tip) = if self.installed {
                         ("Remove from menus", "Remove \"Play with Cameo\" from the right-click menu, and the Start menu shortcut")
                     } else {
-                        ("Add to right-click menu", "Add \"Play with Cameo\" to the right-click menu of videos and folders (under \"Show more options\" on Windows 11), and Cameo to the Start menu")
+                        ("Add to Start and right-click menus", "Add \"Play with Cameo\" to the right-click menu of videos and folders (under \"Show more options\" on Windows 11), and Cameo to the Start menu")
                     };
                     if ui.button(label).on_hover_text(tip).clicked() {
                         let result = if self.installed { install::uninstall() } else { install::install() };
