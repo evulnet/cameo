@@ -19,8 +19,9 @@ renders the result with `wgpu`. Ways to use it:
   with their own transparency, like these, play as they are, with no matting (unless
   `--matte` says otherwise).
 
-> Status: early prototype. The pipeline works end to end. The transparent window
-> still needs testing on each platform (see [Platform notes](#platform-notes)).
+> Status: first release (0.1). Windows is the tested platform. The macOS and Linux builds
+> are previews: they build and pass the tests, but the transparent overlay hasn't been
+> tried on them yet (see [Platform notes](#platform-notes)).
 
 ## Download
 
@@ -80,6 +81,8 @@ under it and a repeat toggle at its end.
 | M | Mute |
 | R, or click the repeat icon | Repeat on / off |
 | N / P, or the media keys | Next / previous video (P restarts the video if it's past 3 s) |
+| S | Save a screengrab of the subject: a PNG with transparency, cropped to them, in Pictures/Cameo (`--snapshot-dir`, or Screengrabs in the launcher) |
+| Click the ⚠ (shown while nobody's in the picture) | Show the seek bar |
 | Drag the subject | Move the overlay |
 | Esc or the hotkey, or click anywhere else | Unfocus |
 | Q | Quit (or Ctrl+C in the terminal) |
