@@ -99,6 +99,8 @@ impl Buffered {
                 let mut st = shared.state.lock().unwrap();
                 st.loading = false;
                 if let Err(e) = result {
+                    // Logged here too: what's cached still plays, so it may not show otherwise.
+                    log::warn!("MatAnyone 2 stopped: {e:#}");
                     st.error = Some(format!("{e:#}"));
                 }
                 drop(st);
