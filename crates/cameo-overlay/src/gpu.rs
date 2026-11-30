@@ -17,7 +17,21 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(window: Arc<Window>, info: StreamInfo, opacity: f32) -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        #[allow(unused_mut)]
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        // On Windows, only DX12 presenting through DirectComposition gives a window whose
+        // transparent pixels show the desktop (Vulkan reports alpha support, but DWM ignores it).
+        // WGPU_BACKEND / WGPU_DX12_PRESENTATION_SYSTEM still override this.
+        #[cfg(windows)]
+        {
+            if std::env::var_os("WGPU_BACKEND").is_none() {
+                desc.backends = wgpu::Backends::DX12;
+            }
+            if std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_none() {
+                desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            }
+        }
+        let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window.clone()).context("creating surface")?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

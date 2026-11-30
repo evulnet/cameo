@@ -202,7 +202,9 @@ mod platform {
     #[cfg(target_os = "windows")]
     pub fn attributes(attrs: WindowAttributes) -> WindowAttributes {
         use winit::platform::windows::WindowAttributesExtWindows;
-        attrs.with_skip_taskbar(true)
+        // Without this, Windows keeps a GDI surface behind the DirectComposition swapchain
+        // and transparent pixels show it (white) instead of the desktop.
+        attrs.with_skip_taskbar(true).with_no_redirection_bitmap(true)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
