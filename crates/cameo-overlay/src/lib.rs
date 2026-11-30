@@ -215,6 +215,8 @@ impl Overlay {
             nobody_since: None,
             last_subject: None,
             moved_by_user: false,
+            placed_at: None,
+            sinking_since: None,
             offscreen_since: None,
             place_checked: None,
             previous: None,
@@ -236,6 +238,10 @@ impl Overlay {
 const MIN_COVER: f32 = 0.005;
 /// How long nobody's in the picture before the nobody sign goes up.
 const NOBODY_DELAY: Duration = Duration::from_millis(1500);
+/// How long the seek bar stays up after clicking the nobody sign.
+const SIGN_LINGER: Duration = Duration::from_secs(6);
+/// How long the subject's feet can be below the taskbar before the window is raised.
+const SINK_GRACE: Duration = Duration::from_millis(500);
 /// How long the subject can be mostly off screen before the window is placed again.
 const OFFSCREEN_GRACE: Duration = Duration::from_secs(2);
 /// Space between the subject (or its seek bar) and the sides of the screen, in points.
@@ -302,6 +308,10 @@ struct App {
     last_subject: Option<[f32; 4]>,
     /// The user chose the position or dragged the window: don't move it again.
     moved_by_user: bool,
+    /// Where the window was last put, to tell when the user has dragged it.
+    placed_at: Option<PhysicalPosition<i32>>,
+    /// Since when the subject's feet have been below the taskbar.
+    sinking_since: Option<Instant>,
     /// Since when the subject's been mostly off screen.
     offscreen_since: Option<Instant>,
     /// When `place` last looked for the subject.
@@ -396,7 +406,9 @@ impl App {
         self.spot = Some(spot);
         let (w, h) = (size.width as i32, size.height as i32);
         // Until the subject's position in the frame is known, guess it's in the middle.
-        Some(PhysicalPosition::new(self.window_x(spot, w, [w / 2, w / 2], 0), spot.floor - h))
+        let pos = PhysicalPosition::new(self.window_x(spot, w, [w / 2, w / 2], 0), spot.floor - h);
+        self.placed_at = Some(pos);
+        Some(pos)
     }
 
     /// The window's x for the subject (left and right edges in window pixels) to stand
@@ -456,14 +468,16 @@ impl App {
     /// to go by (not a speck of a title card), and again if the subject ends up off screen
     /// without the user moving it there. True if it moved.
     fn place(&mut self, subject: Option<[f32; 4]>, now: Instant) -> bool {
+        self.notice_user_move();
         if self.moved_by_user || subject.is_none() {
             self.offscreen_since = None;
+            self.sinking_since = None;
             return false;
         }
         if self.placed {
             if !self.subject_offscreen() {
                 self.offscreen_since = None;
-                return false;
+                return self.keep_feet_up(subject, now);
             }
             let since = *self.offscreen_since.get_or_insert(now);
             if now - since < OFFSCREEN_GRACE {
@@ -486,7 +500,52 @@ impl App {
         let pos = PhysicalPosition::new(x, spot.floor - bottom);
         log::debug!("moving the overlay to {pos:?} so the subject stands on the taskbar");
         w.set_outer_position(pos);
+        self.placed_at = Some(pos);
+        self.sinking_since = None;
         true
+    }
+
+    /// The window is placed by one frame; when the subject's feet later go lower in the
+    /// picture (walking towards the camera, say), they'd sink below the taskbar. Once
+    /// they've been down there for a moment, raise the window to stand them on it again.
+    /// Never lowers it, so it doesn't bob up and down with every step. True if it moved.
+    fn keep_feet_up(&mut self, subject: Option<[f32; 4]>, now: Instant) -> bool {
+        let (Some(spot), Some([_, _, _, bottom]), Some(w)) = (self.spot, subject, &self.window) else { return false };
+        let Ok(pos) = w.outer_position() else { return false };
+        let tolerance = 6.0 * (w.scale_factor() as f32).max(1.0);
+        if pos.y as f32 + bottom <= spot.floor as f32 + tolerance {
+            self.sinking_since = None;
+            return false;
+        }
+        let since = *self.sinking_since.get_or_insert(now);
+        if now - since < SINK_GRACE {
+            return false;
+        }
+        let pos = PhysicalPosition::new(pos.x, spot.floor - bottom.round() as i32);
+        log::debug!("the subject's feet went below the taskbar; raising the overlay to {pos:?}");
+        w.set_outer_position(pos);
+        self.placed_at = Some(pos);
+        self.sinking_since = None;
+        true
+    }
+
+    /// Notices when the user has dragged the window from where it was put, after which
+    /// it stays where they left it.
+    fn notice_user_move(&mut self) {
+        if self.moved_by_user {
+            return;
+        }
+        let (Some(at), Some(w)) = (self.placed_at, &self.window) else { return };
+        let Ok(pos) = w.outer_position() else { return };
+        if (pos.x - at.x).abs() > 4 || (pos.y - at.y).abs() > 4 {
+            log::debug!("the overlay was moved to {pos:?}; leaving it there");
+            self.moved_by_user = true;
+        }
+    }
+
+    /// Whether window pixel `p` is on the nobody sign.
+    fn on_nobody_sign(&self, p: PhysicalPosition<f64>) -> bool {
+        self.nobody_sign().is_some_and(|[x, y, r, _]| (p.x as f32 - x).hypot(p.y as f32 - y) <= r * 1.7)
     }
 
     /// Whether most of the subject is outside the screen it was put on.
@@ -690,7 +749,7 @@ impl App {
             (p.x >= 0.0 && p.y >= 0.0 && p.x < size.width as f64 && p.y < size.height as f64).then_some(p)
         });
         let take = match inside {
-            Some(p) => self.on_subject(p) || self.on_bar(p) || self.on_volume(p),
+            Some(p) => self.on_subject(p) || self.on_bar(p) || self.on_volume(p) || self.on_nobody_sign(p),
             // Mouse position unknown on this platform: take input only while focused.
             None if !cursor::AVAILABLE => self.focused,
             None => false,
@@ -750,9 +809,10 @@ impl App {
         if !show_bar && !show_volume {
             self.bar_anchor = None;
         } else if !self.bar_anchor.is_some_and(|(_, on_subject)| on_subject) {
-            // Pin the bar where it appears; place it again once there's a subject.
+            // Pin the bar where it appears; place it again once there's a subject. With
+            // nobody in the picture, where they last were (over the nobody sign).
             let subject = self.subject_rect();
-            self.bar_anchor = Some((self.layout_bar(subject), subject.is_some()));
+            self.bar_anchor = Some((self.layout_bar(subject.or(self.last_subject)), subject.is_some()));
         }
         let ui = gpu::Ui {
             highlight: self.focused,
@@ -864,9 +924,13 @@ impl App {
                 self.drag = Some(Drag::Volume);
                 self.control(Control::SetVolume(fraction(self.volume_rect(), p) as f32));
             }
+            // Nobody to see: bring up the seek bar, to skip to where they are.
+            Some(p) if self.on_nobody_sign(p) => {
+                self.seek_until = Some(Instant::now() + SIGN_LINGER);
+                self.refresh_ui();
+            }
             // Anywhere else that takes clicks: move the window by dragging.
             _ => {
-                self.moved_by_user = true;
                 let _ = w.drag_window();
             }
         }
