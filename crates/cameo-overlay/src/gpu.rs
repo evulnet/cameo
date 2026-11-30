@@ -6,11 +6,12 @@ use cameo_core::{Frame, StreamInfo};
 use winit::window::Window;
 
 use crate::edges::{EdgeOptions, Edges};
+use crate::shadow::ShadowOptions;
 
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
-const PARAMS_SIZE: u64 = 112;
+const PARAMS_SIZE: u64 = 144;
 
 /// How often frames that came on the GPU are read back, for the pixels clicks and
 /// placement look at.
@@ -40,6 +41,8 @@ pub struct Ui {
     pub nobody: Option<[f32; 4]>,
     /// Dimmed for a moment: the blink that says a screengrab was taken.
     pub flash: bool,
+    /// The subject's feet (left, right, bottom), for a ground shadow.
+    pub feet: Option<[f32; 3]>,
 }
 
 pub struct Gpu {
@@ -66,6 +69,8 @@ pub struct Gpu {
     edges: Option<(Edges, wgpu::BindGroup)>,
     /// Whether the frame on screen went through them.
     edges_on: bool,
+    shadow: ShadowOptions,
+    sampler: wgpu::Sampler,
 }
 
 /// Copies of GPU frames on their way to the CPU.
@@ -84,7 +89,13 @@ enum ReadState {
 }
 
 impl Gpu {
-    pub fn new(window: Arc<Window>, info: StreamInfo, opacity: f32, edge_options: EdgeOptions) -> anyhow::Result<Self> {
+    pub fn new(
+        window: Arc<Window>,
+        info: StreamInfo,
+        opacity: f32,
+        edge_options: EdgeOptions,
+        shadow: ShadowOptions,
+    ) -> anyhow::Result<Self> {
         #[allow(unused_mut)]
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         // On Windows, only DX12 presenting through DirectComposition gives a window whose
@@ -171,32 +182,14 @@ impl Gpu {
             mapped_at_creation: false,
         });
 
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("overlay"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: render_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+        // For the shadow, which only blurs alpha (so straight alpha doesn't matter).
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
+        let pipeline = overlay_pipeline(&device, render_format);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -204,6 +197,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ready_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
 
@@ -239,6 +233,8 @@ impl Gpu {
             edge_options,
             edges: None,
             edges_on: false,
+            shadow,
+            sampler,
         };
         gpu.set_ui(&Ui::default());
         gpu.set_ready(&[]);
@@ -246,33 +242,8 @@ impl Gpu {
     }
 
     pub fn set_ui(&self, ui: &Ui) {
-        let flag = |b: bool| b as u32 as f32;
-        let values = [
-            self.premultiply,
-            self.opacity * if ui.flash { 0.3 } else { 1.0 },
-            flag(ui.highlight),
-            flag(ui.show_bar),
-            ui.progress,
-            ui.buffering.unwrap_or(-1.0),
-            flag(ui.paused),
-            self.config.width as f32,
-            ui.bar[0],
-            ui.bar[1],
-            ui.bar[2],
-            ui.bar[3],
-            ui.volume_bar[0],
-            ui.volume_bar[1],
-            ui.volume_bar[2],
-            ui.volume_bar[3],
-            flag(ui.show_volume && ui.volume.is_some()),
-            ui.volume.unwrap_or(0.0),
-            flag(ui.muted),
-            flag(ui.looping),
-        ];
-        let values: Vec<f32> =
-            values.into_iter().chain(ui.spinner.unwrap_or_default()).chain(ui.nobody.unwrap_or_default()).collect();
-        debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
-        let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        let size = (self.config.width, self.config.height);
+        let bytes = params_bytes(self.premultiply, self.opacity, size, &self.shadow, ui);
         self.queue.write_buffer(&self.params, 0, &bytes);
     }
 
@@ -338,6 +309,7 @@ impl Gpu {
                                 &self.ready.create_view(&wgpu::TextureViewDescriptor::default()),
                             ),
                         },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     ],
                 });
                 (edges, group)
@@ -565,9 +537,77 @@ fn pick_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMo
     [PreMultiplied, PostMultiplied, Inherit].into_iter().find(|m| modes.contains(m)).unwrap_or(Opaque)
 }
 
+/// The pipeline that draws the frame and the controls over it.
+fn overlay_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("overlay"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The shader's `Params`.
+fn params_bytes(
+    premultiply: f32,
+    opacity: f32,
+    (width, height): (u32, u32),
+    shadow: &ShadowOptions,
+    ui: &Ui,
+) -> Vec<u8> {
+    let flag = |b: bool| b as u32 as f32;
+    let values = [
+        premultiply,
+        opacity * if ui.flash { 0.3 } else { 1.0 },
+        flag(ui.highlight),
+        flag(ui.show_bar),
+        ui.progress,
+        ui.buffering.unwrap_or(-1.0),
+        flag(ui.paused),
+        width as f32,
+        ui.bar[0],
+        ui.bar[1],
+        ui.bar[2],
+        ui.bar[3],
+        ui.volume_bar[0],
+        ui.volume_bar[1],
+        ui.volume_bar[2],
+        ui.volume_bar[3],
+        flag(ui.show_volume && ui.volume.is_some()),
+        ui.volume.unwrap_or(0.0),
+        flag(ui.muted),
+        flag(ui.looping),
+    ];
+    let values: Vec<f32> = values
+        .into_iter()
+        .chain(ui.spinner.unwrap_or_default())
+        .chain(ui.nobody.unwrap_or_default())
+        .chain(shadow.uniform(ui.feet, height as f32))
+        .collect();
+    debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
+    values.iter().flat_map(|f| f.to_ne_bytes()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShadowStyle;
     use wgpu::CompositeAlphaMode::*;
 
     #[test]
@@ -575,5 +615,149 @@ mod tests {
         assert_eq!(pick_alpha_mode(&[Opaque, PostMultiplied, PreMultiplied]), PreMultiplied);
         assert_eq!(pick_alpha_mode(&[Opaque, PostMultiplied]), PostMultiplied);
         assert_eq!(pick_alpha_mode(&[Opaque]), Opaque);
+    }
+
+    /// Draws a frame (a 20 x 40 block of subject in a 64 x 64 window) and reads back the
+    /// alpha the overlay ends up with, straight.
+    fn draw(shadow: ShadowOptions, feet: Option<[f32; 3]>) -> Option<Vec<u8>> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let n = 64u32;
+        let texture = |label, format, usage, width, height| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let frame = texture(
+            "frame",
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            n,
+            n,
+        );
+        let mut rgba = vec![0u8; (n * n * 4) as usize];
+        for y in 10..50 {
+            for x in 22..42 {
+                rgba[((y * n + x) * 4) as usize..][..4].copy_from_slice(&[200, 150, 100, 255]);
+            }
+        }
+        queue.write_texture(
+            frame.as_image_copy(),
+            &rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: None },
+            frame.size(),
+        );
+        let ready =
+            texture("ready", wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING, READY_SLICES, 1);
+        let target = texture(
+            "target",
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            n,
+            n,
+        );
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: PARAMS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ui = Ui { feet, ..Default::default() };
+        queue.write_buffer(&params, 0, &params_bytes(0.0, 1.0, (n, n), &shadow, &ui));
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let pipeline = overlay_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view(&frame)) },
+                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&ready)) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (n * n * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let target_view = view(&target);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &out,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: None },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        out.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let bytes = out.slice(..).get_mapped_range().ok()?.to_vec();
+        Some(bytes.as_chunks::<4>().0.iter().map(|px| px[3]).collect())
+    }
+
+    #[test]
+    fn draws_shadows() {
+        let at = |a: &[u8], x: u32, y: u32| a[(y * 64 + x) as usize];
+        let Some(off) = draw(ShadowOptions::default(), Some([22.0, 42.0, 50.0])) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        assert_eq!((at(&off, 30, 30), at(&off, 45, 52), at(&off, 30, 52)), (255, 0, 0));
+
+        // Light from the top left (shadow down and right by 6 pixels, a little blurred).
+        let drop =
+            ShadowOptions { style: ShadowStyle::Drop, strength: 0.5, softness: 0.05, angle: -45.0, distance: 0.1 };
+        let a = draw(drop, None).unwrap();
+        assert_eq!(at(&a, 30, 30), 255);
+        let (below_right, above_left) = (at(&a, 44, 52), at(&a, 20, 8));
+        assert!(below_right > 100 && below_right < 140, "{below_right}");
+        assert_eq!(above_left, 0);
+
+        // Under the feet, fading out to the sides; nothing without feet.
+        let ground = ShadowOptions { style: ShadowStyle::Ground, ..drop };
+        let a = draw(ground, Some([22.0, 42.0, 50.0])).unwrap();
+        let (middle, side, far) = (at(&a, 32, 50), at(&a, 44, 50), at(&a, 32, 60));
+        assert!(middle > 80 && middle <= 128, "{middle}");
+        assert!(side > 0 && side < middle, "{side}");
+        assert_eq!(far, 0);
+        assert_eq!(at(&draw(ground, None).unwrap(), 32, 50), 0);
     }
 }

@@ -164,6 +164,24 @@ struct PlayArgs {
     /// Make the matte's edges softer (up to 1) or crisper (down to -1) [default: 0].
     #[arg(long, value_parser = unit(-1.0), allow_hyphen_values = true)]
     edge_softness: Option<f32>,
+    /// A soft shadow under the subject, on screen only: off, ground (an oval under their
+    /// feet) or drop (their silhouette, away from the light) [default: off].
+    #[arg(long)]
+    shadow: Option<cameo_overlay::ShadowStyle>,
+    /// How dark the shadow is, 0 to 1 [default: 0.5].
+    #[arg(long, value_parser = unit(0.0))]
+    shadow_strength: Option<f32>,
+    /// How blurred the shadow's edge is, 0 to 1 [default: 0.5].
+    #[arg(long, value_parser = unit(0.0))]
+    shadow_softness: Option<f32>,
+    /// Drop shadow: where the light comes from, in degrees clockwise from straight above
+    /// (-45 is the top left) [default: -45].
+    #[arg(long, allow_hyphen_values = true)]
+    shadow_angle: Option<f32>,
+    /// Drop shadow: how far it falls, as a share of the video's height, 0 to 0.5
+    /// [default: 0.03].
+    #[arg(long)]
+    shadow_distance: Option<f32>,
     /// Start the first video at this time, in seconds or as M:SS / H:MM:SS.
     #[arg(long, value_parser = parse_time)]
     start: Option<f64>,
@@ -709,6 +727,19 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         edges: cameo_overlay::EdgeOptions {
             cleanup: args.edge_cleanup.unwrap_or(settings.edge_cleanup).clamp(0.0, 1.0),
             softness: args.edge_softness.unwrap_or(settings.edge_softness).clamp(-1.0, 1.0),
+        },
+        shadow: cameo_overlay::ShadowOptions {
+            style: match args.shadow {
+                Some(s) => s,
+                None => settings.shadow.parse().unwrap_or_else(|e| {
+                    log::warn!("ignoring shadow = {:?} in the settings: {e}", settings.shadow);
+                    Default::default()
+                }),
+            },
+            strength: args.shadow_strength.unwrap_or(settings.shadow_strength).clamp(0.0, 1.0),
+            softness: args.shadow_softness.unwrap_or(settings.shadow_softness).clamp(0.0, 1.0),
+            angle: args.shadow_angle.unwrap_or(settings.shadow_angle),
+            distance: args.shadow_distance.unwrap_or(settings.shadow_distance).clamp(0.0, 0.5),
         },
         snapshot_dir: Some(
             args.snapshot_dir.clone().or(settings.snapshot_dir.clone()).unwrap_or_else(settings::default_snapshot_dir),

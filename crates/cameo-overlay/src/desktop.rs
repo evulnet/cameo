@@ -51,6 +51,8 @@ pub struct Bounds {
     pub bottom: u32,
     /// How many pixels inside count.
     pub area: u32,
+    /// Left and right of the subject's lowest rows (their feet, mostly).
+    pub feet: [u32; 2],
 }
 
 /// The box around pixels with alpha of at least `min_alpha`. Rows and columns with only
@@ -77,7 +79,26 @@ pub fn subject_bounds(rgba: &[u8], width: u32, height: u32, min_alpha: u8) -> Op
     let left = cols.iter().position(|n| *n >= min_col)?;
     let right = cols.iter().rposition(|n| *n >= min_col)?;
     let area = rows[top..=bottom].iter().sum();
-    Some(Bounds { left: left as u32, top: top as u32, right: right as u32 + 1, bottom: bottom as u32 + 1, area })
+    let low = bottom - ((bottom - top) / 25).max(1).min(bottom - top);
+    let mut feet = [right, left];
+    for row in rgba[low * w * 4..(bottom + 1) * w * 4].chunks_exact(w * 4) {
+        let px = &row.as_chunks::<4>().0[left..=right];
+        let inside = |p: &[u8; 4]| p[3] >= min_alpha;
+        if let (Some(l), Some(r)) = (px.iter().position(inside), px.iter().rposition(inside)) {
+            feet = [feet[0].min(left + l), feet[1].max(left + r + 1)];
+        }
+    }
+    if feet[0] >= feet[1] {
+        feet = [left, right + 1];
+    }
+    Some(Bounds {
+        left: left as u32,
+        top: top as u32,
+        right: right as u32 + 1,
+        bottom: bottom as u32 + 1,
+        area,
+        feet: [feet[0] as u32, feet[1] as u32],
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -271,7 +292,22 @@ mod tests {
         }
         set(95, 2); // a lone speck
         let b = subject_bounds(&rgba, w, h, 96).unwrap();
-        assert_eq!(b, Bounds { left: 30, top: 10, right: 50, bottom: 70, area: 20 * 60 });
+        assert_eq!(b, Bounds { left: 30, top: 10, right: 50, bottom: 70, area: 20 * 60, feet: [30, 50] });
         assert_eq!(subject_bounds(&vec![0; (w * h * 4) as usize], w, h, 96), None);
+    }
+
+    #[test]
+    fn finds_the_feet() {
+        // Arms out wide at the top, legs narrower at the bottom.
+        let (w, h) = (100u32, 100u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let (l, r) = if y < 40 { (10, 90) } else { (40, 60) };
+            for x in l..r {
+                rgba[((y * w + x) * 4 + 3) as usize] = 255;
+            }
+        }
+        let b = subject_bounds(&rgba, w, h, 96).unwrap();
+        assert_eq!((b.left, b.right, b.feet), (10, 90, [40, 60]));
     }
 }

@@ -42,6 +42,17 @@ pub struct Settings {
     pub edge_cleanup: f32,
     /// -1..1: negative makes the matte's edges crisper, positive softer.
     pub edge_softness: f32,
+    /// A soft shadow under the subject: "off", "ground" (under their feet) or "drop" (their
+    /// silhouette, away from the light).
+    pub shadow: String,
+    /// 0..1.
+    pub shadow_strength: f32,
+    /// 0..1.
+    pub shadow_softness: f32,
+    /// Drop shadow: where the light comes from, degrees clockwise from straight above.
+    pub shadow_angle: f32,
+    /// Drop shadow: how far it falls, as a share of the video's height.
+    pub shadow_distance: f32,
     /// The launcher's playlist.
     pub playlist: Vec<PathBuf>,
 }
@@ -69,6 +80,11 @@ impl Default for Settings {
             snapshot_dir: None,
             edge_cleanup: 1.0,
             edge_softness: 0.0,
+            shadow: "off".into(),
+            shadow_strength: 0.5,
+            shadow_softness: 0.5,
+            shadow_angle: -45.0,
+            shadow_distance: 0.03,
             playlist: Vec::new(),
         }
     }

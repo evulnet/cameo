@@ -321,6 +321,41 @@ impl Launcher {
             ui.add(egui::Slider::new(&mut s.scale, 0.25..=3.0).suffix("×").logarithmic(true));
             ui.end_row();
 
+            ui.label("Shadow");
+            let shadow_label = |v: &str| match v {
+                "ground" => "Under the feet",
+                "drop" => "Drop shadow",
+                _ => "None",
+            };
+            egui::ComboBox::from_id_salt("shadow")
+                .selected_text(shadow_label(&s.shadow))
+                .show_ui(ui, |ui| {
+                    for v in ["off", "ground", "drop"] {
+                        ui.selectable_value(&mut s.shadow, v.to_string(), shadow_label(v));
+                    }
+                })
+                .response
+                .on_hover_text("A soft shadow under the subject, so they look like they're standing on something. Only on screen: screengrabs and saved videos don't have it.");
+            ui.end_row();
+            if s.shadow == "ground" || s.shadow == "drop" {
+                ui.label("   Strength");
+                percent_slider(ui, &mut s.shadow_strength, 0.0..=1.0).on_hover_text("How dark the shadow is");
+                ui.end_row();
+                ui.label("   Softness");
+                percent_slider(ui, &mut s.shadow_softness, 0.0..=1.0).on_hover_text("How blurred its edge is");
+                ui.end_row();
+            }
+            if s.shadow == "drop" {
+                ui.label("   Light from");
+                ui.add(egui::Slider::new(&mut s.shadow_angle, -180.0..=180.0).suffix("°").fixed_decimals(0))
+                    .on_hover_text("Where the light comes from: 0° is straight above, -45° the top left, 90° the right. The shadow falls the other way.");
+                ui.end_row();
+                ui.label("   Distance");
+                percent_slider(ui, &mut s.shadow_distance, 0.0..=0.2)
+                    .on_hover_text("How far the shadow falls from the subject, as a share of the video's height");
+                ui.end_row();
+            }
+
             ui.label("Nobody there");
             ui.checkbox(&mut s.nobody_sign, "Show a ⚠ sign")
                 .on_hover_text("While nobody's in the picture (before they come on, say), show a warning sign where they'd be, so you can tell the video is playing.");
@@ -573,6 +608,20 @@ impl Launcher {
                 );
                 ui.end_row();
             }
+            if s.matte != MatteKind::None {
+                ui.label("Edges");
+                percent_slider(ui, &mut s.edge_softness, -1.0..=1.0).on_hover_text(
+                    "Below 0 makes the subject's outline crisper, above 0 softer. On screen (and in screengrabs); saved videos keep the matte as it is.",
+                );
+                ui.end_row();
+            }
+            if s.matte == MatteKind::Matanyone2 {
+                ui.label("Edge clean-up");
+                percent_slider(ui, &mut s.edge_cleanup, 0.0..=1.0).on_hover_text(
+                    "How much of the background's colour to take out of hair and other soft edges. Lower it if edges look too dark or smudged.",
+                );
+                ui.end_row();
+            }
         });
         if self.settings.matte == MatteKind::Matanyone2 {
             ui.add_space(4.0);
@@ -737,6 +786,18 @@ impl Launcher {
 const WIDE: f32 = 760.0;
 
 /// A heading that folds away what's under it.
+/// A slider for a fraction, shown as a percentage.
+fn percent_slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Response {
+    let mut percent = (*value * 100.0).round();
+    let response = ui.add(
+        egui::Slider::new(&mut percent, range.start() * 100.0..=range.end() * 100.0).suffix("%").fixed_decimals(0),
+    );
+    if response.changed() {
+        *value = percent / 100.0;
+    }
+    response
+}
+
 fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
     egui::CollapsingHeader::new(egui::RichText::new(title).heading()).default_open(open).show(ui, add);
 }

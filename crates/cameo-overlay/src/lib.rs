@@ -16,6 +16,8 @@ mod desktop;
 mod edges;
 pub use edges::EdgeOptions;
 mod gpu;
+mod shadow;
+pub use shadow::{ShadowOptions, ShadowStyle};
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -52,6 +54,8 @@ pub struct OverlayOptions {
     pub snapshot_dir: Option<PathBuf>,
     /// Touching up the matte's edges.
     pub edges: EdgeOptions,
+    /// A soft shadow under the subject (on screen only).
+    pub shadow: ShadowOptions,
 }
 
 /// Where along the taskbar (or the bottom of the screen) the subject stands.
@@ -107,6 +111,7 @@ impl Default for OverlayOptions {
             nobody_sign: true,
             snapshot_dir: None,
             edges: EdgeOptions::default(),
+            shadow: ShadowOptions::default(),
         }
     }
 }
@@ -226,6 +231,7 @@ impl Overlay {
             buffering_since: None,
             nobody_since: None,
             last_subject: None,
+            feet: None,
             flash_until: None,
             moved_by_user: false,
             placed_at: None,
@@ -323,6 +329,8 @@ struct App {
     nobody_since: Option<Instant>,
     /// Where the subject last was, in window pixels: where the nobody sign goes.
     last_subject: Option<[f32; 4]>,
+    /// The subject's feet in window pixels (left, right, bottom), while there's somebody.
+    feet: Option<[f32; 3]>,
     /// The user chose the position or dragged the window: don't move it again.
     moved_by_user: bool,
     /// Where the window was last put, to tell when the user has dragged it.
@@ -364,7 +372,8 @@ impl App {
         }
         attrs = platform::attributes(attrs);
         let window = Arc::new(el.create_window(attrs)?);
-        self.gpu = Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity, self.opts.edges)?);
+        self.gpu =
+            Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity, self.opts.edges, self.opts.shadow)?);
         self.window = Some(window);
         if self.opts.click_through {
             if !cursor::AVAILABLE {
@@ -442,18 +451,20 @@ impl App {
 
     /// The subject in window pixels, from the frame on screen.
     fn subject_rect(&self) -> Option<[f32; 4]> {
-        self.subject().map(|(r, _)| r)
+        self.subject().map(|(r, _, _)| r)
     }
 
-    /// The subject in window pixels, and the share of the frame it covers.
-    fn subject(&self) -> Option<([f32; 4], f32)> {
+    /// The subject in window pixels, the share of the frame it covers, and its feet (left,
+    /// right, bottom).
+    fn subject(&self) -> Option<([f32; 4], f32, [f32; 3])> {
         let (frame, w) = (self.shown.as_ref()?, self.window.as_ref()?);
         let b = desktop::subject_bounds(&frame.rgba, frame.width, frame.height, HIT_ALPHA)?;
         let size = w.inner_size();
         let sx = size.width as f32 / frame.width.max(1) as f32;
         let sy = size.height as f32 / frame.height.max(1) as f32;
         let cover = b.area as f32 / (frame.width as f32 * frame.height as f32).max(1.0);
-        Some(([b.left as f32 * sx, b.top as f32 * sy, b.right as f32 * sx, b.bottom as f32 * sy], cover))
+        let rect = [b.left as f32 * sx, b.top as f32 * sy, b.right as f32 * sx, b.bottom as f32 * sy];
+        Some((rect, cover, [b.feet[0] as f32 * sx, b.feet[1] as f32 * sx, rect[3]]))
     }
 
     /// Looks for the subject in the frame shown (now and then: it scans the whole frame),
@@ -466,7 +477,8 @@ impl App {
         }
         self.place_checked = Some(now);
         let was_nobody = self.nobody();
-        let subject = self.subject().filter(|(_, cover)| *cover >= MIN_COVER).map(|(r, _)| r);
+        let found = self.subject().filter(|(_, cover, _)| *cover >= MIN_COVER);
+        let subject = found.map(|(r, _, _)| r);
         match subject {
             Some(rect) => {
                 self.nobody_since = None;
@@ -476,8 +488,16 @@ impl App {
                 self.nobody_since.get_or_insert(now);
             }
         }
+        let feet = found.map(|(_, _, feet)| feet).filter(|_| self.opts.shadow.style == ShadowStyle::Ground);
+        let feet_moved = match (feet, self.feet) {
+            (Some(a), Some(b)) => a.iter().zip(b).any(|(a, b)| (a - b).abs() >= 1.0),
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if feet_moved {
+            self.feet = feet;
+        }
         let moved = self.place(subject, now);
-        moved || was_nobody != self.nobody()
+        moved || feet_moved || was_nobody != self.nobody()
     }
 
     /// Moves the window so the subject's feet are on the taskbar and it's over the Start
@@ -846,6 +866,7 @@ impl App {
             spinner: self.spinner(),
             nobody: self.nobody_sign(),
             flash: self.flash_until.is_some_and(|t| Instant::now() < t),
+            feet: self.feet,
         };
         if ui != self.ui {
             self.ui = ui;

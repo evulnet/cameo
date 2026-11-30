@@ -48,11 +48,19 @@ struct Params {
     spinner: vec4<f32>,
     // Nobody's in the picture: a warning sign's centre (window pixels) and size (0 hides it).
     nobody: vec4<f32>,
+    // A shadow under the subject: style (0 none, 1 ground, 2 drop), strength, softness
+    // (ground; 0..1) or blur radius (drop; window pixels), window height.
+    shadow: vec4<f32>,
+    // Ground: the oval's centre and half axes; drop: its offset. Window pixels.
+    shadow_shape: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
 // How much of each slice of the timeline is ready to play (matted), one texel per slice.
 @group(0) @binding(2) var ready_tex: texture_2d<f32>;
+
+// Linear, for blurring the subject's alpha into a shadow.
+@group(0) @binding(3) var smp: sampler;
 
 fn premultiplied(p: vec2<i32>) -> vec4<f32> {
     let last = vec2<i32>(textureDimensions(frame_tex)) - 1;
@@ -252,11 +260,43 @@ fn nobody_sign(p: vec2<f32>) -> vec4<f32> {
     return over(rgba(vec3<f32>(0.08), fill(min(bar, dot_))), c);
 }
 
+// How dark the shadow is at window pixel `p`, 0..1 (it goes under the subject).
+fn shadow(p: vec2<f32>) -> f32 {
+    let s = params.shadow;
+    let g = params.shadow_shape;
+    if s.x < 1.5 {
+        // An oval on the ground, darker towards the middle.
+        let d = length((p - g.xy) / max(g.zw, vec2<f32>(1.0)));
+        let soft = mix(0.15, 1.0, s.z);
+        return s.y * (1.0 - smoothstep(1.0 - soft, 1.0, d)) * (1.0 - 0.3 * d);
+    }
+    // The silhouette moved by the offset, blurred over a disc: a spiral of taps, turned
+    // a little differently at each pixel so that a few taps don't show as rings.
+    let size = vec2<f32>(params.window_width, s.w);
+    let base = (p - g.xy) / size;
+    let r = s.z / size;
+    let turn = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let n = 24;
+    var sum = 0.0;
+    for (var k = 0; k < n; k++) {
+        let t = sqrt((f32(k) + 0.5) / f32(n));
+        let a = f32(k) * 2.3999632 + turn;
+        let uv = base + vec2<f32>(cos(a), sin(a)) * t * r;
+        if all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) {
+            sum += textureSampleLevel(frame_tex, smp, uv, 0.0).a;
+        }
+    }
+    return s.y * sum / f32(n);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var c = subject(in.uv);
     if params.highlight > 0.5 {
         c = over(c, rgba(ACCENT, outline(in.uv) * 0.9));
+    }
+    if params.shadow.x > 0.5 && c.a < 0.999 {
+        c = over(c, rgba(vec3<f32>(0.0), shadow(in.pos.xy)));
     }
     c *= params.opacity;
     if params.show_bar > 0.5 {
