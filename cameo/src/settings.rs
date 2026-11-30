@@ -36,6 +36,8 @@ pub struct Settings {
     pub click_through: bool,
     /// While nobody's in the picture, show a warning sign so it's clear the video is playing.
     pub nobody_sign: bool,
+    /// Where S saves screengrabs of the subject; the Pictures folder's Cameo folder if unset.
+    pub snapshot_dir: Option<PathBuf>,
     /// The launcher's playlist.
     pub playlist: Vec<PathBuf>,
 }
@@ -60,6 +62,7 @@ impl Default for Settings {
             hotkey: "ctrl+alt+C".into(),
             click_through: true,
             nobody_sign: true,
+            snapshot_dir: None,
             playlist: Vec::new(),
         }
     }
@@ -127,6 +130,17 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// Where cameo keeps large things it downloads (MatAnyone 2's environment).
+/// Where screengrabs go by default: Pictures/Cameo.
+pub fn default_snapshot_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let pictures = std::env::var_os("XDG_PICTURES_DIR")
+        .filter(|_| cfg!(target_os = "linux"))
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join("Pictures")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    pictures.join("Cameo")
+}
+
 pub fn data_dir() -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     if cfg!(windows) {

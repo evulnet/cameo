@@ -153,6 +153,10 @@ struct PlayArgs {
     /// [default: ctrl+alt+C].
     #[arg(long)]
     hotkey: Option<String>,
+    /// Where S saves screengrabs of the subject, as PNGs with transparency
+    /// [default: Pictures/Cameo].
+    #[arg(long)]
+    snapshot_dir: Option<PathBuf>,
     /// Start the first video at this time, in seconds or as M:SS / H:MM:SS.
     #[arg(long, value_parser = parse_time)]
     start: Option<f64>,
@@ -595,6 +599,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         looping,
         index,
         items: items.len(),
+        title: String::new(),
         on_change: Box::new(|_| {}),
     };
     let saver = Saver::default();
@@ -609,6 +614,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         let mut failed = 0;
         let result = loop {
             session.index = index;
+            session.title = items[index].file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let video = items[index].clone();
             let video = &video;
             let opened = match provider.take() {
@@ -688,11 +694,14 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             }),
         },
         nobody_sign: settings.nobody_sign,
+        snapshot_dir: Some(
+            args.snapshot_dir.clone().or(settings.snapshot_dir.clone()).unwrap_or_else(settings::default_snapshot_dir),
+        ),
     };
     log::info!(
         "click the subject (or press the hotkey) for controls: Space pause, Left/Right seek 5 s \
          (Shift: 30 s), 0-9 jump, Up/Down or the wheel volume, M mute, R repeat, N/P next/previous, \
-         Esc unfocus, Q quit"
+         S screengrab, Esc unfocus, Q quit"
     );
     let ui = overlay.run(info, opts, move |c| {
         let _ = controls.send(player::Input::Control(c));

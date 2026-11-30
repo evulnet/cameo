@@ -16,6 +16,7 @@ mod desktop;
 mod gpu;
 mod share;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,8 @@ pub struct OverlayOptions {
     /// While nobody is in the picture, a warning sign where they'd be, so it's clear the
     /// video is playing.
     pub nobody_sign: bool,
+    /// Where S saves screengrabs of the subject (PNGs with transparency); `None` for nowhere.
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 /// Where along the taskbar (or the bottom of the screen) the subject stands.
@@ -98,6 +101,7 @@ impl Default for OverlayOptions {
             hotkey: None,
             stand: Stand::Start,
             nobody_sign: true,
+            snapshot_dir: None,
         }
     }
 }
@@ -139,6 +143,9 @@ pub struct PlaybackStatus {
     pub muted: bool,
     /// Repeating the video or playlist.
     pub looping: bool,
+    /// The video's name, and how far into it playback is in seconds: to name screengrabs.
+    pub title: String,
+    pub seconds: f64,
 }
 
 pub enum OverlayEvent {
@@ -214,6 +221,7 @@ impl Overlay {
             buffering_since: None,
             nobody_since: None,
             last_subject: None,
+            flash_until: None,
             moved_by_user: false,
             placed_at: None,
             sinking_since: None,
@@ -236,6 +244,8 @@ impl Overlay {
 /// The share of the frame a subject covers before the window is placed by it: less is
 /// likely a title card or a speck, and the window waits for something bigger.
 const MIN_COVER: f32 = 0.005;
+/// How long the overlay blinks for a screengrab.
+const FLASH: Duration = Duration::from_millis(120);
 /// How long nobody's in the picture before the nobody sign goes up.
 const NOBODY_DELAY: Duration = Duration::from_millis(1500);
 /// How long the seek bar stays up after clicking the nobody sign.
@@ -302,6 +312,8 @@ struct App {
     /// Since when playback has been waiting for matting (after a seek, say).
     buffering_since: Option<Instant>,
     /// When frames started showing while not yet placed.
+    /// Until when the overlay blinks, for a screengrab.
+    flash_until: Option<Instant>,
     /// Since when there's been nobody (big enough) in the picture.
     nobody_since: Option<Instant>,
     /// Where the subject last was, in window pixels: where the nobody sign goes.
@@ -828,6 +840,7 @@ impl App {
             volume_bar: self.volume_rect(),
             spinner: self.spinner(),
             nobody: self.nobody_sign(),
+            flash: self.flash_until.is_some_and(|t| Instant::now() < t),
         };
         if ui != self.ui {
             self.ui = ui;
@@ -852,6 +865,10 @@ impl App {
                 el.exit();
                 return;
             }
+            Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                self.snapshot();
+                return;
+            }
             Key::Named(NamedKey::Space) => Control::TogglePause,
             Key::Character(c) if c == "k" => Control::TogglePause,
             Key::Named(NamedKey::ArrowLeft) => Control::SeekBy(-step),
@@ -874,6 +891,23 @@ impl App {
             _ => return,
         };
         self.control(control);
+    }
+
+    /// Saves the subject as it is on screen: a PNG with transparency, cropped to them.
+    fn snapshot(&mut self) {
+        let Some(dir) = self.opts.snapshot_dir.clone() else { return };
+        let Some(frame) = self.gpu.as_ref().and_then(|g| g.read_frame()) else { return };
+        let Some(image) = crop_to_subject(frame) else {
+            log::info!("nobody in the picture to save");
+            return;
+        };
+        self.flash_until = Some(Instant::now() + FLASH);
+        self.refresh_ui();
+        let name = snapshot_name(&self.status.title, self.status.seconds);
+        std::thread::spawn(move || match save_png(&dir, &name, &image) {
+            Ok(path) => log::info!("saved a screengrab to {}", path.display()),
+            Err(e) => log::warn!("couldn't save the screengrab in {}: {e:#}", dir.display()),
+        });
     }
 
     fn control(&mut self, c: Control) {
@@ -962,7 +996,7 @@ impl ApplicationHandler<OverlayEvent> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let poll = (self.opts.click_through && cursor::AVAILABLE).then(|| Instant::now() + CURSOR_POLL);
         let now = Instant::now();
-        let hide = [self.seek_until, self.volume_until].into_iter().flatten().filter(|t| *t > now);
+        let hide = [self.seek_until, self.volume_until, self.flash_until].into_iter().flatten().filter(|t| *t > now);
         // While buffering, also wake when the spinner is due to appear.
         let spin = (self.spinning() || self.buffering_since.is_some()).then(|| now + SPIN_FRAME);
         match poll.into_iter().chain(hide).chain(spin).min() {
@@ -1162,5 +1196,74 @@ mod tests {
         assert_eq!("75".parse(), Ok(Stand::At(0.75)));
         assert!("150%".parse::<Stand>().is_err());
         assert!("up".parse::<Stand>().is_err());
+    }
+}
+
+/// The subject's part of `frame` (with a few pixels round it, for soft edges), with the
+/// see-through parts black: their colour is the background's, which viewers that ignore
+/// alpha would show. `None` if there's nobody.
+fn crop_to_subject(frame: Frame) -> Option<Frame> {
+    let b = desktop::subject_bounds(&frame.rgba, frame.width, frame.height, 8)?;
+    const PAD: u32 = 4;
+    let (left, top) = (b.left.saturating_sub(PAD), b.top.saturating_sub(PAD));
+    let (right, bottom) = ((b.right + PAD).min(frame.width), (b.bottom + PAD).min(frame.height));
+    let mut out = Frame::new(right - left, bottom - top, frame.pts);
+    let row = out.width as usize * 4;
+    for (y, dst) in out.rgba.chunks_exact_mut(row).enumerate() {
+        let start = ((top as usize + y) * frame.width as usize + left as usize) * 4;
+        dst.copy_from_slice(&frame.rgba[start..start + row]);
+    }
+    for px in out.rgba.as_chunks_mut::<4>().0 {
+        if px[3] < 4 {
+            *px = [0; 4];
+        }
+    }
+    Some(out)
+}
+
+/// "Video 1m02.500s", from where in the video it is.
+fn snapshot_name(title: &str, seconds: f64) -> String {
+    let title = if title.is_empty() { "Cameo" } else { title };
+    let minutes = (seconds / 60.0).floor();
+    format!("{title} {minutes:.0}m{:06.3}s", seconds - minutes * 60.0)
+}
+
+/// Writes `image` as `dir/name.png`, or `name (2).png` and so on if that's taken.
+fn save_png(dir: &Path, name: &str, image: &Frame) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    std::fs::create_dir_all(dir).context("making the folder")?;
+    let path = (1..)
+        .map(|n| dir.join(if n == 1 { format!("{name}.png") } else { format!("{name} ({n}).png") }))
+        .find(|p| !p.exists())
+        .expect("a free name");
+    let file = std::io::BufWriter::new(std::fs::File::create(&path).context("creating the file")?);
+    let mut encoder = png::Encoder::new(file, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(&image.rgba)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn crops_to_the_subject_and_names_by_time() {
+        let mut frame = Frame::new(40, 30, Duration::ZERO);
+        for y in 10..20 {
+            for x in 15..25 {
+                let i = (y * 40 + x) * 4;
+                frame.rgba[i..i + 4].copy_from_slice(&[200, 100, 50, 255]);
+            }
+        }
+        frame.rgba[3] = 2; // faint noise, cleared
+        frame.rgba[0] = 99;
+        let out = crop_to_subject(frame).unwrap();
+        assert_eq!((out.width, out.height), (18, 18));
+        assert_eq!(&out.rgba[..4], &[0, 0, 0, 0]);
+        assert!(crop_to_subject(Frame::new(8, 8, Duration::ZERO)).is_none());
+        assert_eq!(snapshot_name("Tai Chi", 62.5), "Tai Chi 1m02.500s");
+        assert_eq!(snapshot_name("", 3.0), "Cameo 0m03.000s");
     }
 }

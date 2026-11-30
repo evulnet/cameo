@@ -107,6 +107,8 @@ pub struct Session {
     /// Position in the playlist, and its length.
     pub index: usize,
     pub items: usize,
+    /// The video's name, for screengrabs.
+    pub title: String,
     /// Called when the volume, mute or looping changes, to save them.
     pub on_change: Box<dyn FnMut(&Session) + Send>,
 }
@@ -204,6 +206,8 @@ pub fn run(
             volume: player.audio.as_ref().map(|_| session.volume),
             muted: session.muted,
             looping: session.looping,
+            title: session.title.clone(),
+            seconds: player.pos as f64 / info.fps,
         };
         let stale = last_status.as_ref().is_none_or(|(t, s)| {
             t.elapsed() >= STATUS_EVERY
@@ -440,7 +444,15 @@ mod tests {
     }
 
     fn session(index: usize, items: usize) -> Session {
-        Session { volume: 0.5, muted: false, looping: false, index, items, on_change: Box::new(|_| {}) }
+        Session {
+            volume: 0.5,
+            muted: false,
+            looping: false,
+            index,
+            items,
+            title: String::new(),
+            on_change: Box::new(|_| {}),
+        }
     }
 
     fn player(pos: u64) -> Player {

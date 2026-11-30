@@ -36,6 +36,8 @@ pub struct Ui {
     pub spinner: Option<[f32; 4]>,
     /// While nobody's in the picture: a warning sign's centre and size.
     pub nobody: Option<[f32; 4]>,
+    /// Dimmed for a moment: the blink that says a screengrab was taken.
+    pub flash: bool,
 }
 
 pub struct Gpu {
@@ -236,7 +238,7 @@ impl Gpu {
         let flag = |b: bool| b as u32 as f32;
         let values = [
             self.premultiply,
-            self.opacity,
+            self.opacity * if ui.flash { 0.3 } else { 1.0 },
             flag(ui.highlight),
             flag(ui.show_bar),
             ui.progress,
@@ -363,6 +365,57 @@ impl Gpu {
                 *state.lock().unwrap() = if res.is_ok() { ReadState::Mapped } else { ReadState::Failed };
             });
         }
+    }
+
+    /// The frame on screen, read back from the GPU now (waiting for it).
+    pub fn read_frame(&self) -> Option<Frame> {
+        let (width, height) = self.size;
+        // Rows of a texture-to-buffer copy are padded to a multiple of 256 bytes.
+        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screengrab"),
+            size: row as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res.is_ok());
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if rx.recv() != Ok(true) {
+            log::warn!("couldn't read the frame back from the GPU");
+            return None;
+        }
+        let mut frame = Frame::new(width, height, Duration::ZERO);
+        match buffer.slice(..).get_mapped_range() {
+            Ok(view) => {
+                for (y, dst) in frame.rgba.chunks_exact_mut(width as usize * 4).enumerate() {
+                    let start = y * row as usize;
+                    dst.copy_from_slice(&view[start..start + dst.len()]);
+                }
+            }
+            Err(e) => {
+                log::warn!("couldn't read the frame back from the GPU: {e}");
+                return None;
+            }
+        }
+        buffer.unmap();
+        Some(frame)
     }
 
     /// The latest frame read back from the GPU, if one has arrived since the last call.

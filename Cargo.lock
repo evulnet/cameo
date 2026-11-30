@@ -416,6 +416,7 @@ dependencies = [
  "global-hotkey",
  "log",
  "naga",
+ "png",
  "pollster",
  "wgpu",
  "windows",
