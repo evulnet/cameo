@@ -300,6 +300,11 @@ impl Launcher {
             ui.add(egui::Slider::new(&mut s.scale, 0.25..=3.0).suffix("×").logarithmic(true));
             ui.end_row();
 
+            ui.label("Nobody there");
+            ui.checkbox(&mut s.nobody_sign, "Show a ⚠ sign")
+                .on_hover_text("While nobody's in the picture (before they come on, say), show a warning sign where they'd be, so you can tell the video is playing.");
+            ui.end_row();
+
         });
     }
 
@@ -525,15 +530,18 @@ impl Launcher {
     /// Play, stop, the menus button, and the last message.
     fn actions_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let can_play = !self.settings.playlist.is_empty();
-            let play = egui::Button::new(egui::RichText::new("▶  Play").size(18.0)).min_size([110.0, 34.0].into());
-            if ui.add_enabled(can_play, play).clicked() {
-                self.play();
-            }
-            if self.child.is_some() && ui.add(egui::Button::new("■  Stop").min_size([80.0, 34.0].into())).clicked() {
-                self.stop();
-                self.reload();
-                self.message = None;
+            let playing = self.child.is_some();
+            let can_play = playing || !self.settings.playlist.is_empty();
+            let label = if playing { "■  Stop" } else { "▶  Play" };
+            let button = egui::Button::new(egui::RichText::new(label).size(18.0)).min_size([110.0, 34.0].into());
+            if ui.add_enabled(can_play, button).clicked() {
+                if playing {
+                    self.stop();
+                    self.reload();
+                    self.message = None;
+                } else {
+                    self.play();
+                }
             }
             if cfg!(windows) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

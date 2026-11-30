@@ -52,6 +52,9 @@ pub struct Buffered {
 
 struct Shared {
     cache: AlphaCache,
+    /// The last measured matting speed for this video, so the next time it plays it
+    /// can start at once if enough is matted, without measuring first.
+    rate_file: PathBuf,
     total: Option<u64>,
     state: Mutex<State>,
     wake: Condvar,
@@ -91,10 +94,14 @@ impl Buffered {
         if cache.len() > 0 {
             log::info!("matte cache has {} frames already ({})", cache.len(), path.display());
         }
+        let rate_file = path.with_file_name("rate");
+        let previous = std::fs::read_to_string(&rate_file).ok().and_then(|t| t.trim().parse().ok());
+        let rate = Rate { previous, ..Default::default() };
         let shared = Arc::new(Shared {
             cache,
+            rate_file,
             total: info.frames,
-            state: Mutex::new(State { request: Some(decode.start_frame), loading: true, ..Default::default() }),
+            state: Mutex::new(State { request: Some(decode.start_frame), loading: true, rate, ..Default::default() }),
             wake: Condvar::new(),
         });
         let producer = {
@@ -319,7 +326,13 @@ fn produce(
                     anyhow::bail!("the MatAnyone 2 worker stopped; see its messages above");
                 }
                 shared.cache.insert(index, &alpha)?;
-                shared.state.lock().unwrap().rate.add(Instant::now());
+                let mut st = shared.state.lock().unwrap();
+                st.rate.add(Instant::now());
+                if index.is_multiple_of(100)
+                    && let Some(fps) = st.rate.measured()
+                {
+                    let _ = std::fs::write(&shared.rate_file, format!("{fps:.2}"));
+                }
             }
             Ok(())
         })?

@@ -46,6 +46,8 @@ struct Params {
     // Waiting for the first frame: a spinner's centre (window pixels), radius (0 hides
     // it) and how far round it's turned, 0..1.
     spinner: vec4<f32>,
+    // Nobody's in the picture: a warning sign's centre (window pixels) and size (0 hides it).
+    nobody: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -215,6 +217,41 @@ fn spinner(p: vec2<f32>) -> vec4<f32> {
     return over(rgba(color, ring * a), c);
 }
 
+// Distance to an upward-pointing equilateral triangle with half-side r, y up.
+fn triangle(p: vec2<f32>, r: f32) -> f32 {
+    let k = sqrt(3.0);
+    var q = vec2<f32>(abs(p.x) - r, p.y + r / k);
+    if q.x + k * q.y > 0.0 {
+        q = vec2<f32>(q.x - k * q.y, -k * q.x - q.y) / 2.0;
+    }
+    q.x -= clamp(q.x, -2.0 * r, 0.0);
+    return -length(q) * sign(q.y);
+}
+
+// Distance to the segment a..b, thickened by w.
+fn capsule(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, w: f32) -> f32 {
+    let t = clamp(dot(p - a, b - a) / dot(b - a, b - a), 0.0, 1.0);
+    return length(p - a - (b - a) * t) - w;
+}
+
+fn fill(d: f32) -> f32 {
+    return 1.0 - smoothstep(-0.5, 0.5, d);
+}
+
+// An amber warning triangle with a "!", on a dark disc like the spinner's. Premultiplied.
+fn nobody_sign(p: vec2<f32>) -> vec4<f32> {
+    let s = params.nobody;
+    let r = s.z;
+    // y up, with the triangle's box centred.
+    let q = vec2<f32>(p.x - s.x, s.y - p.y + 0.3 * r);
+    var c = rgba(vec3<f32>(0.0), 0.45 * fill(length(p - s.xy) - r * 1.7));
+    let t = r * 1.05;
+    c = over(rgba(AMBER, fill(triangle(q, t - r * 0.12) - r * 0.12)), c);
+    let bar = capsule(q, vec2<f32>(0.0, -0.05 * t), vec2<f32>(0.0, 0.55 * t), 0.09 * t);
+    let dot_ = length(q - vec2<f32>(0.0, -0.32 * t)) - 0.11 * t;
+    return over(rgba(vec3<f32>(0.08), fill(min(bar, dot_))), c);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var c = subject(in.uv);
@@ -230,6 +267,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if params.spinner.z > 0.0 {
         c = over(spinner(in.pos.xy), c);
+    }
+    if params.nobody.z > 0.0 {
+        c = over(nobody_sign(in.pos.xy), c);
     }
     if params.premultiply > 0.5 {
         return c;

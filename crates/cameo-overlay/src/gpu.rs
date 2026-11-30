@@ -8,7 +8,7 @@ use winit::window::Window;
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
-const PARAMS_SIZE: u64 = 96;
+const PARAMS_SIZE: u64 = 112;
 
 /// How often frames that came on the GPU are read back, for the pixels clicks and
 /// placement look at.
@@ -34,6 +34,8 @@ pub struct Ui {
     pub volume_bar: [f32; 4],
     /// While waiting for the first frame: a spinner's centre, radius and turn (0..1).
     pub spinner: Option<[f32; 4]>,
+    /// While nobody's in the picture: a warning sign's centre and size.
+    pub nobody: Option<[f32; 4]>,
 }
 
 pub struct Gpu {
@@ -254,7 +256,8 @@ impl Gpu {
             flag(ui.muted),
             flag(ui.looping),
         ];
-        let values: Vec<f32> = values.into_iter().chain(ui.spinner.unwrap_or_default()).collect();
+        let values: Vec<f32> =
+            values.into_iter().chain(ui.spinner.unwrap_or_default()).chain(ui.nobody.unwrap_or_default()).collect();
         debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
         let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_ne_bytes()).collect();
         self.queue.write_buffer(&self.params, 0, &bytes);

@@ -42,6 +42,9 @@ pub struct OverlayOptions {
     pub hotkey: Option<String>,
     /// Where along the taskbar the subject stands, without a `position`.
     pub stand: Stand,
+    /// While nobody is in the picture, a warning sign where they'd be, so it's clear the
+    /// video is playing.
+    pub nobody_sign: bool,
 }
 
 /// Where along the taskbar (or the bottom of the screen) the subject stands.
@@ -87,7 +90,15 @@ impl std::str::FromStr for Stand {
 
 impl Default for OverlayOptions {
     fn default() -> Self {
-        Self { click_through: true, scale: 1.0, position: None, opacity: 1.0, hotkey: None, stand: Stand::Start }
+        Self {
+            click_through: true,
+            scale: 1.0,
+            position: None,
+            opacity: 1.0,
+            hotkey: None,
+            stand: Stand::Start,
+            nobody_sign: true,
+        }
     }
 }
 
@@ -201,7 +212,8 @@ impl Overlay {
             got_frame: false,
             started: Instant::now(),
             buffering_since: None,
-            placing_since: None,
+            nobody_since: None,
+            last_subject: None,
             moved_by_user: false,
             offscreen_since: None,
             place_checked: None,
@@ -220,9 +232,10 @@ impl Overlay {
 }
 
 /// The share of the frame a subject covers before the window is placed by it: less is
-/// likely a title card or a speck. After `PLACE_WAIT`, any subject will do.
+/// likely a title card or a speck, and the window waits for something bigger.
 const MIN_COVER: f32 = 0.005;
-const PLACE_WAIT: Duration = Duration::from_secs(5);
+/// How long nobody's in the picture before the nobody sign goes up.
+const NOBODY_DELAY: Duration = Duration::from_millis(1500);
 /// How long the subject can be mostly off screen before the window is placed again.
 const OFFSCREEN_GRACE: Duration = Duration::from_secs(2);
 /// Space between the subject (or its seek bar) and the sides of the screen, in points.
@@ -283,7 +296,10 @@ struct App {
     /// Since when playback has been waiting for matting (after a seek, say).
     buffering_since: Option<Instant>,
     /// When frames started showing while not yet placed.
-    placing_since: Option<Instant>,
+    /// Since when there's been nobody (big enough) in the picture.
+    nobody_since: Option<Instant>,
+    /// Where the subject last was, in window pixels: where the nobody sign goes.
+    last_subject: Option<[f32; 4]>,
     /// The user chose the position or dragged the window: don't move it again.
     moved_by_user: bool,
     /// Since when the subject's been mostly off screen.
@@ -411,21 +427,41 @@ impl App {
         Some(([b.left as f32 * sx, b.top as f32 * sy, b.right as f32 * sx, b.bottom as f32 * sy], cover))
     }
 
-    /// Moves the window so the subject's feet are on the taskbar and it's over the Start
-    /// button, with it and its seek bar entirely on screen. Waits for a subject big enough
-    /// to go by (not a speck of a title card), and does it again if the subject ends up
-    /// off screen without the user moving it there. True if it moved.
-    fn place(&mut self) -> bool {
+    /// Looks for the subject in the frame shown (now and then: it scans the whole frame),
+    /// placing the window by it and noting whether anybody's there. True if the UI needs
+    /// refreshing.
+    fn check_subject(&mut self) -> bool {
         let now = Instant::now();
-        // Finding the subject scans the whole frame: not every frame.
-        if (self.placed && self.moved_by_user) || self.place_checked.is_some_and(|t| now - t < PLACE_CHECK) {
+        if self.place_checked.is_some_and(|t| now - t < PLACE_CHECK) {
             return false;
         }
         self.place_checked = Some(now);
-        let subject = self.subject();
-        let big = subject.is_some_and(|(_, cover)| cover >= MIN_COVER);
+        let was_nobody = self.nobody();
+        let subject = self.subject().filter(|(_, cover)| *cover >= MIN_COVER).map(|(r, _)| r);
+        match subject {
+            Some(rect) => {
+                self.nobody_since = None;
+                self.last_subject = Some(rect);
+            }
+            None => {
+                self.nobody_since.get_or_insert(now);
+            }
+        }
+        let moved = self.place(subject, now);
+        moved || was_nobody != self.nobody()
+    }
+
+    /// Moves the window so the subject's feet are on the taskbar and it's over the Start
+    /// button, with it and its seek bar entirely on screen. Only by a subject big enough
+    /// to go by (not a speck of a title card), and again if the subject ends up off screen
+    /// without the user moving it there. True if it moved.
+    fn place(&mut self, subject: Option<[f32; 4]>, now: Instant) -> bool {
+        if self.moved_by_user || subject.is_none() {
+            self.offscreen_since = None;
+            return false;
+        }
         if self.placed {
-            if self.moved_by_user || !big || !self.subject_offscreen() {
+            if !self.subject_offscreen() {
                 self.offscreen_since = None;
                 return false;
             }
@@ -435,13 +471,8 @@ impl App {
             }
             log::debug!("the subject is off screen; placing it again");
             self.offscreen_since = None;
-        } else {
-            let since = *self.placing_since.get_or_insert(now);
-            if !big && (subject.is_none() || now - since < PLACE_WAIT) {
-                return false;
-            }
         }
-        let (Some(spot), Some((rect, _)), Some(w)) = (self.spot, subject, &self.window) else { return false };
+        let (Some(spot), Some(rect), Some(w)) = (self.spot, subject, &self.window) else { return false };
         self.placed = true;
         if let Some(frame) = &self.shown {
             log::debug!("placing on a frame with {}", describe(frame));
@@ -564,6 +595,27 @@ impl App {
             None => [size.width as f32 * 0.5, size.height as f32 * 0.6],
         };
         Some([x, y, 18.0 * unit, turn])
+    }
+
+    /// Whether the nobody sign is up: playing, but nobody in the picture for a while.
+    fn nobody(&self) -> bool {
+        self.opts.nobody_sign
+            && self.got_frame
+            && !self.spinning()
+            && self.nobody_since.is_some_and(|t| t.elapsed() >= NOBODY_DELAY)
+    }
+
+    /// The nobody sign: where the subject last was (or where the spinner would be), and
+    /// as big as the spinner.
+    fn nobody_sign(&self) -> Option<[f32; 4]> {
+        let w = self.window.as_ref().filter(|_| self.nobody())?;
+        let size = w.inner_size();
+        let unit = (w.scale_factor() as f32).max(1.0);
+        let [x, y] = match self.last_subject {
+            Some([l, t, r, b]) => [(l + r) * 0.5, t + (b - t) * 0.35],
+            None => [size.width as f32 * 0.5, size.height as f32 * 0.6],
+        };
+        Some([x, y, 18.0 * unit, 0.0])
     }
 
     /// With sound, a short volume bar under the seek bar, whenever that's up or the
@@ -715,6 +767,7 @@ impl App {
             muted: self.status.muted,
             volume_bar: self.volume_rect(),
             spinner: self.spinner(),
+            nobody: self.nobody_sign(),
         };
         if ui != self.ui {
             self.ui = ui;
@@ -970,7 +1023,7 @@ impl ApplicationHandler<OverlayEvent> for App {
                     FIRST.call_once(|| log::debug!("first frame read back from the GPU: {}", describe(&frame)));
                     self.shown = Some(frame);
                 }
-                if self.shown.is_some() && self.place() {
+                if self.shown.is_some() && self.check_subject() {
                     self.refresh_ui();
                 }
                 let (Some(gpu), Some(window)) = (&mut self.gpu, &self.window) else { return };

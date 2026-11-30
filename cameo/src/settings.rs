@@ -34,6 +34,8 @@ pub struct Settings {
     pub hotkey: String,
     /// Let clicks through the transparent parts of the overlay.
     pub click_through: bool,
+    /// While nobody's in the picture, show a warning sign so it's clear the video is playing.
+    pub nobody_sign: bool,
     /// The launcher's playlist.
     pub playlist: Vec<PathBuf>,
 }
@@ -57,6 +59,7 @@ impl Default for Settings {
             opacity: 1.0,
             hotkey: "ctrl+alt+C".into(),
             click_through: true,
+            nobody_sign: true,
             playlist: Vec::new(),
         }
     }

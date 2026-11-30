@@ -663,6 +663,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
                 Stand::default()
             }),
         },
+        nobody_sign: settings.nobody_sign,
     };
     log::info!(
         "click the subject (or press the hotkey) for controls: Space pause, Left/Right seek 5 s \
