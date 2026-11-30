@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use cameo_core::{Frame, StreamInfo};
@@ -8,6 +9,10 @@ use winit::window::Window;
 pub const READY_SLICES: u32 = 512;
 
 const PARAMS_SIZE: u64 = 80;
+
+/// How often frames that came on the GPU are read back, for the pixels clicks and
+/// placement look at.
+const READBACK_EVERY: Duration = Duration::from_millis(150);
 
 /// Per-frame drawing parameters. Keep in sync with `Params` in shader.wgsl.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -44,6 +49,24 @@ pub struct Gpu {
     premultiply: f32,
     opacity: f32,
     size: (u32, u32),
+    /// Buffers the matter can write frames into directly, when it can.
+    share: Option<crate::share::SharedRing>,
+    readback: Option<Readback>,
+}
+
+/// Copies of GPU frames on their way to the CPU.
+struct Readback {
+    buffer: wgpu::Buffer,
+    state: Arc<Mutex<ReadState>>,
+    last: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadState {
+    Idle,
+    Mapping,
+    Mapped,
+    Failed,
 }
 
 impl Gpu {
@@ -71,7 +94,8 @@ impl Gpu {
             apply_limit_buckets: false,
         }))
         .context("no suitable GPU adapter")?;
-        log::info!("GPU: {:?}", adapter.get_info());
+        let adapter_info = adapter.get_info();
+        log::info!("GPU: {adapter_info:?}");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .context("creating device")?;
 
@@ -108,7 +132,7 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -169,6 +193,19 @@ impl Gpu {
             ],
         });
 
+        let share = crate::share::create(&device, info.width, info.height, &adapter_info.device_pci_bus_id);
+        let readback = share.as_ref().map(|_| Readback {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: info.width as u64 * info.height as u64 * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            state: Arc::new(Mutex::new(ReadState::Idle)),
+            last: None,
+        });
+        cameo_core::gpu_share::publish(share.as_ref().map(|s| s.ring.clone()));
+
         let gpu = Self {
             surface,
             device,
@@ -183,6 +220,8 @@ impl Gpu {
             premultiply,
             opacity: opacity.clamp(0.0, 1.0),
             size: (info.width, info.height),
+            share,
+            readback,
         };
         gpu.set_ui(&Ui::default());
         gpu.set_ready(&[]);
@@ -258,6 +297,10 @@ impl Gpu {
             );
             return;
         }
+        if let Some(slot) = &frame.gpu {
+            self.copy_shared(slot);
+            return;
+        }
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -273,6 +316,79 @@ impl Gpu {
             },
             wgpu::Extent3d { width: frame.width, height: frame.height, depth_or_array_layers: 1 },
         );
+    }
+
+    /// Draws a frame from a shared buffer: a copy on the GPU into the frame texture, and
+    /// now and then one back to the CPU too (see [`Gpu::take_readback`]).
+    fn copy_shared(&mut self, slot: &Arc<cameo_core::gpu_share::Slot>) {
+        let Some(share) = self.share.as_ref().filter(|s| Arc::ptr_eq(slot.ring(), &s.ring)) else {
+            log::warn!("dropping a frame from a buffer the overlay doesn't know");
+            return;
+        };
+        let (width, height) = self.size;
+        let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let layout =
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) };
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &share.buffers[slot.index], layout },
+            self.texture.as_image_copy(),
+            extent,
+        );
+        let read = self.readback.as_mut().filter(|r| {
+            *r.state.lock().unwrap() == ReadState::Idle && r.last.is_none_or(|t| t.elapsed() >= READBACK_EVERY)
+        });
+        if let Some(r) = &read {
+            encoder.copy_texture_to_buffer(
+                self.texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &r.buffer, layout },
+                extent,
+            );
+        }
+        self.queue.submit([encoder.finish()]);
+        // The matter can write the slot again once the copy is done.
+        let slot = slot.clone();
+        self.queue.on_submitted_work_done(move || drop(slot));
+        if let Some(r) = read {
+            r.last = Some(Instant::now());
+            *r.state.lock().unwrap() = ReadState::Mapping;
+            let state = r.state.clone();
+            r.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                *state.lock().unwrap() = if res.is_ok() { ReadState::Mapped } else { ReadState::Failed };
+            });
+        }
+    }
+
+    /// The latest frame read back from the GPU, if one has arrived since the last call.
+    /// Also lets the GPU's finished work free the buffers it used.
+    pub fn take_readback(&mut self) -> Option<Frame> {
+        let r = self.readback.as_mut()?;
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let mut state = r.state.lock().unwrap();
+        match *state {
+            ReadState::Mapped => {}
+            ReadState::Failed => {
+                log::warn!("couldn't read a frame back from the GPU; clicks may miss the subject");
+                *state = ReadState::Idle;
+                return None;
+            }
+            _ => return None,
+        }
+        let (width, height) = self.size;
+        let mut frame = Frame::new(width, height, Duration::ZERO);
+        let copied = match r.buffer.slice(..).get_mapped_range() {
+            Ok(view) => {
+                frame.rgba.copy_from_slice(&view);
+                true
+            }
+            Err(e) => {
+                log::warn!("couldn't read a frame back from the GPU: {e}");
+                false
+            }
+        };
+        r.buffer.unmap();
+        *state = ReadState::Idle;
+        copied.then_some(frame)
     }
 
     pub fn render(&mut self) -> anyhow::Result<()> {
@@ -319,6 +435,16 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
         self.queue.present(output);
         Ok(())
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        if self.share.is_some() {
+            cameo_core::gpu_share::publish(None);
+            // Let copies in flight finish (freeing their slots) before the buffers go.
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
 }
 

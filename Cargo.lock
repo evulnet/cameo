@@ -417,6 +417,7 @@ dependencies = [
  "naga",
  "pollster",
  "wgpu",
+ "windows",
  "winit",
 ]
 

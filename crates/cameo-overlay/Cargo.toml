@@ -14,5 +14,9 @@ winit.workspace = true
 wgpu.workspace = true
 global-hotkey = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+# The version wgpu-hal uses, so its D3D12 types are ours (for sharing frame buffers).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
+
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }

@@ -1,6 +1,9 @@
 //! Shared types for the Cameo pipeline: decode -> matte -> present.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+pub mod gpu_share;
 
 /// A single RGBA8 frame, straight (non-premultiplied) alpha, tightly packed rows.
 #[derive(Clone)]
@@ -9,12 +12,15 @@ pub struct Frame {
     pub height: u32,
     /// Presentation time relative to the start of the stream.
     pub pts: Duration,
+    /// The pixels, unless they're on the GPU (`gpu`), when this is empty.
     pub rgba: Vec<u8>,
+    /// Set when the pixels are in a GPU buffer shared with the overlay instead.
+    pub gpu: Option<Arc<gpu_share::Slot>>,
 }
 
 impl Frame {
     pub fn new(width: u32, height: u32, pts: Duration) -> Self {
-        Self { width, height, pts, rgba: vec![0; width as usize * height as usize * 4] }
+        Self { width, height, pts, rgba: vec![0; width as usize * height as usize * 4], gpu: None }
     }
 
     pub fn pixel_count(&self) -> usize {
@@ -100,6 +106,10 @@ pub trait Matter: Send {
     fn timing_report(&self) -> Option<String> {
         None
     }
+    /// Allows `process` to leave the result on the GPU, in a slot of the
+    /// [published](gpu_share::published) ring, where it can. Only for frames going straight
+    /// to the overlay: anything else needs `rgba`.
+    fn allow_gpu_output(&mut self, _allow: bool) {}
 }
 
 /// Keeps a helper process (ffmpeg, Python) from opening a console window on Windows, which

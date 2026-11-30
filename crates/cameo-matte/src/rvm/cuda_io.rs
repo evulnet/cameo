@@ -83,6 +83,23 @@ impl CudaIo {
         Ok(())
     }
 
+    /// Like `run`, but writes the frame to `out`, CUDA device memory, instead of to the host.
+    ///
+    /// # Safety
+    /// `out` must be valid device memory of at least the output frame's size.
+    #[cfg(windows)]
+    pub unsafe fn run_into(&mut self, session: &mut Session, out: *mut std::ffi::c_void) -> ort::Result<()> {
+        let shape: Vec<i64> = self.rgba_out.shape().to_vec();
+        let device = MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?;
+        // SAFETY: the caller promises `out` is big enough; the view lives until the run is done.
+        let target = unsafe { ort::value::TensorRefMut::<u8>::from_raw(device, out.cast(), shape.into())? };
+        self.binding.bind_output("rgba_out", target).map_err(|e| ctx("binding the shared frame", e))?;
+        let result = self.run(session);
+        // Back to the host buffer for frames that go through the CPU.
+        self.binding.bind_output("rgba_out", &mut self.rgba_out).map_err(|e| ctx("binding rgba_out", e))?;
+        result
+    }
+
     pub fn output(&self) -> &[u8] {
         self.rgba_out.extract_tensor().1
     }

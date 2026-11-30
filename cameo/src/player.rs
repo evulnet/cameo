@@ -49,7 +49,9 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new(source: FfmpegSource, matter: Box<dyn Matter>) -> Self {
+    pub fn new(source: FfmpegSource, mut matter: Box<dyn Matter>) -> Self {
+        // Frames from here go to the overlay, which can take them on the GPU.
+        matter.allow_gpu_output(true);
         Self { source, matter }
     }
 }
@@ -79,7 +81,8 @@ impl Provider for Live {
         Ok(self.source.next_frame()?.is_some())
     }
 
-    fn take_matter(self: Box<Self>) -> Option<Box<dyn Matter>> {
+    fn take_matter(mut self: Box<Self>) -> Option<Box<dyn Matter>> {
+        self.matter.allow_gpu_output(false);
         Some(self.matter)
     }
 }

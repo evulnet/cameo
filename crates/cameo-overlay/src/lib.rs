@@ -14,6 +14,7 @@
 mod cursor;
 mod desktop;
 mod gpu;
+mod share;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -829,11 +830,26 @@ impl ApplicationHandler<OverlayEvent> for App {
             WindowEvent::RedrawRequested => {
                 if let (Some(gpu), Some(frame)) = (&mut self.gpu, self.pending.take()) {
                     gpu.upload(&frame);
-                    self.shown = Some(frame);
-                    if !self.placed {
-                        self.place();
-                        self.refresh_ui();
+                    // A frame on the GPU has no pixels here (and holding it would keep its
+                    // buffer from the matter): clicks and placement use a copy read back now
+                    // and then instead.
+                    if frame.gpu.is_none() {
+                        self.shown = Some(frame);
                     }
+                }
+                if let Some(frame) = self.gpu.as_mut().and_then(|g| g.take_readback()) {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| log::debug!("first frame read back from the GPU: {}", describe(&frame)));
+                    self.shown = Some(frame);
+                }
+                if let Some(frame) = &self.shown
+                    && !self.placed
+                {
+                    log::debug!("first frame: {}", describe(frame));
+                }
+                if self.shown.is_some() && !self.placed {
+                    self.place();
+                    self.refresh_ui();
                 }
                 let (Some(gpu), Some(window)) = (&mut self.gpu, &self.window) else { return };
                 window.pre_present_notify();
@@ -844,6 +860,19 @@ impl ApplicationHandler<OverlayEvent> for App {
             _ => {}
         }
     }
+}
+
+/// How much of a frame is subject, and its average colour, for checking it in logs.
+fn describe(frame: &Frame) -> String {
+    let (mut n, mut sum) = (0u64, [0u64; 3]);
+    for px in frame.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 127) {
+        n += 1;
+        for c in 0..3 {
+            sum[c] += px[c] as u64;
+        }
+    }
+    let mean = sum.map(|v| v / n.max(1));
+    format!("{:.1}% opaque, mean colour {mean:?}", 100.0 * n as f64 / frame.pixel_count().max(1) as f64)
 }
 
 /// Where `p` falls along a track, 0..1.

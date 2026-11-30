@@ -21,6 +21,8 @@ use ort::value::{Tensor, TensorRef};
 
 #[cfg(feature = "cuda")]
 mod cuda_io;
+#[cfg(all(windows, feature = "cuda"))]
+mod d3d_share;
 
 const STATE_INPUTS: [&str; 4] = ["r1i", "r2i", "r3i", "r4i"];
 const STATE_OUTPUTS: [&str; 4] = ["r1o", "r2o", "r3o", "r4o"];
@@ -98,6 +100,13 @@ pub struct Rvm {
     /// GPU-resident state for CUDA / TensorRT; declared first so it drops before the session.
     #[cfg(feature = "cuda")]
     cuda_io: Option<cuda_io::CudaIo>,
+    /// The overlay's frame buffers, imported into CUDA.
+    #[cfg(all(windows, feature = "cuda"))]
+    shared: Option<d3d_share::Imported>,
+    /// Importing them failed; don't try again.
+    #[cfg(all(windows, feature = "cuda"))]
+    share_failed: bool,
+    gpu_output: bool,
     // Sessions must not outlive their environment.
     session: Session,
     _env: Environment,
@@ -120,12 +129,7 @@ impl Rvm {
         }
         let fail = |e: String| Error::Matte(format!("failed to load {}: {e}", model.display()));
         let env = environment().map_err(|e| fail(e.to_string()))?;
-        let session = Session::builder(&env)
-            .map_err(|e| fail(e.to_string()))?
-            .with_execution_providers(providers(opts.accelerator, model))
-            .map_err(|e| fail(e.to_string()))?
-            .commit_from_file(model)
-            .map_err(|e| fail(e.to_string()))?;
+        let session = open_session(&env, opts.accelerator, model).map_err(|e| fail(e.to_string()))?;
 
         let input_shape = |name: &str| -> Option<Vec<i64>> {
             let input = session.inputs().iter().find(|i| i.name() == name)?;
@@ -156,13 +160,18 @@ impl Rvm {
         let cuda_io = match (fixed_size, &static_state_shapes) {
             (Some(size), [Some(a), Some(b), Some(c), Some(d)])
                 if io == Io::Rgba
-                    && matches!(opts.accelerator, Accelerator::Cuda | Accelerator::TensorRt)
+                    && matches!(opts.accelerator, Accelerator::Auto | Accelerator::Cuda | Accelerator::TensorRt)
                     && std::env::var_os("CAMEO_HOST_STATES").is_none() =>
             {
                 match cuda_io::CudaIo::new(&session, size, &[a.clone(), b.clone(), c.clone(), d.clone()]) {
                     Ok(cuda_io) => {
                         log::info!("keeping recurrent state on the GPU");
                         Some(cuda_io)
+                    }
+                    // Automatic may well have picked something other than CUDA.
+                    Err(e) if opts.accelerator == Accelerator::Auto => {
+                        log::debug!("not using CUDA buffers: {e}");
+                        None
                     }
                     Err(e) => {
                         log::warn!("couldn't set up GPU-resident state, copying it through the host: {e}");
@@ -176,6 +185,11 @@ impl Rvm {
             timings: RvmTimings::default(),
             #[cfg(feature = "cuda")]
             cuda_io,
+            #[cfg(all(windows, feature = "cuda"))]
+            shared: None,
+            #[cfg(all(windows, feature = "cuda"))]
+            share_failed: false,
+            gpu_output: false,
             session,
             _env: env,
             opts,
@@ -187,6 +201,36 @@ impl Rvm {
             src: Vec::new(),
             warmed_up: false,
         })
+    }
+
+    /// A slot of the overlay's frame ring to write this frame to, and its CUDA address.
+    #[cfg(all(windows, feature = "cuda"))]
+    fn shared_slot(&mut self, width: u32, height: u32) -> Option<(cameo_core::gpu_share::Slot, *mut std::ffi::c_void)> {
+        if !self.gpu_output || self.share_failed || self.cuda_io.is_none() {
+            return None;
+        }
+        let ring = cameo_core::gpu_share::published()?;
+        if (ring.width, ring.height) != (width, height) {
+            return None;
+        }
+        if !self.shared.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(&s.ring, &ring)) {
+            self.shared = None;
+            match d3d_share::import(&ring) {
+                Ok(s) => {
+                    log::info!("matted frames go straight to the overlay on the GPU");
+                    self.shared = Some(s);
+                }
+                Err(e) => {
+                    log::info!("matted frames go through the CPU: {e}");
+                    self.share_failed = true;
+                    return None;
+                }
+            }
+        }
+        // The overlay frees a slot once it has copied it; if it's stalled, skip the GPU path.
+        let slot = ring.acquire(Duration::from_millis(250))?;
+        let pointer = self.shared.as_ref()?.pointers[slot.index];
+        Some((slot, pointer))
     }
 
     fn ratio(&self, w: u32, h: u32) -> f32 {
@@ -206,17 +250,52 @@ fn environment() -> ort::Result<Environment> {
     Ok(created)
 }
 
+/// A session on the requested accelerator. Automatic tries each kind in turn, fastest first,
+/// rather than registering them all at once: ONNX Runtime won't mix DirectML with CUDA.
+fn open_session(env: &Environment, acc: Accelerator, model: &Path) -> ort::Result<Session> {
+    let open = |eps: Vec<ExecutionProviderDispatch>| {
+        Session::builder(env)?.with_execution_providers(eps)?.commit_from_file(model)
+    };
+    if acc != Accelerator::Auto {
+        return open(providers(acc, model));
+    }
+    let mut tries: Vec<Accelerator> = Vec::new();
+    if cfg!(feature = "tensorrt") {
+        tries.push(Accelerator::TensorRt);
+    }
+    if cfg!(feature = "cuda") {
+        tries.push(Accelerator::Cuda);
+    }
+    if cfg!(feature = "directml") {
+        tries.push(Accelerator::DirectMl);
+    }
+    if cfg!(feature = "coreml") {
+        tries.push(Accelerator::CoreMl);
+    }
+    for a in tries {
+        match open(providers(a, model)) {
+            Ok(session) => {
+                log::info!("matting with {a:?}");
+                return Ok(session);
+            }
+            Err(e) => log::debug!("{a:?} isn't available: {e}"),
+        }
+    }
+    log::info!("matting on the CPU");
+    open(Vec::new())
+}
+
+/// The execution providers for `acc` (not `Auto`), which fail rather than fall back to the CPU.
 #[allow(unused_variables)]
 fn providers(acc: Accelerator, model: &Path) -> Vec<ExecutionProviderDispatch> {
     #[allow(unused_imports)]
     use ort::ep::*;
     #[allow(unused_mut)]
     let mut list: Vec<ExecutionProviderDispatch> = Vec::new();
-    // An explicitly requested accelerator that fails to load is an error, not a silent CPU fallback.
     #[allow(unused)]
-    let strict = |ep: ExecutionProviderDispatch| if acc == Accelerator::Auto { ep } else { ep.error_on_failure() };
+    let strict = |ep: ExecutionProviderDispatch| ep.error_on_failure();
     #[allow(unused)]
-    let want = |a: Accelerator| acc == a || acc == Accelerator::Auto;
+    let want = |a: Accelerator| acc == a;
     #[allow(unused)]
     let cache_dir = |name: &str| model.parent().unwrap_or(Path::new(".")).join(name);
     #[cfg(feature = "tensorrt")]
@@ -263,6 +342,10 @@ impl Matter for Rvm {
         self.fixed_size
     }
 
+    fn allow_gpu_output(&mut self, allow: bool) {
+        self.gpu_output = allow;
+    }
+
     fn reset(&mut self) {
         #[cfg(feature = "cuda")]
         if let Some(cuda_io) = &mut self.cuda_io
@@ -297,6 +380,21 @@ impl Matter for Rvm {
         let err = |e: ort::Error| Error::Matte(e.to_string());
 
         let t0 = Instant::now();
+        #[cfg(all(windows, feature = "cuda"))]
+        if let Some((slot, pointer)) = self.shared_slot(frame.width, frame.height)
+            && let Some(cuda_io) = &mut self.cuda_io
+        {
+            cuda_io.prepare(&frame.rgba).map_err(err)?;
+            let t1 = Instant::now();
+            // SAFETY: `pointer` is the slot's buffer, frame-sized, which we hold until the
+            // overlay has drawn it.
+            unsafe { cuda_io.run_into(&mut self.session, pointer) }.map_err(err)?;
+            let t2 = Instant::now();
+            frame.rgba = Vec::new();
+            frame.gpu = Some(std::sync::Arc::new(slot));
+            self.record(t0, t1, t2);
+            return Ok(());
+        }
         #[cfg(feature = "cuda")]
         if let Some(cuda_io) = &mut self.cuda_io {
             cuda_io.prepare(&frame.rgba).map_err(err)?;
@@ -401,6 +499,11 @@ impl Rvm {
             self.timings.prepare += t1 - t0;
             self.timings.inference += t2 - t1;
             self.timings.finish += t3 - t2;
+            if self.timings.frames.is_multiple_of(250)
+                && let Some(report) = self.timing_report()
+            {
+                log::debug!("time per frame:{report}");
+            }
         }
         self.warmed_up = true;
     }
