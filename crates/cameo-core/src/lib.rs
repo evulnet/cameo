@@ -19,11 +19,83 @@ pub struct Frame {
     /// The colours at soft edges are the video's, background included (the matte came
     /// without the subject's own colour); the overlay estimates the subject's there.
     pub edges: bool,
+    /// The pixels as they came from the video (YUV 4:2:0), with the alpha beside them,
+    /// for the overlay to turn into RGBA. `rgba` is empty then.
+    pub yuv: Option<Box<Yuv>>,
+}
+
+/// A frame's pixels as YUV 4:2:0: planes of Y (one byte per pixel), then U and V (one
+/// per 2 x 2 pixels, rounded up), and an alpha plane (one byte per pixel).
+#[derive(Clone)]
+pub struct Yuv {
+    pub planes: Vec<u8>,
+    pub alpha: Vec<u8>,
+    pub colour: YuvColour,
+}
+
+impl Yuv {
+    /// The size of the U and V planes for a `width` x `height` frame.
+    pub fn chroma_size(width: u32, height: u32) -> (u32, u32) {
+        (width.div_ceil(2), height.div_ceil(2))
+    }
+
+    /// Bytes in `planes` for a `width` x `height` frame.
+    pub fn planes_len(width: u32, height: u32) -> usize {
+        let (cw, ch) = Self::chroma_size(width, height);
+        width as usize * height as usize + 2 * cw as usize * ch as usize
+    }
+}
+
+/// How a video's YUV maps to RGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct YuvColour {
+    pub matrix: YuvMatrix,
+    /// 0..255 rather than 16..235 (TV range, the usual).
+    pub full_range: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum YuvMatrix {
+    /// SD video, and what ffmpeg assumes when a video doesn't say.
+    #[default]
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+impl YuvColour {
+    /// RGB (0..1) = `m` * (Y, U, V) (each 0..1, as stored) + `offset`, as rows of `m`.
+    pub fn to_rgb(&self) -> ([[f32; 3]; 3], [f32; 3]) {
+        let (kr, kb) = match self.matrix {
+            YuvMatrix::Bt601 => (0.299, 0.114),
+            YuvMatrix::Bt709 => (0.2126, 0.0722),
+            YuvMatrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        // Y' = (Y - y0) * ys, Cb = (U - 128/255) * cs.
+        let (y0, ys, cs) = if self.full_range { (0.0, 1.0, 1.0) } else { (16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0) };
+        let c0 = 128.0 / 255.0;
+        let rows: [[f32; 3]; 3] = [
+            [ys, 0.0, 2.0 * (1.0 - kr) * cs],
+            [ys, -2.0 * kb * (1.0 - kb) / kg * cs, -2.0 * kr * (1.0 - kr) / kg * cs],
+            [ys, 2.0 * (1.0 - kb) * cs, 0.0],
+        ];
+        let offset = rows.map(|r| -(r[0] * y0 + r[1] * c0 + r[2] * c0));
+        (rows, offset)
+    }
 }
 
 impl Frame {
     pub fn new(width: u32, height: u32, pts: Duration) -> Self {
-        Self { width, height, pts, rgba: vec![0; width as usize * height as usize * 4], gpu: None, edges: false }
+        Self {
+            width,
+            height,
+            pts,
+            rgba: vec![0; width as usize * height as usize * 4],
+            gpu: None,
+            edges: false,
+            yuv: None,
+        }
     }
 
     pub fn pixel_count(&self) -> usize {
@@ -136,6 +208,29 @@ mod tests {
         f.rgba = vec![1, 2, 3, 4, 5, 6, 7, 8];
         f.set_alpha(&[100, 200]);
         assert_eq!(f.rgba, vec![1, 2, 3, 100, 5, 6, 7, 200]);
+    }
+
+    #[test]
+    fn yuv_to_rgb() {
+        let rgb = |c: YuvColour, yuv: [f32; 3]| {
+            let (m, o) = c.to_rgb();
+            let yuv = yuv.map(|v| v / 255.0);
+            let mut out = [0.0; 3];
+            for i in 0..3 {
+                let r = m[i];
+                out[i] = ((r[0] * yuv[0] + r[1] * yuv[1] + r[2] * yuv[2] + o[i]) * 255.0).round();
+            }
+            out
+        };
+        let tv = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
+        assert_eq!(rgb(tv, [16.0, 128.0, 128.0]), [0.0, 0.0, 0.0]);
+        assert_eq!(rgb(tv, [235.0, 128.0, 128.0]), [255.0, 255.0, 255.0]);
+        // BT.709's red, in TV range (to within the rounding of those values).
+        let red = rgb(tv, [63.0, 102.0, 240.0]);
+        assert!(red.iter().zip([255.0, 0.0, 0.0]).all(|(a, b)| (a - b).abs() <= 1.0), "{red:?}");
+        let pc = YuvColour { matrix: YuvMatrix::Bt601, full_range: true };
+        assert_eq!(rgb(pc, [255.0, 128.0, 128.0]), [255.0, 255.0, 255.0]);
+        assert_eq!(Yuv::planes_len(5, 3), 15 + 2 * 3 * 2);
     }
 
     #[test]

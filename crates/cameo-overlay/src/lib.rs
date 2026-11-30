@@ -17,6 +17,7 @@ mod edges;
 pub use edges::EdgeOptions;
 mod gpu;
 mod shadow;
+mod yuv;
 pub use shadow::{ShadowOptions, ShadowStyle};
 mod share;
 
@@ -1138,7 +1139,7 @@ impl ApplicationHandler<OverlayEvent> for App {
                     // A frame on the GPU has no pixels here (and holding it would keep its
                     // buffer from the matter): clicks and placement use a copy read back now
                     // and then instead.
-                    if frame.gpu.is_none() {
+                    if frame.gpu.is_none() && frame.yuv.is_none() {
                         self.shown = Some(frame);
                     }
                 }

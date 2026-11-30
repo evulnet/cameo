@@ -253,6 +253,7 @@ pub fn run(
         }
 
         let now = Instant::now();
+        let fresh = player.clock.is_none();
         let due = player.due(now);
         if !show_still && now > due + frame_time * 2 && provider.skip()? {
             player.dropped += 1;
@@ -269,6 +270,14 @@ pub fn run(
                 continue;
             }
             return Ok(Outcome::Ended);
+        };
+        // After a start or a seek, the first frame can take a while (ffmpeg starting): time
+        // from when it came, or the next few would all be late and dropped.
+        let due = if fresh {
+            player.clock = None;
+            player.due(Instant::now())
+        } else {
+            due
         };
         player.pos += 1;
         if show_still {

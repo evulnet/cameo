@@ -224,6 +224,9 @@ the launcher).
   there instead (blur fusion, Forte and Pitié 2021), on the GPU as each frame is drawn
   (on the CPU for saved videos). **Edge clean-up** in the launcher (`--edge-cleanup`, 0
   to 1) sets how much; `CAMEO_NO_FOREGROUND=1` turns it off, to compare.
+- Playing from the cache, frames come from ffmpeg as YUV and the GPU turns them into
+  RGB, so even 4K60 plays without dropping frames: about 5 ms of work per 4K frame and
+  1.3 ms per 1080p one (RTX 5070 Ti, i5-14600KF). Looping back to the start is seamless.
 
 RTX 5070 Ti, 1080p source at 25 fps:
 
@@ -264,7 +267,7 @@ On screen (and in screengrabs, but not in saved videos):
 ## How it works
 
 ```
-cameo-decode    ffmpeg CLI -> raw RGBA frames
+cameo-decode    ffmpeg CLI -> raw RGBA frames (YUV when the overlay converts them)
      |
 cameo-matte     writes the subject matte into the alpha channel (RVM via ONNX Runtime, or chroma key)
      |
@@ -297,8 +300,8 @@ playback reads them from there.
 - [x] Faster MatAnyone 2 (CUDA graphs, fp16 weights): real time at 720p
 - [x] Matted frames stay on the GPU (CUDA -> D3D12) on Windows
 - [x] Matte ahead of time; edge touch-ups and a shadow under the subject
+- [x] 4K60 playback (YUV to RGB on the GPU)
 - [ ] Hardware decoding straight into GPU memory (NVDEC), for a fully zero-copy pipeline
-- [ ] Wallpaper mode (render behind desktop icons)
 - [ ] Multi-monitor placement and per-monitor DPI
 
 ## License

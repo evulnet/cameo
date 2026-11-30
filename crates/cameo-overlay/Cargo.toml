@@ -21,4 +21,5 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", 
 
 [dev-dependencies]
 cameo-matte = { workspace = true, default-features = false }
+cameo-decode.workspace = true
 naga = { version = "30", features = ["wgsl-in"] }

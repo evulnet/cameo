@@ -407,6 +407,8 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
     }
     let own_alpha = probe.has_alpha();
     drop(probe);
+    // When playing (the overlay does the edges), looping back to the start shouldn't stall.
+    decode.loop_ahead = o.gpu_edges;
     // A video with its own transparency (one Cameo saved, say) needs no matting.
     if own_alpha && o.matte.kind != MatteKind::None && !o.matte.chosen {
         log::info!("{} has its own transparency: playing it as it is, without matting", video.display());

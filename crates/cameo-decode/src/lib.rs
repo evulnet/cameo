@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
-use cameo_core::{Error, Frame, FrameSource, Result, StreamInfo};
+use cameo_core::{Error, Frame, FrameSource, Result, StreamInfo, Yuv, YuvColour, YuvMatrix};
 
 #[derive(Debug, Clone, Default)]
 pub struct DecodeOptions {
@@ -26,6 +26,12 @@ pub struct DecodeOptions {
     pub start_frame: u64,
     /// Path to the ffmpeg binary directory; defaults to looking up `PATH`.
     pub ffmpeg_dir: Option<PathBuf>,
+    /// Give frames as YUV 4:2:0 ([`Frame::yuv`]) rather than RGBA, for the overlay to
+    /// convert: much less work for ffmpeg at 4K. Not for videos with their own alpha.
+    pub yuv: bool,
+    /// Near the end, start decoding the beginning again, so going back to it (as playing
+    /// on a loop does) is instant rather than waiting for ffmpeg to start.
+    pub loop_ahead: bool,
 }
 
 pub struct FfmpegSource {
@@ -45,6 +51,10 @@ pub struct FfmpegSource {
     /// frames are retimed to it, so frame `n` is at `n / fps` and stays in step with the
     /// sound. Left alone, ffmpeg would repeat frames up to the stream's highest rate.
     retime: Option<String>,
+    /// How the frames' YUV maps to RGB, when they come as YUV.
+    yuv: Option<YuvColour>,
+    /// With `loop_ahead`, ffmpeg already started from the first frame, near the end.
+    standby: Option<(Child, Frames)>,
 }
 
 /// Whether a video has its own alpha channel, and the decoder that keeps it.
@@ -59,7 +69,8 @@ struct Alpha {
 impl FfmpegSource {
     pub fn open(path: impl AsRef<Path>, opts: DecodeOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let (probed, alpha, retime) = probe(&path, &opts)?;
+        let (probed, alpha, retime, colour) = probe(&path, &opts)?;
+        let yuv = (opts.yuv && !alpha.has).then_some(colour);
         let info = match (opts.size, opts.width) {
             (Some((width, height)), _) => StreamInfo { width, height, ..probed },
             (None, Some(w)) => {
@@ -69,7 +80,7 @@ impl FfmpegSource {
             (None, None) => probed,
         };
         let start = opts.start_frame;
-        let (child, frames) = spawn(&path, &opts, &info, start, alpha, retime.as_deref())?;
+        let (child, frames) = spawn(&path, &opts, &info, start, alpha, retime.as_deref(), yuv)?;
         log::debug!(
             "decoding {} as {}x{} @ {:.3} fps{}{}",
             path.display(),
@@ -79,7 +90,19 @@ impl FfmpegSource {
             if retime.is_some() { " (variable frame rate, retimed)" } else { "" },
             if alpha.has { ", with its alpha" } else { "" }
         );
-        Ok(Self { path, opts, info, child, frames, frame_index: start, loop_offset: Duration::ZERO, alpha, retime })
+        Ok(Self {
+            path,
+            opts,
+            info,
+            child,
+            frames,
+            frame_index: start,
+            loop_offset: Duration::ZERO,
+            alpha,
+            retime,
+            yuv,
+            standby: None,
+        })
     }
 
     /// Whether the video has its own transparency (an alpha channel), so needs no matting.
@@ -98,13 +121,39 @@ impl FfmpegSource {
     }
 
     fn respawn(&mut self, index: u64) -> Result<()> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let (child, frames) = spawn(&self.path, &self.opts, &self.info, index, self.alpha, self.retime.as_deref())?;
-        self.child = child;
+        let standby = self.standby.take();
+        let (mut child, frames) = match standby {
+            Some(ready) if index == 0 => ready,
+            other => {
+                if let Some((mut c, _)) = other {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                spawn(&self.path, &self.opts, &self.info, index, self.alpha, self.retime.as_deref(), self.yuv)?
+            }
+        };
+        std::mem::swap(&mut self.child, &mut child);
+        let _ = child.kill();
+        let _ = child.wait();
         self.frames = frames;
         self.frame_index = index;
         Ok(())
+    }
+
+    /// With `loop_ahead`, starts ffmpeg from the first frame once the end is near.
+    fn ready_to_loop(&mut self) {
+        let near = |total: u64| self.frame_index + (self.info.fps * LOOP_AHEAD_SECS) as u64 >= total;
+        if !self.opts.loop_ahead
+            || self.standby.is_some()
+            || self.frame_index == 0
+            || !self.info.frames.is_some_and(near)
+        {
+            return;
+        }
+        match spawn(&self.path, &self.opts, &self.info, 0, self.alpha, self.retime.as_deref(), self.yuv) {
+            Ok(ready) => self.standby = Some(ready),
+            Err(e) => log::debug!("couldn't start decoding the beginning ahead: {e}"),
+        }
     }
 }
 
@@ -118,10 +167,15 @@ impl FrameSource for FfmpegSource {
         // The reader only stops without saying so if it panicked.
         let next = self.frames.recv().unwrap_or_else(|_| Err(Error::Decode("lost the frame reader".into())))?;
         match next {
-            Some(rgba) => {
+            Some(pixels) => {
                 self.frame_index += 1;
+                self.ready_to_loop();
                 let mut frame = Frame::new(0, 0, pts);
-                (frame.width, frame.height, frame.rgba) = (self.info.width, self.info.height, rgba);
+                (frame.width, frame.height) = (self.info.width, self.info.height);
+                match self.yuv {
+                    Some(colour) => frame.yuv = Some(Box::new(Yuv { planes: pixels, alpha: Vec::new(), colour })),
+                    None => frame.rgba = pixels,
+                }
                 Ok(Some(frame))
             }
             None if self.opts.looping && self.frame_index > 0 => {
@@ -149,8 +203,10 @@ impl FrameSource for FfmpegSource {
 
 impl Drop for FfmpegSource {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        for child in std::iter::once(&mut self.child).chain(self.standby.as_mut().map(|(c, _)| c)) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -159,6 +215,9 @@ type Frames = Receiver<Result<Option<Vec<u8>>>>;
 
 /// Frames read ahead of the caller.
 const AHEAD: usize = 3;
+
+/// How long before the end `loop_ahead` starts on the beginning.
+const LOOP_AHEAD_SECS: f64 = 1.0;
 
 /// Reads exactly `buf.len()` bytes. Returns `false` on a clean EOF at a frame boundary.
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
@@ -196,7 +255,7 @@ fn tool(opts: &DecodeOptions, name: &str) -> PathBuf {
     }
 }
 
-fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option<String>)> {
+fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option<String>, YuvColour)> {
     let out = cameo_core::no_console(&mut Command::new(tool(opts, "ffprobe")))
         .args([
             "-v",
@@ -204,7 +263,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt:stream_tags=alpha_mode:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt,color_space,color_range:stream_tags=alpha_mode:format=duration",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -216,7 +275,23 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (info, retime) = parse_probe(&text)?;
-    Ok((info, parse_alpha(&text), retime))
+    Ok((info, parse_alpha(&text), retime, parse_colour(&text)))
+}
+
+/// How the video's YUV maps to RGB, as ffmpeg would convert it: BT.601 when it doesn't say.
+fn parse_colour(text: &str) -> YuvColour {
+    let mut colour = YuvColour::default();
+    for line in text.lines() {
+        match line.split_once('=').map(|(k, v)| (k, v.trim())) {
+            Some(("color_space", "bt709")) => colour.matrix = YuvMatrix::Bt709,
+            Some(("color_space", "bt2020nc" | "bt2020c")) => colour.matrix = YuvMatrix::Bt2020,
+            Some(("color_range", "pc")) => colour.full_range = true,
+            // The old way of saying full range.
+            Some(("pix_fmt", f)) if f.starts_with("yuvj") => colour.full_range = true,
+            _ => {}
+        }
+    }
+    colour
 }
 
 fn parse_alpha(text: &str) -> Alpha {
@@ -287,6 +362,7 @@ fn spawn(
     start: u64,
     alpha: Alpha,
     retime: Option<&str>,
+    yuv: Option<YuvColour>,
 ) -> Result<(Child, Frames)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
@@ -315,14 +391,23 @@ fn spawn(
         None => scale,
     };
     cmd.args(["-an", "-sn", "-vf", &filter]);
-    cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+    // Keep full range as it is: plain yuv420p would have ffmpeg squeeze it to TV range.
+    let pix_fmt = match yuv {
+        Some(c) if c.full_range => "yuvj420p",
+        Some(_) => "yuv420p",
+        None => "rgba",
+    };
+    cmd.args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]);
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| Error::Decode(launch_error("ffmpeg", e)))?;
     let stdout = child.stdout.take().expect("piped stdout");
-    let frame_bytes = info.width as usize * info.height as usize * 4;
+    let frame_bytes = match yuv {
+        Some(_) => Yuv::planes_len(info.width, info.height),
+        None => info.width as usize * info.height as usize * 4,
+    };
     let mut reader = BufReader::with_capacity(frame_bytes.clamp(1 << 16, 1 << 22), stdout);
     let (tx, rx) = sync_channel(AHEAD);
     std::thread::Builder::new().name("ffmpeg-frames".into()).spawn(move || {
@@ -376,6 +461,18 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_colours() {
+        assert_eq!(parse_colour("pix_fmt=yuv420p\ncolor_space=unknown\n"), YuvColour::default());
+        let hd = parse_colour("pix_fmt=yuv420p\ncolor_space=bt709\ncolor_range=tv\n");
+        assert_eq!(hd, YuvColour { matrix: YuvMatrix::Bt709, full_range: false });
+        assert!(parse_colour("pix_fmt=yuvj420p\n").full_range);
+        assert_eq!(
+            parse_colour("color_space=bt2020nc\ncolor_range=pc\n"),
+            YuvColour { matrix: YuvMatrix::Bt2020, full_range: true }
+        );
+    }
+
+    #[test]
     fn missing_stream_is_an_error() {
         assert!(parse_probe("").is_err());
     }
@@ -386,5 +483,44 @@ mod tests {
         assert!(!read_full(&mut &[][..], &mut buf).unwrap());
         assert!(read_full(&mut &[1, 2, 3][..], &mut buf).is_err());
         assert!(read_full(&mut &[1, 2, 3, 4][..], &mut buf).unwrap());
+    }
+
+    /// With loop_ahead, going back to the start after the end gives the first frame again,
+    /// from the ffmpeg started ahead. Skipped without ffmpeg.
+    #[test]
+    fn loops_ahead() {
+        let dir = std::env::temp_dir().join(format!("cameo-loop-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x36:rate=10:duration=2"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        for yuv in [false, true] {
+            let mut src =
+                FfmpegSource::open(&clip, DecodeOptions { loop_ahead: true, yuv, ..Default::default() }).unwrap();
+            let pixels = |f: Frame| f.yuv.map_or(f.rgba, |y| y.planes);
+            let first = pixels(src.next_frame().unwrap().unwrap());
+            let mut n = 1;
+            while src.next_frame().unwrap().is_some() {
+                n += 1;
+            }
+            assert_eq!(n, 20);
+            assert!(src.standby.is_some(), "nothing started ahead");
+            src.seek(0).unwrap();
+            assert!(src.standby.is_none());
+            assert_eq!(pixels(src.next_frame().unwrap().unwrap()), first);
+            // Elsewhere, it's started afresh.
+            src.seek(5).unwrap();
+            assert_eq!(src.position(), 5);
+            assert!(src.next_frame().unwrap().is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

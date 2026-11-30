@@ -7,6 +7,7 @@ use winit::window::Window;
 
 use crate::edges::{EdgeOptions, Edges};
 use crate::shadow::ShadowOptions;
+use crate::yuv::YuvToRgba;
 
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
@@ -71,6 +72,8 @@ pub struct Gpu {
     edges_on: bool,
     shadow: ShadowOptions,
     sampler: wgpu::Sampler,
+    /// Converts YUV frames, made for the first one.
+    yuv: Option<YuvToRgba>,
 }
 
 /// Copies of GPU frames on their way to the CPU.
@@ -157,7 +160,11 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                // YUV frames are converted into it.
+                | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -202,10 +209,11 @@ impl Gpu {
         });
 
         let share = crate::share::create(&device, info.width, info.height, &adapter_info.device_pci_bus_id);
-        let readback = share.as_ref().map(|_| Readback {
+        // For frames that only the GPU has (shared, or converted from YUV there).
+        let readback = Some(Readback {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback"),
-                size: info.width as u64 * info.height as u64 * 4,
+                size: padded_row(info.width) as u64 * info.height as u64,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -235,6 +243,7 @@ impl Gpu {
             edges_on: false,
             shadow,
             sampler,
+            yuv: None,
         };
         gpu.set_ui(&Ui::default());
         gpu.set_ready(&[]);
@@ -289,6 +298,15 @@ impl Gpu {
         }
         if let Some(slot) = &frame.gpu {
             self.copy_shared(slot);
+        } else if let Some(yuv) = &frame.yuv {
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let (device, texture, (w, h)) = (&self.device, &self.texture, self.size);
+            self.yuv.get_or_insert_with(|| YuvToRgba::new(device, texture, w, h)).run(&self.queue, &mut encoder, yuv);
+            let read = self.queue_readback(&mut encoder);
+            self.queue.submit([encoder.finish()]);
+            if read {
+                self.map_readback();
+            }
         } else {
             self.write(frame);
         }
@@ -364,28 +382,46 @@ impl Gpu {
             self.texture.as_image_copy(),
             extent,
         );
-        let read = self.readback.as_mut().filter(|r| {
-            *r.state.lock().unwrap() == ReadState::Idle && r.last.is_none_or(|t| t.elapsed() >= READBACK_EVERY)
-        });
-        if let Some(r) = &read {
-            encoder.copy_texture_to_buffer(
-                self.texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo { buffer: &r.buffer, layout },
-                extent,
-            );
-        }
+        let read = self.queue_readback(&mut encoder);
         self.queue.submit([encoder.finish()]);
         // The matter can write the slot again once the copy is done.
         let slot = slot.clone();
         self.queue.on_submitted_work_done(move || drop(slot));
-        if let Some(r) = read {
-            r.last = Some(Instant::now());
-            *r.state.lock().unwrap() = ReadState::Mapping;
-            let state = r.state.clone();
-            r.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-                *state.lock().unwrap() = if res.is_ok() { ReadState::Mapped } else { ReadState::Failed };
-            });
+        if read {
+            self.map_readback();
         }
+    }
+
+    /// Copies the frame texture for reading back, if it's time for another; true if so.
+    /// Call [`Gpu::map_readback`] once that's submitted.
+    fn queue_readback(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let (width, height) = self.size;
+        let Some(r) = self.readback.as_mut().filter(|r| {
+            *r.state.lock().unwrap() == ReadState::Idle && r.last.is_none_or(|t| t.elapsed() >= READBACK_EVERY)
+        }) else {
+            return false;
+        };
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row(width)),
+            rows_per_image: Some(height),
+        };
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &r.buffer, layout },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        true
+    }
+
+    fn map_readback(&mut self) {
+        let Some(r) = self.readback.as_mut() else { return };
+        r.last = Some(Instant::now());
+        *r.state.lock().unwrap() = ReadState::Mapping;
+        let state = r.state.clone();
+        r.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            *state.lock().unwrap() = if res.is_ok() { ReadState::Mapped } else { ReadState::Failed };
+        });
     }
 
     /// The frame on screen, read back from the GPU now (waiting for it).
@@ -458,7 +494,10 @@ impl Gpu {
         let mut frame = Frame::new(width, height, Duration::ZERO);
         let copied = match r.buffer.slice(..).get_mapped_range() {
             Ok(view) => {
-                frame.rgba.copy_from_slice(&view);
+                let row = padded_row(width) as usize;
+                for (y, dst) in frame.rgba.chunks_exact_mut(width as usize * 4).enumerate() {
+                    dst.copy_from_slice(&view[y * row..][..dst.len()]);
+                }
                 true
             }
             Err(e) => {
@@ -530,6 +569,11 @@ impl Drop for Gpu {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }
+}
+
+/// Bytes in a row of a texture copied to a buffer: a multiple of 256.
+fn padded_row(width: u32) -> u32 {
+    (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
 }
 
 fn pick_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {

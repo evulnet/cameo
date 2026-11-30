@@ -94,7 +94,10 @@ impl Buffered {
         seed: Box<dyn Matter>,
         opts: BufferOptions,
     ) -> anyhow::Result<Self> {
-        let source = FfmpegSource::open(video, decode.clone())?;
+        // Played frames go to the overlay, which can convert them from YUV itself. The
+        // producer's go to the model, as RGB.
+        let source = FfmpegSource::open(video, DecodeOptions { yuv: opts.gpu_edges, ..decode.clone() })?;
+        let decode = DecodeOptions { yuv: false, loop_ahead: false, ..decode };
         let info = source.info();
         let key = cache_key(video, &info, source.retimed(), &opts.worker)?;
         let path = opts.cache_root.join(key).join("alpha.cache");
@@ -233,14 +236,25 @@ impl Provider for Buffered {
         let t0 = Instant::now();
         let Some(mut frame) = self.source.next_frame()? else { return Ok(None) };
         let t1 = Instant::now();
+        // Straight into the frame's alpha plane when it's YUV.
+        let mut alpha = match &mut frame.yuv {
+            Some(_) => vec![0; self.alpha.len()],
+            None => std::mem::take(&mut self.alpha),
+        };
         // Readiness said it's there; if it isn't (a race with a seek), wait for it.
-        if !self.shared.cache.get(index, &mut self.alpha)? {
+        if !self.shared.cache.get(index, &mut alpha)? {
             if !self.shared.cache.wait_for(index, Duration::from_secs(30)) {
                 anyhow::bail!("frame {index} never got matted");
             }
-            self.shared.cache.get(index, &mut self.alpha)?;
+            self.shared.cache.get(index, &mut alpha)?;
         }
-        frame.set_alpha(&self.alpha);
+        match &mut frame.yuv {
+            Some(yuv) => yuv.alpha = alpha,
+            None => {
+                frame.set_alpha(&alpha);
+                self.alpha = alpha;
+            }
+        }
         frame.edges = self.gpu_edges;
         let t2 = Instant::now();
         if let Some(f) = &mut self.foreground {

@@ -413,6 +413,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cameo-core",
+ "cameo-decode",
  "cameo-matte",
  "global-hotkey",
  "log",
