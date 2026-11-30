@@ -25,7 +25,9 @@ Packages for Windows, macOS (Apple silicon) and Linux are on the
 also needs [ffmpeg](https://ffmpeg.org): `winget install Gyan.FFmpeg` on Windows, `brew install
 ffmpeg` on macOS, your package manager on Linux (or put it in an `ffmpeg` folder next to
 Cameo). Then run `cameo` (on Windows, `cameow.exe`) for the launcher, and on Windows press
-**Add to right-click menu** there.
+**Add to right-click menu** there. The builds aren't signed: on macOS, clear the download
+quarantine first with `xattr -dr com.apple.quarantine cameo-macos-arm64`, and on Windows,
+SmartScreen may ask you to confirm the first run.
 
 The packages include the RVM model (GPL-3.0, see `models/LICENSE-RVM.txt`). On Windows,
 matting runs on any GPU through DirectML; for NVIDIA's faster CUDA/TensorRT, run
