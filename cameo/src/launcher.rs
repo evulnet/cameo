@@ -373,7 +373,12 @@ impl Launcher {
             return;
         }
         let s = &self.settings;
-        if ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_some() {
+        if let Some(env) = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()) {
+            let text = match ma2::find_dir() {
+                Some(dir) if s.ma2_python.is_none() => format!("✔ MatAnyone 2 is set up ({})", dir.display()),
+                _ => format!("✔ Using {}", env.python.display()),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).weak().small()).truncate());
             return;
         }
         ui.horizontal(|ui| {

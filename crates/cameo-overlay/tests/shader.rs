@@ -7,3 +7,13 @@ fn shader_is_valid_wgsl() {
         .validate(&module)
         .expect("WGSL validation error");
 }
+
+/// gpu.rs writes `Params` as a flat list of f32s: the WGSL struct must be that size.
+#[test]
+fn params_size_matches_gpu_rs() {
+    let module = naga::front::wgsl::parse_str(include_str!("../src/shader.wgsl")).unwrap();
+    let ty = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("Params")).expect("no Params").1;
+    let size = ty.inner.size(module.to_ctx());
+    let rust = include_str!("../src/gpu.rs");
+    assert!(rust.contains(&format!("const PARAMS_SIZE: u64 = {size};")), "Params is {size} bytes in WGSL");
+}

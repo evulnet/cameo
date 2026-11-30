@@ -43,6 +43,9 @@ struct Params {
     muted: f32,
     // 1.0 when repeating: the loop icon in the seek bar lights up.
     looping: f32,
+    // Waiting for the first frame: a spinner's centre (window pixels), radius (0 hides
+    // it) and how far round it's turned, 0..1.
+    spinner: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -192,6 +195,26 @@ fn volume_bar(p: vec2<f32>) -> vec4<f32> {
     return over(rgba(vec3<f32>(1.0), knob), c);
 }
 
+// A turning arc on a dark disc, filling amber with the buffering progress. Premultiplied.
+fn spinner(p: vec2<f32>) -> vec4<f32> {
+    let s = params.spinner;
+    let r = s.z;
+    let q = p - s.xy;
+    let d = length(q);
+    var c = rgba(vec3<f32>(0.0), 0.45 * (1.0 - smoothstep(r * 1.7 - 0.5, r * 1.7 + 0.5, d)));
+    let ring = 1.0 - smoothstep(r * 0.12, r * 0.12 + 1.0, abs(d - r));
+    let turn = atan2(q.x, -q.y) / 6.2831853 + 0.5;
+    // Bright at the head, fading along the tail.
+    let behind = fract(s.w - turn);
+    var a = max(0.2, 1.0 - behind / 0.4);
+    var color = vec3<f32>(1.0);
+    if params.buffering >= 0.0 && turn <= params.buffering {
+        color = AMBER;
+        a = max(a, 0.7);
+    }
+    return over(rgba(color, ring * a), c);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var c = subject(in.uv);
@@ -204,6 +227,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if params.show_volume > 0.5 {
         c = over(volume_bar(in.pos.xy), c);
+    }
+    if params.spinner.z > 0.0 {
+        c = over(spinner(in.pos.xy), c);
     }
     if params.premultiply > 0.5 {
         return c;

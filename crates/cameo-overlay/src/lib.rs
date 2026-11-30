@@ -198,6 +198,9 @@ impl Overlay {
             ui: gpu::Ui::default(),
             spot: None,
             placed: false,
+            got_frame: false,
+            started: Instant::now(),
+            buffering_since: None,
             placing_since: None,
             moved_by_user: false,
             offscreen_since: None,
@@ -225,6 +228,10 @@ const OFFSCREEN_GRACE: Duration = Duration::from_secs(2);
 /// Space between the subject (or its seek bar) and the sides of the screen, in points.
 const SIDE_MARGIN: f64 = 32.0;
 const PLACE_CHECK: Duration = Duration::from_millis(100);
+/// How often the spinner moves.
+const SPIN_FRAME: Duration = Duration::from_millis(33);
+/// Buffering shorter than this (a seek to a part that's nearly ready) gets no spinner.
+const SPIN_DELAY: Duration = Duration::from_millis(400);
 
 /// How often to check what's under the mouse while clicks pass through.
 const CURSOR_POLL: Duration = Duration::from_millis(16);
@@ -270,6 +277,11 @@ struct App {
     spot: Option<desktop::Spot>,
     /// Moved so the subject stands on `spot` (or the user chose the position).
     placed: bool,
+    /// A frame has been shown; until then, a spinner says it's coming.
+    got_frame: bool,
+    started: Instant,
+    /// Since when playback has been waiting for matting (after a seek, say).
+    buffering_since: Option<Instant>,
     /// When frames started showing while not yet placed.
     placing_since: Option<Instant>,
     /// The user chose the position or dragged the window: don't move it again.
@@ -526,10 +538,32 @@ impl App {
     }
 
     fn bar_visible(&self) -> bool {
-        self.status.paused
+        // Before there's a picture, the spinner shows the buffering instead.
+        self.got_frame
+            && (self.status.paused
             || self.drag.is_some()
             || self.status.buffering.is_some()
-            || self.seek_until.is_some_and(|t| Instant::now() < t)
+            || self.seek_until.is_some_and(|t| Instant::now() < t))
+    }
+
+    /// Whether the spinner is up: until the first frame, and while playback waits for
+    /// matting (after a seek) for more than a moment.
+    fn spinning(&self) -> bool {
+        !self.got_frame || self.buffering_since.is_some_and(|t| t.elapsed() >= SPIN_DELAY)
+    }
+
+    /// The spinner, on the subject's chest; before there's one, about where it will be
+    /// (the window is placed as if it's in the middle, standing on the taskbar).
+    fn spinner(&self) -> Option<[f32; 4]> {
+        let w = self.window.as_ref().filter(|_| self.spinning())?;
+        let size = w.inner_size();
+        let unit = (w.scale_factor() as f32).max(1.0);
+        let turn = (self.started.elapsed().as_secs_f32() * 0.8).fract();
+        let [x, y] = match self.subject_rect() {
+            Some([l, t, r, b]) => [(l + r) * 0.5, t + (b - t) * 0.35],
+            None => [size.width as f32 * 0.5, size.height as f32 * 0.6],
+        };
+        Some([x, y, 18.0 * unit, turn])
     }
 
     /// With sound, a short volume bar under the seek bar, whenever that's up or the
@@ -680,6 +714,7 @@ impl App {
             volume: self.status.volume,
             muted: self.status.muted,
             volume_bar: self.volume_rect(),
+            spinner: self.spinner(),
         };
         if ui != self.ui {
             self.ui = ui;
@@ -811,7 +846,9 @@ impl ApplicationHandler<OverlayEvent> for App {
         let poll = (self.opts.click_through && cursor::AVAILABLE).then(|| Instant::now() + CURSOR_POLL);
         let now = Instant::now();
         let hide = [self.seek_until, self.volume_until].into_iter().flatten().filter(|t| *t > now);
-        match poll.into_iter().chain(hide).min() {
+        // While buffering, also wake when the spinner is due to appear.
+        let spin = (self.spinning() || self.buffering_since.is_some()).then(|| now + SPIN_FRAME);
+        match poll.into_iter().chain(hide).chain(spin).min() {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
             None => el.set_control_flow(ControlFlow::Wait),
         }
@@ -832,6 +869,11 @@ impl ApplicationHandler<OverlayEvent> for App {
                     gpu.set_ready(&status.ready);
                 }
                 let (progress, volume) = (self.status.progress, self.status.volume);
+                match (self.status.buffering.is_some(), status.buffering.is_some()) {
+                    (false, true) => self.buffering_since = Some(Instant::now()),
+                    (_, false) => self.buffering_since = None,
+                    _ => {}
+                }
                 self.status = status;
                 match self.drag {
                     Some(Drag::Seek) => self.status.progress = progress,
@@ -912,6 +954,10 @@ impl ApplicationHandler<OverlayEvent> for App {
             WindowEvent::RedrawRequested => {
                 if let (Some(gpu), Some(frame)) = (&mut self.gpu, self.pending.take()) {
                     gpu.upload(&frame);
+                    if !self.got_frame {
+                        self.got_frame = true;
+                        self.refresh_ui();
+                    }
                     // A frame on the GPU has no pixels here (and holding it would keep its
                     // buffer from the matter): clicks and placement use a copy read back now
                     // and then instead.
