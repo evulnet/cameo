@@ -1,10 +1,12 @@
 //! Subject matting backends.
 
 mod chroma;
+mod foreground;
 #[cfg(feature = "onnx")]
 mod rvm;
 
 pub use chroma::ChromaKey;
+pub use foreground::ForegroundEstimator;
 #[cfg(feature = "onnx")]
 pub use rvm::{Accelerator, Rvm, RvmOptions};
 

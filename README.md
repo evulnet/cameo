@@ -202,6 +202,10 @@ Cameo finds it in the current directory or next to the executable (or set
   of the remaining video matted first. `--buffer-max 60` starts after at most a minute,
   buffering again later if needed.
 - `--ma2-size` sets the resolution MatAnyone 2 works at (the shorter side, default 720).
+- MatAnyone 2 gives only the matte, so at soft edges the video's pixels still hold some of
+  the old background, which shows as a faint halo. Cameo estimates the subject's own colour
+  there instead (blur fusion, Forte and Pitié 2021), which takes about 10 ms per 1080p frame
+  on the CPU. `CAMEO_NO_FOREGROUND=1` turns it off, to compare.
 
 RTX 5070 Ti, 1080p source at 25 fps:
 

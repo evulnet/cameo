@@ -39,6 +39,9 @@ pub struct Buffered {
     info: StreamInfo,
     max_wait: Option<Duration>,
     alpha: Vec<u8>,
+    /// MatAnyone 2 gives only alpha; this works out the subject's colour at soft edges.
+    /// `None` with CAMEO_NO_FOREGROUND=1, to compare.
+    foreground: Option<cameo_matte::ForegroundEstimator>,
     /// Last time a buffering message was logged.
     logged: Option<Instant>,
     producer: Option<JoinHandle<()>>,
@@ -109,6 +112,7 @@ impl Buffered {
             max_wait: opts.max_wait,
             alpha: vec![0; info.width as usize * info.height as usize],
             logged: None,
+            foreground: std::env::var_os("CAMEO_NO_FOREGROUND").is_none().then(cameo_matte::ForegroundEstimator::new),
             producer: Some(producer),
         })
     }
@@ -197,6 +201,11 @@ impl Provider for Buffered {
             self.shared.cache.get(index, &mut self.alpha)?;
         }
         frame.set_alpha(&self.alpha);
+        if let Some(f) = &mut self.foreground {
+            let t = Instant::now();
+            f.apply(&mut frame);
+            log::trace!("foreground estimate took {:?}", t.elapsed());
+        }
         Ok(Some(frame))
     }
 
@@ -517,7 +526,10 @@ mod tests {
         };
         let open = |o: BufferOptions, start: u64| {
             let decode = DecodeOptions { start_frame: start, ..Default::default() };
-            Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), o).unwrap()
+            let mut b = Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), o).unwrap();
+            // `check` compares alpha with the original colours.
+            b.foreground = None;
+            b
         };
 
         // Start part-way in, play a little, then seek back to the (unmatted) start.
