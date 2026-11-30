@@ -13,6 +13,7 @@
 
 mod cursor;
 mod desktop;
+pub use desktop::{Screen, screens};
 mod edges;
 pub use edges::EdgeOptions;
 mod gpu;
@@ -49,6 +50,8 @@ pub struct OverlayOptions {
     pub hotkey: Option<String>,
     /// Where along the taskbar the subject stands, without a `position`.
     pub stand: Stand,
+    /// Which screen, without a `position`.
+    pub screen: OnScreen,
     /// While nobody is in the picture, a warning sign where they'd be, so it's clear the
     /// video is playing.
     pub nobody_sign: bool,
@@ -101,6 +104,44 @@ impl std::str::FromStr for Stand {
     }
 }
 
+/// Which screen the overlay goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnScreen {
+    /// The main one (with the Start button, or the menu bar).
+    #[default]
+    Main,
+    /// The one with the mouse pointer when it starts.
+    Mouse,
+    /// Screens are numbered from 1, left to right (then top to bottom).
+    Number(usize),
+}
+
+impl std::str::FromStr for OnScreen {
+    type Err = String;
+
+    /// "main", "mouse", or a screen's number.
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "main" | "primary" => Ok(Self::Main),
+            "mouse" => Ok(Self::Mouse),
+            n => match n.parse() {
+                Ok(0) | Err(_) => Err(format!("expected main, mouse or a screen's number (from 1), got {s:?}")),
+                Ok(n) => Ok(Self::Number(n)),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for OnScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Main => f.write_str("main"),
+            Self::Mouse => f.write_str("mouse"),
+            Self::Number(n) => write!(f, "{n}"),
+        }
+    }
+}
+
 impl Default for OverlayOptions {
     fn default() -> Self {
         Self {
@@ -110,6 +151,7 @@ impl Default for OverlayOptions {
             opacity: 1.0,
             hotkey: None,
             stand: Stand::Start,
+            screen: OnScreen::Main,
             nobody_sign: true,
             snapshot_dir: None,
             edges: EdgeOptions::default(),
@@ -235,6 +277,7 @@ impl Overlay {
             last_subject: None,
             feet: None,
             pad: [0; 4],
+            scale_factor: 1.0,
             flash_until: None,
             moved_by_user: false,
             placed_at: None,
@@ -336,6 +379,8 @@ struct App {
     feet: Option<[f32; 3]>,
     /// Room around the video in the window for the shadow (left, top, right, bottom).
     pad: [u32; 4],
+    /// The window's scale factor (its screen's DPI), as `pad` was worked out for.
+    scale_factor: f64,
     /// The user chose the position or dragged the window: don't move it again.
     moved_by_user: bool,
     /// Where the window was last put, to tell when the user has dragged it.
@@ -380,6 +425,7 @@ impl App {
         }
         attrs = platform::attributes(attrs);
         let window = Arc::new(el.create_window(attrs)?);
+        self.scale_factor = window.scale_factor();
         self.gpu =
             Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity, self.opts.edges, self.opts.shadow)?);
         self.window = Some(window);
@@ -426,17 +472,22 @@ impl App {
             // The video's top left goes there, with the room for the shadow around it.
             return Some(PhysicalPosition::new(x - self.pad[0] as i32, y - self.pad[1] as i32));
         }
-        let spot = desktop::spot().or_else(|| {
-            // No taskbar to stand on: the bottom middle of the screen.
-            let mon = el.primary_monitor().or_else(|| el.available_monitors().next())?;
-            let (m, p) = (mon.size(), mon.position());
-            Some(desktop::Spot {
-                floor: p.y + m.height as i32,
-                x: p.x + m.width as i32 / 2,
-                left: p.x,
-                right: p.x + m.width as i32,
-            })
-        })?;
+        let monitor = self.pick_monitor(el);
+        let spot = match &monitor {
+            Some(mon) => {
+                let (m, p) = (mon.size(), mon.position());
+                desktop::spot_on(p.x, p.y, m.width, m.height).unwrap_or(
+                    // No taskbar to stand on: the bottom middle of the screen.
+                    desktop::Spot {
+                        floor: p.y + m.height as i32,
+                        x: p.x + m.width as i32 / 2,
+                        left: p.x,
+                        right: p.x + m.width as i32,
+                    },
+                )
+            }
+            None => desktop::spot()?,
+        };
         log::debug!("standing the subject on {spot:?}");
         self.spot = Some(spot);
         let w = size.width as i32;
@@ -448,6 +499,36 @@ impl App {
             PhysicalPosition::new(self.window_x(spot, w, [middle, middle], 0), spot.floor - (size.height as i32 - b));
         self.placed_at = Some(pos);
         Some(pos)
+    }
+
+    /// The screen asked for, if it can be found (and winit knows of any).
+    fn pick_monitor(&self, el: &ActiveEventLoop) -> Option<winit::monitor::MonitorHandle> {
+        let mut all: Vec<_> = el.available_monitors().collect();
+        desktop::number_screens(&mut all, |m| (m.position().x, m.position().y));
+        let main = el.primary_monitor().or_else(|| all.first().cloned());
+        log::debug!(
+            "screens: {:?}",
+            all.iter().map(|m| (m.position(), m.size(), m.scale_factor())).collect::<Vec<_>>()
+        );
+        match self.opts.screen {
+            OnScreen::Main => main,
+            OnScreen::Number(n) => all.get(n - 1).cloned().or_else(|| {
+                log::warn!("there's no screen {n} (there are {}): using the main one", all.len());
+                main
+            }),
+            OnScreen::Mouse => {
+                let scale = main.as_ref().map_or(1.0, |m| m.scale_factor());
+                let at = cursor::global_position(scale);
+                let under = at.and_then(|(x, y)| {
+                    all.iter().find(|m| {
+                        let (p, s) = (m.position(), m.size());
+                        (p.x as f64..p.x as f64 + s.width as f64).contains(&x)
+                            && (p.y as f64..p.y as f64 + s.height as f64).contains(&y)
+                    })
+                });
+                under.cloned().or(main)
+            }
+        }
     }
 
     /// The window's x for the subject (left and right edges in window pixels) to stand
@@ -1147,6 +1228,14 @@ impl ApplicationHandler<OverlayEvent> for App {
                 }
                 ElementState::Released => {}
             },
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                // Moved to a screen with another DPI: Windows resizes the window to look as
+                // big there, and the room for the shadow goes with it.
+                let ratio = scale_factor / self.scale_factor.max(0.01);
+                self.pad = self.pad.map(|p| (p as f64 * ratio).round() as u32);
+                self.scale_factor = scale_factor;
+                log::debug!("scale factor now {scale_factor}");
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
@@ -1246,6 +1335,17 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_which_screen() {
+        assert_eq!("Main".parse::<OnScreen>(), Ok(OnScreen::Main));
+        assert_eq!(" mouse".parse::<OnScreen>(), Ok(OnScreen::Mouse));
+        assert_eq!("2".parse::<OnScreen>(), Ok(OnScreen::Number(2)));
+        assert!("0".parse::<OnScreen>().is_err() && "left".parse::<OnScreen>().is_err());
+        for s in [OnScreen::Main, OnScreen::Mouse, OnScreen::Number(3)] {
+            assert_eq!(s.to_string().parse::<OnScreen>(), Ok(s));
+        }
+    }
 
     #[test]
     fn parses_where_to_stand() {

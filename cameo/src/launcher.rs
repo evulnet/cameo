@@ -31,6 +31,8 @@ pub fn run() -> anyhow::Result<()> {
 
 struct Launcher {
     settings: Settings,
+    /// The screens, numbered from 1 (where they can be listed: Windows).
+    screens: Vec<cameo_overlay::Screen>,
     /// What's on disk, as of the last load or save: to tell what changed.
     saved: Settings,
     /// The playback process, while it runs.
@@ -92,6 +94,7 @@ impl Launcher {
         Self {
             saved: settings.clone(),
             settings,
+            screens: cameo_overlay::screens(),
             child: None,
             message: None,
             installed: install::is_installed(),
@@ -326,6 +329,29 @@ impl Launcher {
             .response
             .on_hover_text("Where along the taskbar the subject stands. Against an edge, a subject that walks around stays on screen.");
             ui.end_row();
+
+            if self.screens.len() > 1 || s.screen != "main" {
+                ui.label("Screen");
+                let label = |value: &str| match value {
+                    "main" => "The main one".to_string(),
+                    "mouse" => "The one with the mouse pointer".to_string(),
+                    n => match n.parse::<usize>().ok().and_then(|i| self.screens.get(i.wrapping_sub(1))) {
+                        Some(sc) => format!("Screen {n}: {} x {}{}", sc.width, sc.height, if sc.primary { " (main)" } else { "" }),
+                        None => format!("Screen {n}"),
+                    },
+                };
+                let mut values = vec!["main".to_string(), "mouse".to_string()];
+                values.extend((1..=self.screens.len()).map(|n| n.to_string()));
+                egui::ComboBox::from_id_salt("screen").selected_text(label(&s.screen)).show_ui(ui, |ui| {
+                    for v in values {
+                        let text = label(&v);
+                        ui.selectable_value(&mut s.screen, v, text);
+                    }
+                })
+                .response
+                .on_hover_text("Which screen the subject stands on. Screens are numbered left to right.");
+                ui.end_row();
+            }
 
             ui.label("Size");
             ui.add(egui::Slider::new(&mut s.scale, 0.25..=3.0).suffix("×").logarithmic(true));

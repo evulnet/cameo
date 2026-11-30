@@ -63,7 +63,11 @@ more options**. They run `cameow.exe`, which is Cameo without a console window: 
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
 at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
 `right` put the whole video against that edge, so a subject that walks around stays on
-screen; `center` or a percentage like `30%` centre the subject there. `--pos X,Y` places the
+screen; `center` or a percentage like `30%` centre the subject there. With more than one
+screen, `--screen` picks which: `main` (the default), `mouse` (the one with the mouse
+pointer, so the right-click menu plays on the screen you clicked on) or a number, counting
+from 1 left to right; on Windows each screen's own taskbar is used. Moved to a screen with
+a different scaling, the overlay keeps its size on screen. `--pos X,Y` places the
 window anywhere. Clicks on the
 transparent parts of the overlay go to the windows underneath. Click the subject (or press
 **Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and these controls work. A
@@ -302,7 +306,7 @@ playback reads them from there.
 - [x] Matte ahead of time; edge touch-ups and a shadow under the subject
 - [x] 4K60 playback (YUV to RGB on the GPU)
 - [ ] Hardware decoding straight into GPU memory (NVDEC), for a fully zero-copy pipeline
-- [ ] Multi-monitor placement and per-monitor DPI
+- [x] Multi-monitor placement and per-monitor DPI
 
 ## License
 

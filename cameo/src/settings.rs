@@ -28,6 +28,8 @@ pub struct Settings {
     pub cache_limit_gb: f64,
     /// Where along the taskbar the subject stands (see `cameo play --help`).
     pub stand: String,
+    /// Which screen: "main", "mouse" or a number (see `cameo play --help`).
+    pub screen: String,
     pub scale: f64,
     pub opacity: f32,
     /// Global hotkey; empty or "none" for none.
@@ -72,6 +74,7 @@ impl Default for Settings {
             cache_dir: None,
             cache_limit_gb: 10.0,
             stand: "start".into(),
+            screen: "main".into(),
             scale: 1.0,
             opacity: 1.0,
             hotkey: "ctrl+alt+C".into(),

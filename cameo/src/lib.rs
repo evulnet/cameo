@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use cameo_core::{FrameSource, Matter, StreamInfo};
 use cameo_decode::{DecodeOptions, FfmpegSource};
-use cameo_overlay::{Overlay, OverlayOptions, Stand};
+use cameo_overlay::{OnScreen, Overlay, OverlayOptions, Stand};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +197,10 @@ struct PlayArgs {
     /// [default: start].
     #[arg(long, value_parser = clap::value_parser!(Stand))]
     stand: Option<Stand>,
+    /// Which screen to stand on: "main", "mouse" (the one with the mouse pointer), or a
+    /// number, counting screens from 1 left to right [default: main].
+    #[arg(long, value_parser = clap::value_parser!(OnScreen))]
+    screen: Option<OnScreen>,
     /// Window position as X,Y in pixels, instead of standing the subject on the taskbar.
     #[arg(long, value_parser = parse_pos)]
     pos: Option<(i32, i32)>,
@@ -742,6 +746,13 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             None => settings.stand.parse().unwrap_or_else(|e| {
                 log::warn!("ignoring stand = {:?} in the settings: {e}", settings.stand);
                 Stand::default()
+            }),
+        },
+        screen: match args.screen {
+            Some(s) => s,
+            None => settings.screen.parse().unwrap_or_else(|e| {
+                log::warn!("ignoring screen = {:?} in the settings: {e}", settings.screen);
+                OnScreen::default()
             }),
         },
         nobody_sign: settings.nobody_sign,

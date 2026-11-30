@@ -18,6 +18,58 @@ pub fn spot() -> Option<Spot> {
     imp::spot()
 }
 
+/// A screen (monitor), in physical pixels on the whole desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Screen {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// The screens, in the order they're numbered (see [`number_screens`]), in physical pixels
+/// once winit has made the process DPI aware (it does on creating its event loop). Empty where they
+/// can't be listed without a window (other than on Windows).
+pub fn screens() -> Vec<Screen> {
+    let mut all = imp::screens();
+    number_screens(&mut all, |s| (s.x, s.y));
+    all
+}
+
+/// Screens are numbered left to right (then top to bottom), from 1.
+pub fn number_screens<T>(screens: &mut [T], position: impl Fn(&T) -> (i32, i32)) {
+    screens.sort_by_key(|s| position(s));
+}
+
+/// Where to stand on the screen at `x, y` sized `width` x `height`: on its taskbar.
+/// `None` where the taskbar can't be found.
+pub fn spot_on(x: i32, y: i32, width: u32, height: u32) -> Option<Spot> {
+    imp::spot_on([x, y, x + width as i32, y + height as i32])
+}
+
+/// Where to stand on a screen (`monitor`: left, top, right, bottom) from the part of it
+/// that isn't taskbar (`work`); `centred` if Start is in the middle of the taskbar
+/// (Windows 11's default). Where there's no taskbar (or it hides), the middle of the
+/// bottom.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn spot_in(monitor: [i32; 4], work: [i32; 4], centred: bool) -> Spot {
+    let ([ml, _, mr, mb], [wl, _, wr, wb]) = (monitor, work);
+    let x = if wb < mb {
+        // Start is the taskbar's first, square button.
+        let button = mb - wb;
+        if centred { (ml + mr) / 2 - button * 2 } else { ml + button / 2 }
+    } else if wl > ml {
+        // A vertical taskbar has Start at its top; stand at the bottom on that side.
+        wl
+    } else if wr < mr {
+        wr
+    } else {
+        (wl + wr) / 2
+    };
+    Spot { floor: wb, x, left: wl, right: wr }
+}
+
 /// A top-level window, for handing keyboard focus back to the app that had it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowRef(isize);
@@ -137,13 +189,78 @@ mod imp {
     const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+
+    type MonitorEnum = unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32;
+
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn EnumDisplayMonitors(dc: isize, clip: *const Rect, callback: MonitorEnum, data: isize) -> i32;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn MonitorFromPoint(point: Point, flags: u32) -> isize;
         fn SystemParametersInfoW(action: u32, param: u32, out: *mut c_void, ini: u32) -> i32;
         fn GetForegroundWindow() -> isize;
         fn SetForegroundWindow(window: isize) -> i32;
         fn IsWindow(window: isize) -> i32;
         fn IsWindowVisible(window: isize) -> i32;
+    }
+
+    fn monitor_info(monitor: isize) -> Option<MonitorInfo> {
+        let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, ..Default::default() };
+        // SAFETY: fills in `info`, whose size field is set. In physical pixels, as winit
+        // makes the process per-monitor DPI aware.
+        (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+    }
+
+    pub fn screens() -> Vec<super::Screen> {
+        unsafe extern "system" fn each(monitor: isize, _dc: isize, _rect: *mut Rect, data: isize) -> i32 {
+            // SAFETY: `data` is the Vec below, for the length of the call.
+            let found = unsafe { &mut *(data as *mut Vec<isize>) };
+            found.push(monitor);
+            1
+        }
+        let mut found: Vec<isize> = Vec::new();
+        // SAFETY: the callback only pushes onto `found`, which outlives the call.
+        unsafe { EnumDisplayMonitors(0, std::ptr::null(), each, (&mut found as *mut Vec<isize>) as isize) };
+        found
+            .into_iter()
+            .filter_map(monitor_info)
+            .map(|i| super::Screen {
+                x: i.monitor.left,
+                y: i.monitor.top,
+                width: (i.monitor.right - i.monitor.left).max(0) as u32,
+                height: (i.monitor.bottom - i.monitor.top).max(0) as u32,
+                primary: i.flags & MONITORINFOF_PRIMARY != 0,
+            })
+            .collect()
+    }
+
+    pub fn spot_on([l, t, r, b]: [i32; 4]) -> Option<Spot> {
+        // SAFETY: no pointers; 0 if no monitor is there.
+        let monitor = unsafe { MonitorFromPoint(Point { x: (l + r) / 2, y: (t + b) / 2 }, MONITOR_DEFAULTTONULL) };
+        let info = (monitor != 0).then(|| monitor_info(monitor)).flatten()?;
+        if info.flags & MONITORINFOF_PRIMARY != 0 {
+            return spot();
+        }
+        let rect = |r: Rect| [r.left, r.top, r.right, r.bottom];
+        let centred = is_windows_11() && taskbar_left_aligned() != Some(true);
+        Some(super::spot_in(rect(info.monitor), rect(info.work), centred))
     }
 
     pub fn foreground() -> Option<isize> {
@@ -267,6 +384,14 @@ mod imp {
         None
     }
 
+    pub fn spot_on(_rect: [i32; 4]) -> Option<super::Spot> {
+        None
+    }
+
+    pub fn screens() -> Vec<super::Screen> {
+        Vec::new()
+    }
+
     pub fn foreground() -> Option<isize> {
         None
     }
@@ -294,6 +419,41 @@ mod tests {
         let b = subject_bounds(&rgba, w, h, 96).unwrap();
         assert_eq!(b, Bounds { left: 30, top: 10, right: 50, bottom: 70, area: 20 * 60, feet: [30, 50] });
         assert_eq!(subject_bounds(&vec![0; (w * h * 4) as usize], w, h, 96), None);
+    }
+
+    #[test]
+    fn stands_on_any_screens_taskbar() {
+        // A second screen to the right, 2560 x 1440, with a 48 px taskbar along the bottom.
+        let monitor = [3840, 0, 6400, 1440];
+        let bottom = spot_in(monitor, [3840, 0, 6400, 1392], false);
+        assert_eq!(bottom, Spot { floor: 1392, x: 3840 + 24, left: 3840, right: 6400 });
+        // Start in the middle, two buttons left of it.
+        assert_eq!(spot_in(monitor, [3840, 0, 6400, 1392], true).x, 5120 - 96);
+        // On the left: stand by it, at the bottom.
+        assert_eq!(
+            spot_in(monitor, [3900, 0, 6400, 1440], false),
+            Spot { floor: 1440, x: 3900, left: 3900, right: 6400 }
+        );
+        // None: the middle of the bottom.
+        assert_eq!(spot_in(monitor, monitor, true), Spot { floor: 1440, x: 5120, left: 3840, right: 6400 });
+    }
+
+    /// Needs a desktop: `cargo test -p cameo-overlay lists_screens -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn lists_screens() {
+        let all = screens();
+        eprintln!("{all:?}");
+        assert_eq!(all.iter().filter(|s| s.primary).count(), 1);
+        let main = all.iter().find(|s| s.primary).unwrap();
+        assert_eq!(spot_on(main.x, main.y, main.width, main.height), spot());
+    }
+
+    #[test]
+    fn numbers_screens_left_to_right() {
+        let mut xy = vec![(1920, 0), (-1280, 200), (0, 0), (0, -1080)];
+        number_screens(&mut xy, |p| *p);
+        assert_eq!(xy, [(-1280, 200), (0, -1080), (0, 0), (1920, 0)]);
     }
 
     #[test]
