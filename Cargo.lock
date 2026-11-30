@@ -331,6 +331,7 @@ dependencies = [
  "anyhow",
  "cameo-core",
  "log",
+ "naga",
  "pollster",
  "wgpu",
  "winit",

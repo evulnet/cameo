@@ -9,6 +9,8 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    /// Format we render in: the surface's, without the sRGB conversion.
+    render_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     texture: wgpu::Texture,
@@ -50,7 +52,12 @@ impl Gpu {
         if alpha_mode == wgpu::CompositeAlphaMode::Opaque {
             log::warn!("this surface can't be transparent; the background will show as black");
         }
-        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        // Compositors blend premultiplied pixels in gamma-encoded (sRGB) space, so the shader
+        // must premultiply encoded values and write them unchanged. An sRGB texture or render
+        // target would premultiply in linear light instead, which brightens every soft edge
+        // into a visible halo.
+        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let render_format = format.remove_srgb_suffix();
         let win_size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -60,7 +67,7 @@ impl Gpu {
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
             alpha_mode,
-            view_formats: vec![],
+            view_formats: if render_format == format { vec![] } else { vec![render_format] },
             color_space: Default::default(),
         };
         surface.configure(&device, &config);
@@ -71,16 +78,11 @@ impl Gpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
 
         let premultiply = matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied) as u32 as f32;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -106,7 +108,11 @@ impl Gpu {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: render_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -120,12 +126,21 @@ impl Gpu {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
             ],
         });
 
-        Ok(Self { surface, device, queue, config, pipeline, bind_group, texture, size: (info.width, info.height) })
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            render_format,
+            pipeline,
+            bind_group,
+            texture,
+            size: (info.width, info.height),
+        })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -180,7 +195,9 @@ impl Gpu {
             Cst::Timeout | Cst::Occluded => return Ok(()),
             other => anyhow::bail!("lost the window surface: {other:?}"),
         };
-        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor { format: Some(self.render_format), ..Default::default() });
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
