@@ -20,4 +20,5 @@ png = "0.18"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
 
 [dev-dependencies]
+cameo-matte = { workspace = true, default-features = false }
 naga = { version = "30", features = ["wgsl-in"] }

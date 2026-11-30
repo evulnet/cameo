@@ -13,6 +13,8 @@
 
 mod cursor;
 mod desktop;
+mod edges;
+pub use edges::EdgeOptions;
 mod gpu;
 mod share;
 
@@ -48,6 +50,8 @@ pub struct OverlayOptions {
     pub nobody_sign: bool,
     /// Where S saves screengrabs of the subject (PNGs with transparency); `None` for nowhere.
     pub snapshot_dir: Option<PathBuf>,
+    /// Touching up the matte's edges.
+    pub edges: EdgeOptions,
 }
 
 /// Where along the taskbar (or the bottom of the screen) the subject stands.
@@ -102,6 +106,7 @@ impl Default for OverlayOptions {
             stand: Stand::Start,
             nobody_sign: true,
             snapshot_dir: None,
+            edges: EdgeOptions::default(),
         }
     }
 }
@@ -359,7 +364,7 @@ impl App {
         }
         attrs = platform::attributes(attrs);
         let window = Arc::new(el.create_window(attrs)?);
-        self.gpu = Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity)?);
+        self.gpu = Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity, self.opts.edges)?);
         self.window = Some(window);
         if self.opts.click_through {
             if !cursor::AVAILABLE {

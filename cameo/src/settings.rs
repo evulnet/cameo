@@ -38,6 +38,10 @@ pub struct Settings {
     pub nobody_sign: bool,
     /// Where S saves screengrabs of the subject; the Pictures folder's Cameo folder if unset.
     pub snapshot_dir: Option<PathBuf>,
+    /// How much of the background's colour is taken out of soft edges, 0..1 (MatAnyone 2).
+    pub edge_cleanup: f32,
+    /// -1..1: negative makes the matte's edges crisper, positive softer.
+    pub edge_softness: f32,
     /// The launcher's playlist.
     pub playlist: Vec<PathBuf>,
 }
@@ -63,6 +67,8 @@ impl Default for Settings {
             click_through: true,
             nobody_sign: true,
             snapshot_dir: None,
+            edge_cleanup: 1.0,
+            edge_softness: 0.0,
             playlist: Vec::new(),
         }
     }

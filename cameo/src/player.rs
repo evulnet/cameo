@@ -36,6 +36,10 @@ pub trait Provider: Send {
     fn ready_slices(&self, _slices: usize) -> Vec<u8> {
         Vec::new()
     }
+    /// Time spent per step so far, for `cameo bench`.
+    fn timing_report(&self) -> Option<String> {
+        None
+    }
     /// Hands back the matter, to reuse for the next video.
     fn take_matter(self: Box<Self>) -> Option<Box<dyn Matter>> {
         None

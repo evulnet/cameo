@@ -34,6 +34,9 @@ pub struct BufferOptions {
     /// Start playing after at most this long, even if playback will have to stop and
     /// buffer again later. `None` waits until it can play to the end without stopping.
     pub max_wait: Option<Duration>,
+    /// Leave estimating the subject's colour at soft edges to the overlay (on the GPU):
+    /// frames are marked `edges` instead.
+    pub gpu_edges: bool,
 }
 
 pub struct Buffered {
@@ -42,11 +45,15 @@ pub struct Buffered {
     info: StreamInfo,
     max_wait: Option<Duration>,
     alpha: Vec<u8>,
-    /// MatAnyone 2 gives only alpha; this works out the subject's colour at soft edges.
-    /// `None` with CAMEO_NO_FOREGROUND=1, to compare.
+    /// MatAnyone 2 gives only alpha; this works out the subject's colour at soft edges,
+    /// unless the overlay does (`gpu_edges`). Neither with CAMEO_NO_FOREGROUND=1, to compare.
     foreground: Option<cameo_matte::ForegroundEstimator>,
+    gpu_edges: bool,
     /// Last time a buffering message was logged.
     logged: Option<Instant>,
+    /// Time spent reading frames, their alpha and estimating edge colours, and how many.
+    timing: [Duration; 3],
+    timed: u64,
     producer: Option<JoinHandle<()>>,
 }
 
@@ -133,7 +140,11 @@ impl Buffered {
             max_wait: opts.max_wait,
             alpha: vec![0; info.width as usize * info.height as usize],
             logged: None,
-            foreground: std::env::var_os("CAMEO_NO_FOREGROUND").is_none().then(cameo_matte::ForegroundEstimator::new),
+            timing: Default::default(),
+            timed: 0,
+            foreground: (std::env::var_os("CAMEO_NO_FOREGROUND").is_none() && !opts.gpu_edges)
+                .then(cameo_matte::ForegroundEstimator::new),
+            gpu_edges: opts.gpu_edges && std::env::var_os("CAMEO_NO_FOREGROUND").is_none(),
             producer: Some(producer),
         })
     }
@@ -219,7 +230,9 @@ impl Provider for Buffered {
 
     fn next(&mut self) -> anyhow::Result<Option<Frame>> {
         let index = self.source.position();
+        let t0 = Instant::now();
         let Some(mut frame) = self.source.next_frame()? else { return Ok(None) };
+        let t1 = Instant::now();
         // Readiness said it's there; if it isn't (a race with a seek), wait for it.
         if !self.shared.cache.get(index, &mut self.alpha)? {
             if !self.shared.cache.wait_for(index, Duration::from_secs(30)) {
@@ -228,16 +241,34 @@ impl Provider for Buffered {
             self.shared.cache.get(index, &mut self.alpha)?;
         }
         frame.set_alpha(&self.alpha);
+        frame.edges = self.gpu_edges;
+        let t2 = Instant::now();
         if let Some(f) = &mut self.foreground {
-            let t = Instant::now();
             f.apply(&mut frame);
-            log::trace!("foreground estimate took {:?}", t.elapsed());
         }
+        let t3 = Instant::now();
+        for (sum, d) in self.timing.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2]) {
+            *sum += d;
+        }
+        self.timed += 1;
         Ok(Some(frame))
     }
 
     fn skip(&mut self) -> anyhow::Result<bool> {
         Ok(self.source.next_frame()?.is_some())
+    }
+
+    fn timing_report(&self) -> Option<String> {
+        let n = self.timed.max(1) as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n;
+        let [decode, alpha, edges] = self.timing;
+        Some(format!(
+            "playback: {:.2} ms/frame (decoded frame {:.2}, matte from the cache {:.2}, edge colours {:.2})",
+            ms(decode + alpha + edges),
+            ms(decode),
+            ms(alpha),
+            ms(edges)
+        ))
     }
 
     fn ready_slices(&self, slices: usize) -> Vec<u8> {
@@ -659,6 +690,7 @@ mod tests {
             cache_root: root.join(cache),
             cache_limit: None,
             max_wait: None,
+            gpu_edges: false,
         };
         let open = |o: BufferOptions, start: u64| {
             let decode = DecodeOptions { start_frame: start, ..Default::default() };

@@ -5,6 +5,8 @@ use anyhow::Context;
 use cameo_core::{Frame, StreamInfo};
 use winit::window::Window;
 
+use crate::edges::{EdgeOptions, Edges};
+
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
@@ -58,6 +60,12 @@ pub struct Gpu {
     /// Buffers the matter can write frames into directly, when it can.
     share: Option<crate::share::SharedRing>,
     readback: Option<Readback>,
+    edge_options: EdgeOptions,
+    /// The edge passes, made the first time a frame needs them, with the bind group that
+    /// draws their output.
+    edges: Option<(Edges, wgpu::BindGroup)>,
+    /// Whether the frame on screen went through them.
+    edges_on: bool,
 }
 
 /// Copies of GPU frames on their way to the CPU.
@@ -76,7 +84,7 @@ enum ReadState {
 }
 
 impl Gpu {
-    pub fn new(window: Arc<Window>, info: StreamInfo, opacity: f32) -> anyhow::Result<Self> {
+    pub fn new(window: Arc<Window>, info: StreamInfo, opacity: f32, edge_options: EdgeOptions) -> anyhow::Result<Self> {
         #[allow(unused_mut)]
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         // On Windows, only DX12 presenting through DirectComposition gives a window whose
@@ -228,6 +236,9 @@ impl Gpu {
             size: (info.width, info.height),
             share,
             readback,
+            edge_options,
+            edges: None,
+            edges_on: false,
         };
         gpu.set_ui(&Ui::default());
         gpu.set_ready(&[]);
@@ -307,8 +318,46 @@ impl Gpu {
         }
         if let Some(slot) = &frame.gpu {
             self.copy_shared(slot);
-            return;
+        } else {
+            self.write(frame);
         }
+        self.edges_on = self.edge_options.needed(frame.edges);
+        if self.edges_on {
+            let (edges, _) = self.edges.get_or_insert_with(|| {
+                let edges = Edges::new(&self.device, &self.texture, self.size.0, self.size.1);
+                let view = edges.output.create_view(&wgpu::TextureViewDescriptor::default());
+                let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("edges output"),
+                    layout: &self.pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: self.params.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.ready.create_view(&wgpu::TextureViewDescriptor::default()),
+                            ),
+                        },
+                    ],
+                });
+                (edges, group)
+            });
+            edges.set(&self.queue, self.edge_options, frame.edges);
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            edges.run(&mut encoder);
+            self.queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// The texture drawn: the frame's, or the edge passes' output.
+    fn shown(&self) -> &wgpu::Texture {
+        match &self.edges {
+            Some((edges, _)) if self.edges_on => &edges.output,
+            _ => &self.texture,
+        }
+    }
+
+    fn write(&mut self, frame: &Frame) {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -380,7 +429,7 @@ impl Gpu {
         });
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_texture_to_buffer(
-            self.texture.as_image_copy(),
+            self.shown().as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -488,7 +537,11 @@ impl Gpu {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            let group = match &self.edges {
+                Some((_, group)) if self.edges_on => group,
+                _ => &self.bind_group,
+            };
+            pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);

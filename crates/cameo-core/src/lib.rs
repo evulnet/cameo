@@ -16,11 +16,14 @@ pub struct Frame {
     pub rgba: Vec<u8>,
     /// Set when the pixels are in a GPU buffer shared with the overlay instead.
     pub gpu: Option<Arc<gpu_share::Slot>>,
+    /// The colours at soft edges are the video's, background included (the matte came
+    /// without the subject's own colour); the overlay estimates the subject's there.
+    pub edges: bool,
 }
 
 impl Frame {
     pub fn new(width: u32, height: u32, pts: Duration) -> Self {
-        Self { width, height, pts, rgba: vec![0; width as usize * height as usize * 4], gpu: None }
+        Self { width, height, pts, rgba: vec![0; width as usize * height as usize * 4], gpu: None, edges: false }
     }
 
     pub fn pixel_count(&self) -> usize {

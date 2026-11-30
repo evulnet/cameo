@@ -6,7 +6,8 @@
 
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
 use cameo_core::{Error, Frame, FrameSource, Result, StreamInfo};
@@ -32,7 +33,9 @@ pub struct FfmpegSource {
     opts: DecodeOptions,
     info: StreamInfo,
     child: Child,
-    reader: BufReader<ChildStdout>,
+    /// Frames from ffmpeg, read a few ahead on a thread of their own, so decoding goes on
+    /// while the caller works on the last one. `None` at the end.
+    frames: Frames,
     /// Index of the next frame to be read.
     frame_index: u64,
     /// PTS offset accumulated across loops.
@@ -66,7 +69,7 @@ impl FfmpegSource {
             (None, None) => probed,
         };
         let start = opts.start_frame;
-        let (child, reader) = spawn(&path, &opts, &info, start, alpha, retime.as_deref())?;
+        let (child, frames) = spawn(&path, &opts, &info, start, alpha, retime.as_deref())?;
         log::debug!(
             "decoding {} as {}x{} @ {:.3} fps{}{}",
             path.display(),
@@ -76,7 +79,7 @@ impl FfmpegSource {
             if retime.is_some() { " (variable frame rate, retimed)" } else { "" },
             if alpha.has { ", with its alpha" } else { "" }
         );
-        Ok(Self { path, opts, info, child, reader, frame_index: start, loop_offset: Duration::ZERO, alpha, retime })
+        Ok(Self { path, opts, info, child, frames, frame_index: start, loop_offset: Duration::ZERO, alpha, retime })
     }
 
     /// Whether the video has its own transparency (an alpha channel), so needs no matting.
@@ -97,9 +100,9 @@ impl FfmpegSource {
     fn respawn(&mut self, index: u64) -> Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let (child, reader) = spawn(&self.path, &self.opts, &self.info, index, self.alpha, self.retime.as_deref())?;
+        let (child, frames) = spawn(&self.path, &self.opts, &self.info, index, self.alpha, self.retime.as_deref())?;
         self.child = child;
-        self.reader = reader;
+        self.frames = frames;
         self.frame_index = index;
         Ok(())
     }
@@ -112,18 +115,21 @@ impl FrameSource for FfmpegSource {
 
     fn next_frame(&mut self) -> Result<Option<Frame>> {
         let pts = self.loop_offset + self.info.pts(self.frame_index);
-        let mut frame = Frame::new(self.info.width, self.info.height, pts);
-        match read_full(&mut self.reader, &mut frame.rgba)? {
-            true => {
+        // The reader only stops without saying so if it panicked.
+        let next = self.frames.recv().unwrap_or_else(|_| Err(Error::Decode("lost the frame reader".into())))?;
+        match next {
+            Some(rgba) => {
                 self.frame_index += 1;
+                let mut frame = Frame::new(0, 0, pts);
+                (frame.width, frame.height, frame.rgba) = (self.info.width, self.info.height, rgba);
                 Ok(Some(frame))
             }
-            false if self.opts.looping && self.frame_index > 0 => {
+            None if self.opts.looping && self.frame_index > 0 => {
                 self.loop_offset += self.info.pts(self.frame_index);
                 self.respawn(0)?;
                 self.next_frame()
             }
-            false => {
+            None => {
                 let status = self.child.wait()?;
                 if !status.success() {
                     return Err(Error::Decode(format!("ffmpeg exited with {status}")));
@@ -147,6 +153,12 @@ impl Drop for FfmpegSource {
         let _ = self.child.wait();
     }
 }
+
+/// Frames' pixels from the reader thread; `None` at the end.
+type Frames = Receiver<Result<Option<Vec<u8>>>>;
+
+/// Frames read ahead of the caller.
+const AHEAD: usize = 3;
 
 /// Reads exactly `buf.len()` bytes. Returns `false` on a clean EOF at a frame boundary.
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
@@ -275,7 +287,7 @@ fn spawn(
     start: u64,
     alpha: Alpha,
     retime: Option<&str>,
-) -> Result<(Child, BufReader<ChildStdout>)> {
+) -> Result<(Child, Frames)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -311,7 +323,20 @@ fn spawn(
         .map_err(|e| Error::Decode(launch_error("ffmpeg", e)))?;
     let stdout = child.stdout.take().expect("piped stdout");
     let frame_bytes = info.width as usize * info.height as usize * 4;
-    Ok((child, BufReader::with_capacity(frame_bytes.max(1 << 16), stdout)))
+    let mut reader = BufReader::with_capacity(frame_bytes.clamp(1 << 16, 1 << 22), stdout);
+    let (tx, rx) = sync_channel(AHEAD);
+    std::thread::Builder::new().name("ffmpeg-frames".into()).spawn(move || {
+        loop {
+            let mut rgba = vec![0; frame_bytes];
+            let next = read_full(&mut reader, &mut rgba).map(|more| more.then_some(rgba));
+            let last = !matches!(next, Ok(Some(_)));
+            // Stops once the source has moved on (a seek), or at the end.
+            if tx.send(next).is_err() || last {
+                break;
+            }
+        }
+    })?;
+    Ok((child, rx))
 }
 
 #[cfg(test)]

@@ -157,6 +157,13 @@ struct PlayArgs {
     /// [default: Pictures/Cameo].
     #[arg(long)]
     snapshot_dir: Option<PathBuf>,
+    /// How much of the background's colour to take out of the subject's soft edges, 0 to
+    /// 1, for MatAnyone 2 (whose matte comes without the subject's colour) [default: 1].
+    #[arg(long, value_parser = unit(0.0))]
+    edge_cleanup: Option<f32>,
+    /// Make the matte's edges softer (up to 1) or crisper (down to -1) [default: 0].
+    #[arg(long, value_parser = unit(-1.0), allow_hyphen_values = true)]
+    edge_softness: Option<f32>,
     /// Start the first video at this time, in seconds or as M:SS / H:MM:SS.
     #[arg(long, value_parser = parse_time)]
     start: Option<f64>,
@@ -349,6 +356,8 @@ struct OpenOptions<'a> {
     start: f64,
     /// A matter to reuse (from the last video), instead of loading a new one.
     matter: Option<Box<dyn Matter>>,
+    /// The overlay estimates edge colours on the GPU, so the frames needn't come with them.
+    gpu_edges: bool,
 }
 
 /// Opens the video with the configured matting.
@@ -378,7 +387,8 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
     // Models specialized to one resolution get frames of exactly that size (letterboxed).
     decode.size = matter.fixed_size().or(o.size);
     Ok(match o.matte.kind {
-        MatteKind::Matanyone2 if let Some(opts) = buffer_options(o.matte) => {
+        MatteKind::Matanyone2 if let Some(mut opts) = buffer_options(o.matte) => {
+            opts.gpu_edges = o.gpu_edges;
             Box::new(buffered::Buffered::new(video, decode, matter, opts)?)
         }
         _ => {
@@ -410,6 +420,7 @@ fn buffer_options(args: &Matte) -> Option<buffered::BufferOptions> {
         cache_root,
         cache_limit: (args.cache_limit_gb > 0.0).then_some((args.cache_limit_gb * 1e9) as u64),
         max_wait: args.buffer_max.map(Duration::from_secs_f64),
+        gpu_edges: false,
     })
 }
 
@@ -557,7 +568,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         let Some(video) = items.get(failures) else {
             bail!("couldn't play any of the {} videos", items.len());
         };
-        let opts = OpenOptions { matte: &matte, width: args.width, size: None, start, matter: None };
+        let opts = OpenOptions { matte: &matte, width: args.width, size: None, start, matter: None, gpu_edges: true };
         match open(video, opts) {
             Ok(p) => break (failures, p),
             Err(e) if items.len() > 1 => {
@@ -626,6 +637,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
                         size: Some(size),
                         start,
                         matter: matter.take(),
+                        gpu_edges: true,
                     };
                     open(video, opts)
                 }
@@ -694,6 +706,10 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             }),
         },
         nobody_sign: settings.nobody_sign,
+        edges: cameo_overlay::EdgeOptions {
+            cleanup: args.edge_cleanup.unwrap_or(settings.edge_cleanup).clamp(0.0, 1.0),
+            softness: args.edge_softness.unwrap_or(settings.edge_softness).clamp(-1.0, 1.0),
+        },
         snapshot_dir: Some(
             args.snapshot_dir.clone().or(settings.snapshot_dir.clone()).unwrap_or_else(settings::default_snapshot_dir),
         ),
@@ -750,6 +766,14 @@ fn save_session(s: &Session) {
 }
 
 /// Waits until `provider` has frame `index` (for offline use of a buffered matte).
+/// A parser for a number from `min` to 1.
+fn unit(min: f32) -> impl Fn(&str) -> Result<f32, String> + Clone {
+    move |s| match s.trim().parse::<f32>() {
+        Ok(v) if (min..=1.0).contains(&v) => Ok(v),
+        _ => Err(format!("expected a number from {min} to 1")),
+    }
+}
+
 fn wait_ready(provider: &mut dyn Provider, index: u64) -> anyhow::Result<()> {
     while let Readiness::Buffering(_) = provider.readiness(index, false)? {
         std::thread::sleep(Duration::from_millis(20));
@@ -758,12 +782,13 @@ fn wait_ready(provider: &mut dyn Provider, index: u64) -> anyhow::Result<()> {
 }
 
 impl Input {
-    fn open(&self, matte: &Matte) -> anyhow::Result<Box<dyn Provider>> {
+    /// With `gpu_edges`, edge colours are left to the overlay, as when playing.
+    fn open(&self, matte: &Matte, gpu_edges: bool) -> anyhow::Result<Box<dyn Provider>> {
         // Not RVM instead, as playback does: that wouldn't be what was asked for.
         if matte.kind == MatteKind::Matanyone2 && buffer_options(matte).is_none() {
             bail!("MatAnyone 2 isn't set up: run `cameo setup-matanyone2` (or give --ma2-python)");
         }
-        open(&self.video, OpenOptions { matte, width: self.width, size: None, start: 0.0, matter: None })
+        open(&self.video, OpenOptions { matte, width: self.width, size: None, start: 0.0, matter: None, gpu_edges })
     }
 }
 
@@ -814,7 +839,8 @@ fn bench(args: BenchArgs) -> anyhow::Result<()> {
 
 /// Throughput of the buffered matte: mattes `--frames` frames from the start into the cache.
 fn bench_buffered(args: BenchArgs, matte: &Matte) -> anyhow::Result<()> {
-    let mut provider = args.input.open(matte)?;
+    // As when playing: the overlay does the edge colours.
+    let mut provider = args.input.open(matte, true)?;
     let info = provider.info();
     let n = info.frames.map_or(args.frames, |t| t.min(args.frames));
     let start = Instant::now();
@@ -823,17 +849,39 @@ fn bench_buffered(args: BenchArgs, matte: &Matte) -> anyhow::Result<()> {
     wait_ready(provider.as_mut(), n.saturating_sub(1))?;
     let all = start.elapsed();
     println!("{}x{} source @ {:.2} fps, matte=matanyone2, {n} frames", info.width, info.height, info.fps);
-    println!("start-up and first frame: {:.1} s", first.as_secs_f64());
-    let fps = (n.saturating_sub(1)) as f64 / (all - first).as_secs_f64().max(1e-9);
+    if all < Duration::from_secs(2) && (all - first) * 100 < Duration::from_secs(n.max(1)) {
+        // Faster than any model: it was all in the cache already.
+        println!("matting: already matted (in the cache); use another --cache-dir to time it");
+    } else {
+        println!("start-up and first frame: {:.1} s", first.as_secs_f64());
+        let fps = (n.saturating_sub(1)) as f64 / (all - first).as_secs_f64().max(1e-9);
+        println!(
+            "matting: {fps:.1} fps ({})",
+            if fps >= info.fps { "real-time" } else { "slower than real-time: playback buffers" }
+        );
+    }
+    // Then what playing those frames back costs, as fast as it goes.
+    provider.seek(0)?;
+    let t = Instant::now();
+    let mut played = 0u64;
+    while played < n {
+        let Some(_) = provider.next()? else { break };
+        played += 1;
+    }
+    let per = t.elapsed().as_secs_f64() * 1000.0 / played.max(1) as f64;
+    if let Some(report) = provider.timing_report() {
+        println!("{report}");
+    }
     println!(
-        "matting: {fps:.1} fps ({})",
-        if fps >= info.fps { "real-time" } else { "slower than real-time: playback buffers" }
+        "playback: {:.0} fps at most ({})",
+        1000.0 / per,
+        if 1000.0 / per >= info.fps { "keeps up" } else { "too slow: frames are dropped" }
     );
     Ok(())
 }
 
 fn render(args: RenderArgs) -> anyhow::Result<()> {
-    let mut provider = args.input.open(&args.input.matte.resolve(&Settings::load()))?;
+    let mut provider = args.input.open(&args.input.matte.resolve(&Settings::load()), false)?;
     let info = provider.info();
     let output = args.output.clone().unwrap_or_else(|| default_render_output(&args.input.video, "webm"));
     let mut sink = export::Sink::create(&output, info, &args.input.video)?;
