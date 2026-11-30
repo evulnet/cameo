@@ -227,10 +227,15 @@ impl Launcher {
                             if ui.small_button("🗙").on_hover_text("Remove").clicked() {
                                 action = Some((i, None));
                             }
-                            if ui.add_enabled(i + 1 < list.len(), egui::Button::new("⏷").small()).clicked() {
+                            if ui
+                                .add_enabled(i + 1 < list.len(), egui::Button::new("⏷").small())
+                                .on_hover_text("Move down")
+                                .clicked()
+                            {
                                 action = Some((i, Some(i + 1)));
                             }
-                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).clicked() {
+                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).on_hover_text("Move up").clicked()
+                            {
                                 action = Some((i, Some(i - 1)));
                             }
                         });
