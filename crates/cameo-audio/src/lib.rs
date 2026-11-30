@@ -318,9 +318,12 @@ fn spawn(shared: &Shared, start: f64, rate: u32, channels: u16) -> anyhow::Resul
         &rate.to_string(),
         "-",
     ]);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cameo_core::no_console(&mut cmd);
-    cmd.spawn().context("running ffmpeg for the sound")
+    let mut child = cmd.spawn().context("running ffmpeg for the sound")?;
+    // It's stopped part way on every seek, which it complains about: only for --debug.
+    cameo_core::Stderr::capture(&mut child, "ffmpeg (sound)");
+    Ok(child)
 }
 
 #[cfg(test)]

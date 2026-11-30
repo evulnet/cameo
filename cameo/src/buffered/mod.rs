@@ -621,14 +621,59 @@ struct Running {
 
 /// A rough mask of the subject in `frame` (0 or 255 per pixel), from a few passes of a
 /// live matter (so RVM's recurrent state settles on this frame).
+/// A model made for one size gets the frame scaled to it, and the mask scaled back.
 fn seed_mask(seed: &mut dyn Matter, frame: &Frame) -> anyhow::Result<Vec<u8>> {
     seed.reset();
-    let mut f = frame.clone();
-    for _ in 0..6 {
-        f = frame.clone();
-        seed.process(&mut f)?;
+    let mut input = frame.clone();
+    input.gpu = None;
+    let mut f = input.clone();
+    for i in 0..6 {
+        // Only known once it's loaded (for the first frame).
+        if let Some((w, h)) = seed.fixed_size()
+            && (w, h) != (input.width, input.height)
+        {
+            input = scaled(frame, w, h);
+        }
+        f = input.clone();
+        if let Err(e) = seed.process(&mut f) {
+            // A model of a fixed size, loaded by this first call, says so: try again scaled.
+            if i == 0 && seed.fixed_size().is_some_and(|s| s != (input.width, input.height)) {
+                continue;
+            }
+            return Err(e.into());
+        }
     }
-    Ok(f.rgba.as_chunks::<4>().0.iter().map(|p| if p[3] > 128 { 255 } else { 0 }).collect())
+    let mask: Vec<u8> = f.rgba.as_chunks::<4>().0.iter().map(|p| if p[3] > 128 { 255 } else { 0 }).collect();
+    if (f.width, f.height) == (frame.width, frame.height) {
+        return Ok(mask);
+    }
+    Ok(scale_plane(&mask, f.width, f.height, frame.width, frame.height))
+}
+
+/// `frame` resized to `w` x `h` (nearest pixel: it's only for a rough mask).
+fn scaled(frame: &Frame, w: u32, h: u32) -> Frame {
+    let mut out = Frame::new(w, h, frame.pts);
+    for y in 0..h as usize {
+        let sy = y * frame.height as usize / h as usize;
+        for x in 0..w as usize {
+            let sx = x * frame.width as usize / w as usize;
+            let from = (sy * frame.width as usize + sx) * 4;
+            out.rgba[(y * w as usize + x) * 4..][..4].copy_from_slice(&frame.rgba[from..from + 4]);
+        }
+    }
+    out
+}
+
+/// A one-byte-per-pixel plane resized from `w` x `h` to `to_w` x `to_h` (nearest pixel).
+fn scale_plane(plane: &[u8], w: u32, h: u32, to_w: u32, to_h: u32) -> Vec<u8> {
+    let mut out = vec![0; to_w as usize * to_h as usize];
+    for y in 0..to_h as usize {
+        let sy = y * h as usize / to_h as usize;
+        for x in 0..to_w as usize {
+            out[y * to_w as usize + x] = plane[sy * w as usize + x * w as usize / to_w as usize];
+        }
+    }
+    out
 }
 
 /// Identifies a video and the settings its matte depends on, so the cache is reused only
@@ -684,6 +729,42 @@ pub fn default_cache_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Like RVM loaded lazily with a model for one size: that's known only after the
+    /// first call, which fails on another size. Marks the left half as the subject.
+    struct FixedSize {
+        loaded: bool,
+    }
+
+    impl Matter for FixedSize {
+        fn name(&self) -> &str {
+            "fixed"
+        }
+
+        fn process(&mut self, frame: &mut Frame) -> cameo_core::Result<()> {
+            let first = !std::mem::replace(&mut self.loaded, true);
+            if (frame.width, frame.height) != (8, 4) {
+                assert!(first, "given the wrong size once it was known");
+                return Err(cameo_core::Error::Matte("only 8x4".into()));
+            }
+            for (i, px) in frame.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[3] = if i % 8 < 4 { 255 } else { 0 };
+            }
+            Ok(())
+        }
+
+        fn fixed_size(&self) -> Option<(u32, u32)> {
+            self.loaded.then_some((8, 4))
+        }
+    }
+
+    #[test]
+    fn seeds_with_a_model_of_another_size() {
+        let frame = Frame::new(32, 8, Duration::ZERO);
+        let mask = seed_mask(&mut FixedSize { loaded: false }, &frame).unwrap();
+        assert_eq!(mask.len(), 32 * 8);
+        assert!(mask.chunks(32).all(|row| row[..16].iter().all(|&a| a == 255) && row[16..].iter().all(|&a| a == 0)));
+    }
     use std::process::Command;
 
     fn python() -> Option<&'static str> {

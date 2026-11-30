@@ -7,3 +7,4 @@ repository.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+log.workspace = true

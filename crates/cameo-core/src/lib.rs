@@ -198,6 +198,48 @@ pub fn no_console(cmd: &mut std::process::Command) -> &mut std::process::Command
     cmd
 }
 
+/// A helper process's stderr, kept out of the way: each line is logged at debug level
+/// (`--debug` shows them), and the last few are kept to explain a failure. ffmpeg
+/// complains loudly when it's stopped part way, as it is on every seek.
+#[derive(Clone, Default)]
+pub struct Stderr(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>);
+
+impl Stderr {
+    const KEEP: usize = 8;
+
+    /// Takes over `child`'s stderr (which must be piped), naming its lines `name`.
+    pub fn capture(child: &mut std::process::Child, name: &'static str) -> Self {
+        let kept = Self::default();
+        let Some(stderr) = child.stderr.take() else { return kept };
+        let lines = kept.0.clone();
+        let _ = std::thread::Builder::new().name(format!("{name}-stderr")).spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                log::debug!(target: "cameo::stderr", "{name}: {line}");
+                let mut lines = lines.lock().unwrap();
+                if lines.len() == Self::KEEP {
+                    lines.pop_front();
+                }
+                lines.push_back(line);
+            }
+        });
+        kept
+    }
+
+    /// The last lines, joined; empty if there were none.
+    pub fn tail(&self) -> String {
+        self.0.lock().unwrap().iter().map(|l| l.trim()).collect::<Vec<_>>().join(" / ")
+    }
+
+    /// `message`, with the last lines if there are any.
+    pub fn explain(&self, message: impl std::fmt::Display) -> String {
+        match self.tail() {
+            t if t.is_empty() => message.to_string(),
+            t => format!("{message}: {t}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use cameo_core::{FrameSource, Matter, StreamInfo};
+use cameo_core::{Frame, FrameSource, Matter, StreamInfo};
 use cameo_decode::{DecodeOptions, FfmpegSource};
 use cameo_overlay::{OnScreen, Overlay, OverlayOptions, Stand};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -34,6 +34,10 @@ use settings::{Settings, find_resource};
     after_help = "With no arguments, opens the launcher. `cameo VIDEO...` is short for `cameo play VIDEO...`."
 )]
 struct Cli {
+    /// Log in detail, including ffmpeg's own messages (for bug reports). Also the
+    /// launcher's "Log in detail" setting.
+    #[arg(long, global = true)]
+    debug: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -348,6 +352,43 @@ fn parse_hex_rgb(s: &str) -> anyhow::Result<[u8; 3]> {
     Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
+/// The matter for `matte`, loaded when it's first needed.
+struct LazyMatter {
+    matte: Matte,
+    loaded: Option<Box<dyn Matter>>,
+}
+
+impl LazyMatter {
+    fn new(matte: Matte) -> Self {
+        Self { matte, loaded: None }
+    }
+}
+
+impl Matter for LazyMatter {
+    fn name(&self) -> &str {
+        self.loaded.as_ref().map_or("rvm", |m| m.name())
+    }
+
+    fn process(&mut self, frame: &mut Frame) -> cameo_core::Result<()> {
+        if self.loaded.is_none() {
+            let m = build_matter(&self.matte).map_err(|e| cameo_core::Error::Matte(format!("{e:#}")))?;
+            self.loaded = Some(m);
+        }
+        self.loaded.as_mut().expect("just loaded").process(frame)
+    }
+
+    fn reset(&mut self) {
+        if let Some(m) = &mut self.loaded {
+            m.reset();
+        }
+    }
+
+    /// Unknown until loaded.
+    fn fixed_size(&self) -> Option<(u32, u32)> {
+        self.loaded.as_ref().and_then(|m| m.fixed_size())
+    }
+}
+
 /// The matter for live matting, or for `matanyone2` the one that seeds each run.
 fn build_matter(args: &Matte) -> anyhow::Result<Box<dyn Matter>> {
     Ok(match args.kind {
@@ -403,14 +444,13 @@ struct OpenOptions<'a> {
 /// Opens the video with the configured matting.
 fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
     let mut decode = DecodeOptions { width: o.width, size: o.size, ..Default::default() };
-    let probe = FfmpegSource::open(video, decode.clone()).with_context(|| format!("opening {}", video.display()))?;
-    let info = probe.info();
+    let probe = cameo_decode::probe_video(video, &decode).with_context(|| format!("opening {}", video.display()))?;
+    let info = probe.info;
     decode.start_frame = (o.start * info.fps).round() as u64;
     if let Some(n) = info.frames {
         decode.start_frame = decode.start_frame.min(n.saturating_sub(1));
     }
-    let own_alpha = probe.has_alpha();
-    drop(probe);
+    let own_alpha = probe.has_alpha;
     // When playing (the overlay does the edges), looping back to the start shouldn't stall.
     decode.loop_ahead = o.gpu_edges;
     // A video with its own transparency (one Cameo saved, say) needs no matting.
@@ -418,6 +458,18 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
         log::info!("{} has its own transparency: playing it as it is, without matting", video.display());
         let source = FfmpegSource::open(video, decode)?;
         return Ok(Box::new(player::Live::passthrough(source, o.matter)));
+    }
+    if o.matte.kind == MatteKind::Matanyone2
+        && let Some(mut opts) = buffer_options(o.matte)
+    {
+        opts.gpu_edges = o.gpu_edges;
+        // RVM only finds the subject where a run of matting starts (at any size: see
+        // `seed_mask`), so it's loaded then, not at all for a video matted already.
+        let seed: Box<dyn Matter> = match o.matter {
+            Some(m) => m,
+            None => Box::new(LazyMatter::new(o.matte.clone())),
+        };
+        return Ok(Box::new(buffered::Buffered::new(video, decode, seed, opts)?));
     }
     let matter = match o.matter {
         Some(mut m) => {
@@ -428,22 +480,12 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
     };
     // Models specialized to one resolution get frames of exactly that size (letterboxed).
     decode.size = matter.fixed_size().or(o.size);
-    Ok(match o.matte.kind {
-        MatteKind::Matanyone2 if let Some(mut opts) = buffer_options(o.matte) => {
-            opts.gpu_edges = o.gpu_edges;
-            Box::new(buffered::Buffered::new(video, decode, matter, opts)?)
-        }
-        _ => {
-            if o.matte.kind == MatteKind::Matanyone2 {
-                // RVM still plays it, without the wait: better than nothing on screen.
-                log::warn!(
-                    "MatAnyone 2 isn't set up (run `cameo setup-matanyone2`, or Set up in the launcher); using RVM"
-                );
-            }
-            let source = FfmpegSource::open(video, decode)?;
-            Box::new(player::Live::new(source, matter))
-        }
-    })
+    if o.matte.kind == MatteKind::Matanyone2 {
+        // RVM still plays it, without the wait: better than nothing on screen.
+        log::warn!("MatAnyone 2 isn't set up (run `cameo setup-matanyone2`, or Set up in the launcher); using RVM");
+    }
+    let source = FfmpegSource::open(video, decode)?;
+    Ok(Box::new(player::Live::new(source, matter)))
 }
 
 /// How to run MatAnyone 2; `None` if it isn't set up.
@@ -469,7 +511,9 @@ fn buffer_options(args: &Matte) -> Option<buffered::BufferOptions> {
 /// Runs cameo with the command line `args` (without the program name). `gui` is set for
 /// `cameow`, which has no console: it logs to a file and shows errors in a dialog.
 pub fn main(args: Vec<OsString>, gui: bool) -> std::process::ExitCode {
-    init_logging(gui);
+    // Read before parsing, so parsing itself can log.
+    let debug = args.iter().any(|a| a == "--debug") || settings::Settings::load().debug_log;
+    init_logging(gui, debug);
     #[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
     add_gpu_runtime_to_path();
     add_ffmpeg_to_path();
@@ -520,8 +564,10 @@ fn run(command: Command) -> anyhow::Result<()> {
     }
 }
 
-fn init_logging(gui: bool) {
-    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+fn init_logging(gui: bool, debug: bool) {
+    // Detail from cameo itself (and the helpers' messages), not from its libraries.
+    let default = if debug { "info,cameo=debug" } else { "info" };
+    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default));
     if gui {
         // No console: append to a log file instead.
         let path = settings::config_dir().join("cameo.log");

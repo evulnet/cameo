@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
-use cameo_core::{Error, Frame, FrameSource, Result, StreamInfo, Yuv, YuvColour, YuvMatrix};
+use cameo_core::{Error, Frame, FrameSource, Result, Stderr, StreamInfo, Yuv, YuvColour, YuvMatrix};
 
 #[derive(Debug, Clone, Default)]
 pub struct DecodeOptions {
@@ -39,6 +39,8 @@ pub struct FfmpegSource {
     opts: DecodeOptions,
     info: StreamInfo,
     child: Child,
+    /// Its messages, to explain it failing.
+    stderr: Stderr,
     /// Frames from ffmpeg, read a few ahead on a thread of their own, so decoding goes on
     /// while the caller works on the last one. `None` at the end.
     frames: Frames,
@@ -54,7 +56,7 @@ pub struct FfmpegSource {
     /// How the frames' YUV maps to RGB, when they come as YUV.
     yuv: Option<YuvColour>,
     /// With `loop_ahead`, ffmpeg already started from the first frame, near the end.
-    standby: Option<(Child, Frames)>,
+    standby: Option<Decoding>,
 }
 
 /// Whether a video has its own alpha channel, and the decoder that keeps it.
@@ -66,21 +68,40 @@ struct Alpha {
     decoder: Option<&'static str>,
 }
 
+/// What a video is, as [`FfmpegSource::open`] with these options would give it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoInfo {
+    pub info: StreamInfo,
+    /// It has its own transparency.
+    pub has_alpha: bool,
+}
+
+/// Looks at a video (with ffprobe) without starting to decode it.
+pub fn probe_video(path: impl AsRef<Path>, opts: &DecodeOptions) -> Result<VideoInfo> {
+    let (probed, alpha, _, _) = probe(path.as_ref(), opts)?;
+    Ok(VideoInfo { info: sized(probed, opts), has_alpha: alpha.has })
+}
+
+/// The frames' size with `opts`.
+fn sized(probed: StreamInfo, opts: &DecodeOptions) -> StreamInfo {
+    match (opts.size, opts.width) {
+        (Some((width, height)), _) => StreamInfo { width, height, ..probed },
+        (None, Some(w)) => {
+            let h = ((probed.height as f64 * w as f64 / probed.width as f64) / 2.0).round() as u32 * 2;
+            StreamInfo { width: w, height: h.max(2), ..probed }
+        }
+        (None, None) => probed,
+    }
+}
+
 impl FfmpegSource {
     pub fn open(path: impl AsRef<Path>, opts: DecodeOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let (probed, alpha, retime, colour) = probe(&path, &opts)?;
         let yuv = (opts.yuv && !alpha.has).then_some(colour);
-        let info = match (opts.size, opts.width) {
-            (Some((width, height)), _) => StreamInfo { width, height, ..probed },
-            (None, Some(w)) => {
-                let h = ((probed.height as f64 * w as f64 / probed.width as f64) / 2.0).round() as u32 * 2;
-                StreamInfo { width: w, height: h.max(2), ..probed }
-            }
-            (None, None) => probed,
-        };
+        let info = sized(probed, &opts);
         let start = opts.start_frame;
-        let (child, frames) = spawn(&path, &opts, &info, start, alpha, retime.as_deref(), yuv)?;
+        let (child, frames, stderr) = spawn(&path, &opts, &info, start, alpha, retime.as_deref(), yuv)?;
         log::debug!(
             "decoding {} as {}x{} @ {:.3} fps{}{}",
             path.display(),
@@ -95,6 +116,7 @@ impl FfmpegSource {
             opts,
             info,
             child,
+            stderr,
             frames,
             frame_index: start,
             loop_offset: Duration::ZERO,
@@ -122,10 +144,10 @@ impl FfmpegSource {
 
     fn respawn(&mut self, index: u64) -> Result<()> {
         let standby = self.standby.take();
-        let (mut child, frames) = match standby {
+        let (mut child, frames, stderr) = match standby {
             Some(ready) if index == 0 => ready,
             other => {
-                if let Some((mut c, _)) = other {
+                if let Some((mut c, ..)) = other {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
@@ -136,6 +158,7 @@ impl FfmpegSource {
         let _ = child.kill();
         let _ = child.wait();
         self.frames = frames;
+        self.stderr = stderr;
         self.frame_index = index;
         Ok(())
     }
@@ -186,7 +209,7 @@ impl FrameSource for FfmpegSource {
             None => {
                 let status = self.child.wait()?;
                 if !status.success() {
-                    return Err(Error::Decode(format!("ffmpeg exited with {status}")));
+                    return Err(Error::Decode(self.stderr.explain(format!("ffmpeg exited with {status}"))));
                 }
                 Ok(None)
             }
@@ -203,7 +226,7 @@ impl FrameSource for FfmpegSource {
 
 impl Drop for FfmpegSource {
     fn drop(&mut self) {
-        for child in std::iter::once(&mut self.child).chain(self.standby.as_mut().map(|(c, _)| c)) {
+        for child in std::iter::once(&mut self.child).chain(self.standby.as_mut().map(|(c, ..)| c)) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -212,6 +235,9 @@ impl Drop for FfmpegSource {
 
 /// Frames' pixels from the reader thread; `None` at the end.
 type Frames = Receiver<Result<Option<Vec<u8>>>>;
+
+/// An ffmpeg decoding, its frames and its messages.
+type Decoding = (Child, Frames, Stderr);
 
 /// Frames read ahead of the caller.
 const AHEAD: usize = 3;
@@ -363,7 +389,7 @@ fn spawn(
     alpha: Alpha,
     retime: Option<&str>,
     yuv: Option<YuvColour>,
-) -> Result<(Child, Frames)> {
+) -> Result<Decoding> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -400,9 +426,10 @@ fn spawn(
     cmd.args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]);
     let mut child = cmd
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::Decode(launch_error("ffmpeg", e)))?;
+    let stderr = Stderr::capture(&mut child, "ffmpeg");
     let stdout = child.stdout.take().expect("piped stdout");
     let frame_bytes = match yuv {
         Some(_) => Yuv::planes_len(info.width, info.height),
@@ -421,7 +448,7 @@ fn spawn(
             }
         }
     })?;
-    Ok((child, rx))
+    Ok((child, rx, stderr))
 }
 
 #[cfg(test)]

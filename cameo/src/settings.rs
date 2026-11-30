@@ -38,6 +38,8 @@ pub struct Settings {
     pub click_through: bool,
     /// While nobody's in the picture, show a warning sign so it's clear the video is playing.
     pub nobody_sign: bool,
+    /// Log in detail (as `--debug` does), for bug reports.
+    pub debug_log: bool,
     /// Where S saves screengrabs of the subject; the Pictures folder's Cameo folder if unset.
     pub snapshot_dir: Option<PathBuf>,
     /// How much of the background's colour is taken out of soft edges, 0..1 (MatAnyone 2).
@@ -80,6 +82,7 @@ impl Default for Settings {
             hotkey: "ctrl+alt+C".into(),
             click_through: true,
             nobody_sign: true,
+            debug_log: false,
             snapshot_dir: None,
             edge_cleanup: 1.0,
             edge_softness: 0.0,

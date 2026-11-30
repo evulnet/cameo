@@ -397,6 +397,11 @@ impl Launcher {
                 .on_hover_text("While nobody's in the picture (before they come on, say), show a warning sign where they'd be, so you can tell the video is playing.");
             ui.end_row();
 
+            ui.label("Log");
+            ui.checkbox(&mut s.debug_log, "In detail, for bug reports")
+                .on_hover_text("Logs much more to cameo.log (next to the settings), including ffmpeg's own messages. The same as --debug.");
+            ui.end_row();
+
             ui.label("Screengrabs").on_hover_text("Press S on the overlay to save the subject as a PNG with transparency");
             let default = settings::default_snapshot_dir().display().to_string();
             path_field(ui, &mut s.snapshot_dir, &default, true);

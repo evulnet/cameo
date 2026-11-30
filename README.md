@@ -58,7 +58,8 @@ On Windows, `cameo install` adds **Play with Cameo** to the right-click menu of 
 folders, and Cameo to the Start menu (for the current user; `cameo uninstall` removes
 them, and the launcher has a button for both). On Windows 11 the entries are under **Show
 more options**. They run `cameow.exe`, which is Cameo without a console window: it logs to
-`cameo.log` next to the settings, and shows errors in a dialog.
+`cameo.log` next to the settings, and shows errors in a dialog. For a bug report, turn on
+the launcher's detailed log (or pass `--debug`): it adds what Cameo and ffmpeg were doing.
 
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
 at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
