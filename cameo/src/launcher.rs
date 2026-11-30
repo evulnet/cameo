@@ -44,6 +44,25 @@ struct Launcher {
     setup: Option<Setup>,
     /// The matte cache's size and how many videos it's for, as of the last look.
     cache_usage: (u64, usize),
+    /// Saving a transparent video, while it runs.
+    render: Option<Render>,
+    /// The last video saved, to show in its folder.
+    saved_video: Option<PathBuf>,
+}
+
+/// A running `cameo render`.
+struct Render {
+    child: Child,
+    output: PathBuf,
+    /// Frames written, and how many there are (0 if not known).
+    progress: Arc<Mutex<(u64, u64)>>,
+    /// What it logged, for when it fails.
+    lines: Arc<Mutex<Vec<String>>>,
+    cancelled: bool,
+}
+
+fn render_log() -> PathBuf {
+    settings::config_dir().join("save-transparent.log")
 }
 
 /// A running `setup-matanyone2`, and what it has printed.
@@ -77,6 +96,8 @@ impl Launcher {
             selected: None,
             setup: None,
             cache_usage,
+            render: None,
+            saved_video: None,
         }
     }
 
@@ -340,6 +361,131 @@ impl Launcher {
         self.setup = Some(Setup { child, lines, started: Instant::now() });
     }
 
+    /// The video "Save transparent" saves: the selected one, or the only one.
+    fn video_to_save(&self) -> Option<PathBuf> {
+        let list = &self.settings.playlist;
+        let pick = match self.selected {
+            Some(i) => list.get(i),
+            None if list.len() == 1 => list.first(),
+            None => None,
+        };
+        pick.filter(|p| p.is_file()).cloned()
+    }
+
+    /// Asks where to save `video` with its background removed, and starts on it.
+    fn start_render(&mut self, video: &Path) {
+        let stem = video.file_stem().unwrap_or_default().to_string_lossy();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save with a transparent background")
+            .set_file_name(format!("{stem} (transparent).webm"))
+            .add_filter("WebM: small, plays in browsers and OBS", &["webm"])
+            .add_filter("MOV (ProRes 4444): large, for video editors", &["mov"]);
+        if let Some(dir) = video.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut output) = dialog.save_file() else { return };
+        if !output.extension().is_some_and(|e| e.eq_ignore_ascii_case("webm") || e.eq_ignore_ascii_case("mov")) {
+            output.set_extension("webm");
+        }
+        // It matters with the settings shown here.
+        self.save();
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.message = Some((format!("Couldn't find cameo: {e}"), true));
+                return;
+            }
+        };
+        let mut command = Command::new(exe);
+        command.arg("render").arg(video).arg("-o").arg(&output).arg("--progress");
+        // Log to the pipe, to show what went wrong, rather than to cameo.log and a dialog.
+        command.env_remove("CAMEO_GUI").env("RUST_LOG", "info");
+        cameo_core::no_console(&mut command);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.message = Some((format!("Couldn't start saving: {e}"), true));
+                return;
+            }
+        };
+        let progress = Arc::new(Mutex::new((0, 0)));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let p = progress.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let mut words = line.strip_prefix("progress ").unwrap_or_default().split(' ');
+                if let (Some(Ok(n)), Some(Ok(total))) = (words.next().map(str::parse), words.next().map(str::parse)) {
+                    *p.lock().unwrap() = (n, total);
+                }
+            }
+        });
+        let l = lines.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                l.lock().unwrap().push(line);
+            }
+        });
+        self.message = None;
+        self.saved_video = None;
+        self.render = Some(Render { child, output, progress, lines, cancelled: false });
+    }
+
+    /// Notices when saving ends.
+    fn poll_render(&mut self) {
+        let Some(render) = &mut self.render else { return };
+        let status = match render.child.try_wait() {
+            Ok(None) => return,
+            Ok(Some(status)) => Some(status),
+            Err(_) => None,
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let lines = render.lines.lock().unwrap().join("\n");
+        let _ = std::fs::write(render_log(), &lines);
+        let name = render.output.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if render.cancelled || !status.is_some_and(|s| s.success()) {
+            remove_output(&render.output);
+        }
+        self.message = if render.cancelled {
+            None
+        } else if status.is_some_and(|s| s.success()) {
+            self.saved_video = Some(render.output.clone());
+            Some((format!("Saved {name}."), false))
+        } else {
+            // Its last error line says what went wrong.
+            let why = lines.lines().rev().find(|l| l.contains("ERROR") || l.starts_with("Error")).unwrap_or("");
+            let why = why.split_once("] ").map_or(why, |(_, w)| w);
+            Some((format!("Saving failed: {why} (see {})", render_log().display()), true))
+        };
+        self.render = None;
+    }
+
+    /// Saving's progress, with Cancel; or the button to show what was saved.
+    fn render_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(render) = &mut self.render {
+            ui.horizontal(|ui| {
+                let (n, total) = *render.progress.lock().unwrap();
+                let name = render.output.file_name().unwrap_or_default().to_string_lossy();
+                let bar = if total > 0 {
+                    let f = (n as f32 / total as f32).min(1.0);
+                    egui::ProgressBar::new(f).text(format!("Saving {name}… {:.0}%", f * 100.0))
+                } else {
+                    egui::ProgressBar::new(0.0).text(format!("Saving {name}… {n} frames")).animate(true)
+                };
+                ui.add(bar.desired_width(ui.available_width() - 70.0));
+                if ui.button("Cancel").clicked() {
+                    render.cancelled = true;
+                    kill_tree(&mut render.child);
+                }
+            });
+        } else if let Some(path) = self.saved_video.clone()
+            && ui.button("Show in folder").clicked()
+        {
+            show_in_folder(&path);
+        }
+    }
+
     /// Notices when the setup ends.
     fn poll_setup(&mut self) {
         let Some(setup) = &mut self.setup else { return };
@@ -543,6 +689,16 @@ impl Launcher {
                     self.play();
                 }
             }
+            let video = self.video_to_save();
+            let save = ui
+                .add_enabled(video.is_some() && self.render.is_none(), egui::Button::new("Save transparent…").min_size([0.0, 34.0].into()))
+                .on_hover_text("Save the selected video with its background removed, as a video with transparency (WebM or MOV), with its sound")
+                .on_disabled_hover_text(if self.render.is_some() { "Already saving one" } else { "Select a video in the list first" });
+            if save.clicked()
+                && let Some(video) = video
+            {
+                self.start_render(&video);
+            }
             if cfg!(windows) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, tip) = if self.installed {
@@ -562,6 +718,7 @@ impl Launcher {
                 });
             }
         });
+        self.render_ui(ui);
         if let Some((text, error)) = &self.message {
             let color = if *error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
             ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
@@ -586,6 +743,35 @@ fn gigabytes(bytes: u64) -> String {
         b if b >= 1_000_000_000 => format!("{:.1} GB", b as f64 / 1e9),
         b => format!("{:.0} MB", b as f64 / 1e6),
     }
+}
+
+/// Deletes a half-written output: a file, or a folder of PNG frames.
+fn remove_output(path: &Path) {
+    let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+}
+
+/// Opens the folder `path` is in, with it selected where that's possible.
+fn show_in_folder(path: &Path) {
+    let mut command = if cfg!(windows) {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut c = Command::new("explorer");
+        #[cfg(windows)]
+        {
+            // Explorer wants the quotes around the path only, not the whole argument.
+            use std::os::windows::process::CommandExt;
+            c.raw_arg(format!("/select,\"{}\"", path.display()));
+        }
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(Path::new(".")));
+        c
+    };
+    let _ = command.spawn();
 }
 
 /// Stops `child` and what it started (the setup script's downloads).
@@ -636,6 +822,7 @@ impl eframe::App for Launcher {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_child();
         self.poll_setup();
+        self.poll_render();
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
@@ -668,7 +855,7 @@ impl eframe::App for Launcher {
         });
 
         self.save();
-        if self.child.is_some() || self.setup.is_some() {
+        if self.child.is_some() || self.setup.is_some() || self.render.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -678,6 +865,11 @@ impl eframe::App for Launcher {
         // Stopped part way, it carries on from there next time.
         if let Some(mut setup) = self.setup.take() {
             kill_tree(&mut setup.child);
+        }
+        if let Some(mut render) = self.render.take() {
+            kill_tree(&mut render.child);
+            let _ = render.child.wait();
+            remove_output(&render.output);
         }
     }
 }

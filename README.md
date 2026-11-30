@@ -12,8 +12,11 @@ renders the result with `wgpu`. Ways to use it:
   goes, with pause, seeking, volume and playlists.
 - **Launcher** (`cameo` with no arguments): a window to make a playlist, change the
   settings and press play.
-- **Offline** (`cameo render`): matte the whole video once and write a file with an
-  alpha channel. Play that back later with `--matte none`, at no inference cost.
+- **Save transparent** (`cameo render`, or **Save transparent…** in the launcher): matte
+  the whole video and save it with its background removed, as a video with an alpha
+  channel and the original sound: WebM (VP9, small; browsers, OBS) or MOV (ProRes 4444,
+  large; video editors). The sound is copied as it is when the format takes it. Play
+  the result with `--matte none`, at no inference cost.
 
 > Status: early prototype. The pipeline works end to end. The transparent window
 > still needs testing on each platform (see [Platform notes](#platform-notes)).
@@ -89,6 +92,7 @@ On Linux the overlay can't see where the mouse is while clicks pass through, so 
 cargo run --release -- bench my-video.mp4 --width 1280
 
 # Offline: matte once, then replay the result for free
+cargo run --release -- render my-video.mp4                    # "my-video (transparent).webm"
 cargo run --release -- render my-video.mp4 -o subject.mov     # ProRes 4444 with alpha
 cargo run --release -- play subject.mov --matte none --loop
 

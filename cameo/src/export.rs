@@ -1,4 +1,6 @@
-//! Writes RGBA frames to a file with an alpha channel by piping them into ffmpeg.
+//! Writes RGBA frames to a file with an alpha channel by piping them into ffmpeg, with
+//! the source's sound: copied as it is where the container takes its codec, else
+//! re-encoded.
 
 use std::io::Write;
 use std::path::Path;
@@ -13,13 +15,17 @@ pub struct Sink {
 }
 
 impl Sink {
-    pub fn create(path: &Path, info: StreamInfo) -> anyhow::Result<Self> {
-        let codec: &[&str] = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+    /// Writes to `path`, with the sound from `source` (if it has any).
+    pub fn create(path: &Path, info: StreamInfo, source: &Path) -> anyhow::Result<Self> {
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let codec: &[&str] = match ext.as_deref() {
             Some("mov") => &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"],
             Some("webm") => &["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "30", "-row-mt", "1"],
             None => &[],
             Some(other) => bail!("unsupported output type .{other}; use .mov, .webm, or a directory"),
         };
+        // PNG frames have nowhere to put sound.
+        let audio = ext.as_deref().and_then(|ext| audio_codec(source).map(|c| audio_args(ext, &c)));
         let target = if codec.is_empty() {
             std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
             path.join("%06d.png")
@@ -30,7 +36,11 @@ impl Sink {
         cameo_core::no_console(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
         cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", info.width, info.height)]);
-        cmd.args(["-r", &format!("{}", info.fps), "-i", "-"]).args(codec).arg(&target);
+        cmd.args(["-r", &format!("{}", info.fps), "-i", "-"]);
+        if audio.is_some() {
+            cmd.arg("-i").arg(source).args(["-map", "0:v", "-map", "1:a:0", "-shortest"]);
+        }
+        cmd.args(codec).args(audio.unwrap_or_default()).arg(&target);
         let mut child = cmd.stdin(Stdio::piped()).spawn().context("failed to run ffmpeg (is it installed?)")?;
         let stdin = child.stdin.take();
         Ok(Self { child, stdin })
@@ -48,5 +58,42 @@ impl Sink {
             bail!("ffmpeg exited with {status}");
         }
         Ok(())
+    }
+}
+
+/// The codec of `source`'s first audio stream; `None` if it has none.
+fn audio_codec(source: &Path) -> Option<String> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]);
+    let out = cameo_core::no_console(cmd.arg(source)).output().ok()?;
+    let codec = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !codec.is_empty()).then_some(codec)
+}
+
+/// How to write audio in `codec` into a file of type `ext` (mov or webm): a copy if it
+/// takes that codec, else Opus (WebM) or AAC (MOV).
+fn audio_args(ext: &str, codec: &str) -> Vec<&'static str> {
+    let copy = match ext {
+        "webm" => matches!(codec, "opus" | "vorbis"),
+        _ => matches!(codec, "aac" | "alac" | "mp3" | "ac3" | "eac3" | "flac") || codec.starts_with("pcm_"),
+    };
+    match (copy, ext) {
+        (true, _) => vec!["-c:a", "copy"],
+        (false, "webm") => vec!["-c:a", "libopus", "-b:a", "160k"],
+        (false, _) => vec!["-c:a", "aac", "-b:a", "256k"],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_audio_the_container_takes() {
+        assert_eq!(audio_args("webm", "opus"), ["-c:a", "copy"]);
+        assert_eq!(audio_args("webm", "aac")[1], "libopus");
+        assert_eq!(audio_args("mov", "aac"), ["-c:a", "copy"]);
+        assert_eq!(audio_args("mov", "pcm_s16le"), ["-c:a", "copy"]);
+        assert_eq!(audio_args("mov", "opus")[1], "aac");
     }
 }

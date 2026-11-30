@@ -60,7 +60,8 @@ enum Command {
     },
     /// Decode and matte as fast as possible, and report throughput. No window.
     Bench(BenchArgs),
-    /// Matte a whole video offline and write a video with an alpha channel.
+    /// Save a video with its background removed: matte it all and write a video with an
+    /// alpha channel (transparency), and the sound.
     Render(RenderArgs),
 }
 
@@ -190,9 +191,20 @@ struct BenchArgs {
 struct RenderArgs {
     #[command(flatten)]
     input: Input,
-    /// Output file: .mov (ProRes 4444), .webm (VP9 with alpha), or a directory for PNG frames.
+    /// Output file: .webm (VP9 with alpha: small, plays in browsers and OBS), .mov (ProRes
+    /// 4444: big, for video editors), or a directory for PNG frames
+    /// [default: VIDEO (transparent).webm, next to the video].
     #[arg(short, long)]
-    output: PathBuf,
+    output: Option<PathBuf>,
+    /// Print `progress FRAMES TOTAL` lines on stdout, for the launcher.
+    #[arg(long, hide = true)]
+    progress: bool,
+}
+
+/// Where `render` writes without an `-o`.
+pub fn default_render_output(video: &Path, ext: &str) -> PathBuf {
+    let stem = video.file_stem().unwrap_or_default().to_string_lossy();
+    video.with_file_name(format!("{stem} (transparent).{ext}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -802,20 +814,28 @@ fn bench_buffered(args: BenchArgs, matte: &Matte) -> anyhow::Result<()> {
 fn render(args: RenderArgs) -> anyhow::Result<()> {
     let mut provider = args.input.open(&args.input.matte.resolve(&Settings::load()))?;
     let info = provider.info();
-    let mut sink = export::Sink::create(&args.output, info)?;
+    let output = args.output.clone().unwrap_or_else(|| default_render_output(&args.input.video, "webm"));
+    let mut sink = export::Sink::create(&output, info, &args.input.video)?;
     let start = Instant::now();
+    let total = info.frames.unwrap_or(0);
     let mut n = 0u64;
     loop {
         wait_ready(provider.as_mut(), n)?;
         let Some(frame) = provider.next()? else { break };
+        anyhow::ensure!(!frame.rgba.is_empty(), "got a frame without its pixels");
         sink.write(&frame)?;
         n += 1;
+        if args.progress && n.is_multiple_of(10) {
+            use std::io::Write;
+            println!("progress {n} {total}");
+            let _ = std::io::stdout().flush();
+        }
         if n.is_multiple_of(100) {
             log::info!("{n} frames ({:.1} fps)", n as f64 / start.elapsed().as_secs_f64());
         }
     }
     sink.finish()?;
-    log::info!("wrote {n} frames to {} in {:.1?}", args.output.display(), start.elapsed());
+    log::info!("wrote {n} frames to {} in {:.1?}", output.display(), start.elapsed());
     Ok(())
 }
 
