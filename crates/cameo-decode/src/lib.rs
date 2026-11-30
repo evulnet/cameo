@@ -137,7 +137,7 @@ fn tool(opts: &DecodeOptions, name: &str) -> PathBuf {
 }
 
 fn probe(path: &Path, opts: &DecodeOptions) -> Result<StreamInfo> {
-    let out = Command::new(tool(opts, "ffprobe"))
+    let out = cameo_core::no_console(&mut Command::new(tool(opts, "ffprobe")))
         .args([
             "-v",
             "error",
@@ -186,6 +186,7 @@ fn parse_rate(s: &str) -> Option<f64> {
 
 fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64) -> Result<(Child, BufReader<ChildStdout>)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
+    cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     if start > 0 {
         // As an input option -ss is frame-accurate: ffmpeg seeks to the keyframe before and

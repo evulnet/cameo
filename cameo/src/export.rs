@@ -27,6 +27,7 @@ impl Sink {
             path.to_path_buf()
         };
         let mut cmd = Command::new("ffmpeg");
+        cameo_core::no_console(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
         cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", info.width, info.height)]);
         cmd.args(["-r", &format!("{}", info.fps), "-i", "-"]).args(codec).arg(&target);

@@ -136,6 +136,10 @@ impl Provider for Buffered {
         Ok(())
     }
 
+    fn position(&self) -> u64 {
+        self.source.position()
+    }
+
     fn readiness(&mut self, index: u64, lead: bool) -> anyhow::Result<Readiness> {
         let (rate, loading, error, end) = {
             let st = self.shared.state.lock().unwrap();

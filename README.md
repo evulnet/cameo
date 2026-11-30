@@ -8,8 +8,10 @@ Cameo separates the subject with [Robust Video Matting](https://github.com/Peter
 edges, slower than real time, so playback buffers first), or a simple chroma key. It
 renders the result with `wgpu`. Ways to use it:
 
-- **Play** (`cameo play`): show the video as an overlay, matting as it goes, with
-  pause and seeking.
+- **Play** (`cameo play`): show the video as an overlay, with its sound, matting as it
+  goes, with pause, seeking, volume and playlists.
+- **Launcher** (`cameo` with no arguments): a window to make a playlist, change the
+  settings and press play.
 - **Offline** (`cameo render`): matte the whole video once and write a file with an
   alpha channel. Play that back later with `--matte none`, at no inference cost.
 
@@ -23,7 +25,20 @@ You need [Rust](https://rustup.rs) and `ffmpeg`/`ffprobe` on your `PATH`.
 ```sh
 ./scripts/fetch-models.sh            # or scripts\fetch-models.ps1 on Windows
 cargo run --release -- play my-video.mp4 --loop
+cargo run --release                  # or open the launcher
 ```
+
+`cameo play` (or just `cameo`) takes any number of videos, folders (the videos in them,
+sorted by name) and `.m3u` playlists, and plays them in turn. `--loop` repeats the video, or
+the whole playlist. Options you don't give come from the launcher's settings, kept in
+`settings.toml` (`%APPDATA%\cameo` on Windows, `~/Library/Application Support/cameo` on
+macOS, `~/.config/cameo` on Linux). The volume is remembered from one video to the next.
+
+On Windows, `cameo install` adds **Play with Cameo** to the right-click menu of videos and
+folders, and Cameo to the Start menu (for the current user; `cameo uninstall` removes
+them, and the launcher has a button for both). On Windows 11 the entries are under **Show
+more options**. They run `cameow.exe`, which is Cameo without a console window: it logs to
+`cameo.log` next to the settings, and shows errors in a dialog.
 
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
 at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
@@ -32,7 +47,8 @@ screen; `center` or a percentage like `30%` centre the subject there. `--pos X,Y
 window anywhere. Clicks on the
 transparent parts of the overlay go to the windows underneath. Click the subject (or press
 **Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and these controls work. A
-seek bar appears over its head while it's paused, seeking or buffering.
+seek bar appears over its head while it's paused, seeking or buffering, with the volume
+under it and a repeat toggle at its end.
 
 | Input | Action |
 |---|---|
@@ -41,11 +57,16 @@ seek bar appears over its head while it's paused, seeking or buffering.
 | J / L | Back / forward 10 s |
 | 0-9, Home | Jump to 0%-90%, to the start |
 | Click or drag on the seek bar | Seek |
+| Up / Down, mouse wheel, or drag the volume bar | Volume |
+| M | Mute |
+| R, or click the repeat icon | Repeat on / off |
+| N / P, or the media keys | Next / previous video (P restarts the video if it's past 3 s) |
 | Drag the subject | Move the overlay |
 | Esc or the hotkey, or click anywhere else | Unfocus |
 | Q | Quit (or Ctrl+C in the terminal) |
 
-`--interactive` makes the whole window take the mouse instead. `--start 1:30` starts part-way in.
+`--interactive` makes the whole window take the mouse instead. `--start 1:30` starts part-way
+in, and `--volume 50` / `--mute` set the sound.
 On Linux the overlay can't see where the mouse is while clicks pass through, so use the hotkey.
 
 ```sh
@@ -180,6 +201,8 @@ cameo-decode    ffmpeg CLI -> raw RGBA frames
 cameo-matte     writes the subject matte into the alpha channel (RVM via ONNX Runtime, or chroma key)
      |
 cameo-overlay   winit window (transparent, borderless, always on top, click-through) + wgpu
+
+cameo-audio     ffmpeg CLI -> PCM -> cpal; the sound is the clock video frames follow
 ```
 
 Decoding and matting run on a worker thread, paced to the video's frame rate. If live
@@ -202,6 +225,7 @@ playback reads them from there.
 - [ ] Verify the overlay on macOS and Linux
 - [x] Global hotkey, click-to-focus, pause and seeking
 - [x] Higher-quality matting (MatAnyone 2) with buffered playback
+- [x] Sound, volume, playlists, a launcher and Windows right-click menu entries
 - [ ] Faster MatAnyone 2 (CUDA graphs or an ONNX/TensorRT export) to buffer less
 - [ ] Zero-copy GPU path (hardware decode -> inference -> present without CPU copies)
 - [ ] Wallpaper mode (render behind desktop icons)

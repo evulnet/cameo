@@ -13,6 +13,7 @@ cameo-core = { path = "crates/cameo-core" }
 cameo-decode = { path = "crates/cameo-decode" }
 cameo-matte = { path = "crates/cameo-matte" }
 cameo-overlay = { path = "crates/cameo-overlay" }
+cameo-audio = { path = "crates/cameo-audio" }
 
 anyhow = "1"
 thiserror = "2"

@@ -34,6 +34,15 @@ struct Params {
     window_width: f32,
     // Seek bar track in window pixels: x0, y0, x1, y1.
     bar: vec4<f32>,
+    // Volume bar track in window pixels.
+    volume_bar: vec4<f32>,
+    // 1.0 to draw the volume bar.
+    show_volume: f32,
+    // 0..1.
+    volume: f32,
+    muted: f32,
+    // 1.0 when repeating: the loop icon in the seek bar lights up.
+    looping: f32,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -109,7 +118,8 @@ fn seek_bar(p: vec2<f32>) -> vec4<f32> {
     let accent = select(ACCENT, AMBER, params.paused > 0.5);
     let pad = h * 1.2;
     let icon = vec2<f32>(b.x - pad - h, mid);
-    let back = vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad, b.w + pad);
+    // Room on the right for the loop icon.
+    let back = vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad + 2.2 * h, b.w + pad);
     let edge = rounded_box(p, back, (back.w - back.y) * 0.5);
     var c = rgba(vec3<f32>(0.0), 0.55 * (1.0 - smoothstep(-0.5, 0.5, edge)));
     let q = p - icon;
@@ -131,7 +141,53 @@ fn seek_bar(p: vec2<f32>) -> vec4<f32> {
             c = over(rgba(accent, 0.95), c);
         }
     }
+    {
+        // A ring with an arrowhead: repeat. Bright when on.
+        let q = p - vec2<f32>(b.z + pad + 0.9 * h, mid);
+        let ring = 1.0 - smoothstep(0.4, 1.2, abs(length(q) - h * 0.75));
+        let turn = atan2(q.x, -q.y) / 6.2831853 + 0.5;
+        var loop_icon = ring * select(1.0, 0.0, turn > 0.08 && turn < 0.2);
+        let tip = q - vec2<f32>(h * 0.25, -h * 0.75);
+        if abs(tip.y) < h * 0.45 - abs(tip.x) && tip.x < h * 0.35 {
+            loop_icon = 1.0;
+        }
+        c = over(rgba(select(vec3<f32>(1.0), ACCENT, params.looping > 0.5), loop_icon * select(0.3, 0.95, params.looping > 0.5)), c);
+    }
     let head = vec2<f32>(mix(b.x, b.z, clamp(params.progress, 0.0, 1.0)), mid);
+    let knob = 1.0 - smoothstep(h - 1.0, h, length(p - head));
+    return over(rgba(vec3<f32>(1.0), knob), c);
+}
+
+// The volume bar: a speaker (struck through when muted) and the level, on a backdrop
+// like the seek bar's. Premultiplied.
+fn volume_bar(p: vec2<f32>) -> vec4<f32> {
+    let b = params.volume_bar;
+    let h = b.w - b.y;
+    let mid = (b.y + b.w) * 0.5;
+    let pad = h * 1.2;
+    let icon = vec2<f32>(b.x - pad - h, mid);
+    let back = vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad, b.w + pad);
+    let edge = rounded_box(p, back, (back.w - back.y) * 0.5);
+    var c = rgba(vec3<f32>(0.0), 0.55 * (1.0 - smoothstep(-0.5, 0.5, edge)));
+    let muted = params.muted > 0.5;
+    // Speaker: a small box and a cone widening to the right.
+    let q = p - icon;
+    let body = abs(q.x + h * 0.45) < h * 0.25 && abs(q.y) < h * 0.35;
+    let cone = q.x > -h * 0.25 && q.x < h * 0.45 && abs(q.y) < h * 0.35 + (q.x + h * 0.25) * 0.9;
+    if body || cone {
+        c = over(rgba(select(vec3<f32>(1.0), vec3<f32>(0.6), muted), 1.0), c);
+    }
+    if muted && abs(q.x - q.y) < h * 0.18 && abs(q.x) < h {
+        c = over(rgba(AMBER, 1.0), c);
+    }
+    if inside(p, b) {
+        let t = (p.x - b.x) / max(b.z - b.x, 1.0);
+        c = over(rgba(vec3<f32>(1.0), 0.25), c);
+        if t <= params.volume {
+            c = over(rgba(select(ACCENT, vec3<f32>(0.6), muted), 0.95), c);
+        }
+    }
+    let head = vec2<f32>(mix(b.x, b.z, clamp(params.volume, 0.0, 1.0)), mid);
     let knob = 1.0 - smoothstep(h - 1.0, h, length(p - head));
     return over(rgba(vec3<f32>(1.0), knob), c);
 }
@@ -145,6 +201,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     c *= params.opacity;
     if params.show_bar > 0.5 {
         c = over(seek_bar(in.pos.xy), c);
+    }
+    if params.show_volume > 0.5 {
+        c = over(volume_bar(in.pos.xy), c);
     }
     if params.premultiply > 0.5 {
         return c;

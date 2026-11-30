@@ -1,0 +1,459 @@
+//! The launcher: a small window to make a playlist, change the settings and press play.
+//! Playback runs as a separate `cameo play` process, which reads the same settings.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::playlist::{VIDEO_EXTENSIONS, is_video};
+use crate::settings::{self, Settings, find_resource};
+use crate::{Accel, MatteKind, install};
+
+pub fn run() -> anyhow::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Cameo")
+            .with_inner_size([540.0, 680.0])
+            .with_min_inner_size([420.0, 480.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("Cameo", options, Box::new(|_| Ok(Box::new(Launcher::new()))))
+        .map_err(|e| anyhow::anyhow!("couldn't open the launcher: {e}"))
+}
+
+struct Launcher {
+    settings: Settings,
+    /// What's on disk, as of the last load or save: to tell what changed.
+    saved: Settings,
+    /// The playback process, while it runs.
+    child: Option<Child>,
+    /// The last thing worth telling the user.
+    message: Option<(String, bool)>,
+    installed: bool,
+    /// Index in the playlist of the selected row.
+    selected: Option<usize>,
+}
+
+const STANDS: &[(&str, &str)] = &[
+    ("start", "Over the Start button"),
+    ("left", "Against the left edge"),
+    ("center", "In the middle"),
+    ("right", "Against the right edge"),
+];
+
+impl Launcher {
+    fn new() -> Self {
+        let settings = Settings::load();
+        Self {
+            saved: settings.clone(),
+            settings,
+            child: None,
+            message: None,
+            installed: install::is_installed(),
+            selected: None,
+        }
+    }
+
+    /// Saves what changed here, keeping anything else that changed on disk meanwhile (the
+    /// volume, from playback).
+    fn save(&mut self) {
+        if self.settings == self.saved {
+            return;
+        }
+        let (Ok(mine), Ok(before)) = (toml::Table::try_from(&self.settings), toml::Table::try_from(&self.saved)) else {
+            return;
+        };
+        let mut merged = Settings::load();
+        if let Ok(mut table) = toml::Table::try_from(&merged) {
+            for (key, value) in &mine {
+                if before.get(key) != Some(value) {
+                    table.insert(key.clone(), value.clone());
+                }
+            }
+            // Keys with no value (None) aren't in the table at all.
+            for key in before.keys().filter(|k| !mine.contains_key(*k)) {
+                table.remove(key);
+            }
+            if let Ok(m) = table.try_into() {
+                merged = m;
+            }
+        }
+        if let Err(e) = merged.save() {
+            self.message = Some((format!("Couldn't save the settings: {e:#}"), true));
+        }
+        self.saved = merged.clone();
+        self.settings = merged;
+    }
+
+    /// Picks up changes made elsewhere (the volume, by playback).
+    fn reload(&mut self) {
+        self.save();
+        self.settings = Settings::load();
+        self.saved = self.settings.clone();
+    }
+
+    fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            if p.is_dir() || is_video(&p) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u")) {
+                self.settings.playlist.push(p);
+            } else {
+                self.message = Some((format!("{} doesn't look like a video", p.display()), true));
+            }
+        }
+    }
+
+    fn play(&mut self) {
+        self.stop();
+        self.save();
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.message = Some((format!("Couldn't find cameo: {e}"), true));
+                return;
+            }
+        };
+        let mut command = Command::new(exe);
+        command.arg("play").args(&self.settings.playlist);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, if this is cameo.exe
+        }
+        match command.spawn() {
+            Ok(child) => {
+                self.child = Some(child);
+                self.message = Some(("Playing. Click the subject or press the hotkey for controls.".into(), false));
+            }
+            Err(e) => self.message = Some((format!("Couldn't start playback: {e}"), true)),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Notices when playback ends.
+    fn poll_child(&mut self) {
+        let Some(child) = &mut self.child else { return };
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                self.child = None;
+                self.message = if status.success() {
+                    None
+                } else {
+                    let log = settings::config_dir().join("cameo.log");
+                    Some((format!("Playback stopped with an error; see {}", log.display()), true))
+                };
+                self.reload();
+            }
+            Err(_) => self.child = None,
+        }
+    }
+
+    fn playlist_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Add videos…").clicked() {
+                let exts: Vec<&str> = VIDEO_EXTENSIONS.iter().copied().chain(["m3u", "m3u8"]).collect();
+                if let Some(files) = rfd::FileDialog::new().add_filter("Videos", &exts).pick_files() {
+                    self.add(files);
+                }
+            }
+            if ui.button("Add folder…").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                self.add([dir]);
+            }
+            let any = !self.settings.playlist.is_empty();
+            if ui.add_enabled(any, egui::Button::new("Clear")).clicked() {
+                self.settings.playlist.clear();
+                self.selected = None;
+            }
+        });
+        let list = &mut self.settings.playlist;
+        let mut action = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_height(140.0);
+            ui.set_width(ui.available_width());
+            if list.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.weak("Drop videos or folders here");
+                });
+                return;
+            }
+            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                for (i, path) in list.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let name =
+                            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
+                        let name = if path.is_dir() { format!("📁 {name}") } else { name };
+                        let row = ui
+                            .selectable_label(self.selected == Some(i), name)
+                            .on_hover_text(path.display().to_string());
+                        if row.clicked() {
+                            self.selected = Some(i);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                                action = Some((i, None));
+                            }
+                            if ui.add_enabled(i + 1 < list.len(), egui::Button::new("⏷").small()).clicked() {
+                                action = Some((i, Some(i + 1)));
+                            }
+                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).clicked() {
+                                action = Some((i, Some(i - 1)));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        match action {
+            Some((i, None)) => {
+                list.remove(i);
+                self.selected = None;
+            }
+            Some((i, Some(j))) => {
+                list.swap(i, j);
+                self.selected = Some(j);
+            }
+            None => {}
+        }
+    }
+
+    fn playback_ui(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.settings;
+        egui::Grid::new("playback").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Volume");
+            ui.horizontal(|ui| {
+                let mut percent = (s.volume * 100.0).round();
+                if ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%")).changed() {
+                    s.volume = percent / 100.0;
+                }
+                ui.checkbox(&mut s.muted, "Mute");
+            });
+            ui.end_row();
+
+            ui.label("Repeat");
+            ui.checkbox(&mut s.looping, "Start again at the end");
+            ui.end_row();
+
+            ui.label("Stands");
+            ui.horizontal(|ui| {
+                let custom = !STANDS.iter().any(|(v, _)| *v == s.stand);
+                let text = STANDS.iter().find(|(v, _)| *v == s.stand).map_or("Part way across", |(_, t)| t);
+                egui::ComboBox::from_id_salt("stand").selected_text(text).show_ui(ui, |ui| {
+                    for (value, label) in STANDS {
+                        ui.selectable_value(&mut s.stand, value.to_string(), *label);
+                    }
+                    if ui.selectable_label(custom, "Part way across").clicked() && !custom {
+                        s.stand = "25%".into();
+                    }
+                });
+                if custom {
+                    let mut pct: f64 = s.stand.trim_end_matches('%').trim().parse().unwrap_or(25.0);
+                    if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%").fixed_decimals(0)).changed() {
+                        s.stand = format!("{pct:.0}%");
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Where along the taskbar the subject stands. Against an edge, a subject that walks around stays on screen.");
+            ui.end_row();
+
+            ui.label("Size");
+            ui.add(egui::Slider::new(&mut s.scale, 0.25..=3.0).suffix("×").logarithmic(true));
+            ui.end_row();
+
+            ui.label("Opacity");
+            ui.add(egui::Slider::new(&mut s.opacity, 0.1..=1.0));
+            ui.end_row();
+
+            ui.label("Clicks");
+            ui.checkbox(&mut s.click_through, "Pass through around the subject");
+            ui.end_row();
+
+            ui.label("Hotkey");
+            ui.add(egui::TextEdit::singleline(&mut s.hotkey).desired_width(140.0).hint_text("none"))
+                .on_hover_text("Focuses the overlay for its keyboard controls, e.g. ctrl+alt+C or ctrl+shift+F9");
+            ui.end_row();
+        });
+    }
+
+    fn matting_ui(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.settings;
+        egui::Grid::new("matting").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Method");
+            let label = |k: MatteKind| match k {
+                MatteKind::Rvm => "RVM (fast)",
+                MatteKind::Matanyone2 => "MatAnyone 2 (best edges, buffers)",
+                MatteKind::Chroma => "Green screen",
+                MatteKind::None => "None (keep the video's alpha)",
+            };
+            egui::ComboBox::from_id_salt("matte").selected_text(label(s.matte)).width(260.0).show_ui(ui, |ui| {
+                for k in [MatteKind::Rvm, MatteKind::Matanyone2, MatteKind::Chroma, MatteKind::None] {
+                    ui.selectable_value(&mut s.matte, k, label(k));
+                }
+            });
+            ui.end_row();
+
+            if matches!(s.matte, MatteKind::Rvm | MatteKind::Matanyone2) {
+                ui.label("Model");
+                ui.horizontal(|ui| {
+                    let current = s.model.file_name().map_or_else(String::new, |n| n.to_string_lossy().into());
+                    egui::ComboBox::from_id_salt("model").selected_text(current).width(200.0).show_ui(ui, |ui| {
+                        for m in models() {
+                            let name = m.file_name().unwrap_or_default().to_string_lossy().to_string();
+                            ui.selectable_value(&mut s.model, m, name);
+                        }
+                    });
+                    if ui.button("…").on_hover_text("Choose an RVM .onnx file").clicked()
+                        && let Some(f) = rfd::FileDialog::new().add_filter("ONNX model", &["onnx"]).pick_file()
+                    {
+                        s.model = f;
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Accelerator");
+                let accels: &[(Accel, &str)] = &[
+                    (Accel::Auto, "Automatic"),
+                    (Accel::Cuda, "CUDA"),
+                    (Accel::Tensorrt, "TensorRT"),
+                    (Accel::Directml, "DirectML"),
+                    (Accel::Coreml, "Core ML"),
+                    (Accel::Cpu, "CPU"),
+                ];
+                let text = accels.iter().find(|(a, _)| *a == s.accel).map_or("", |(_, t)| t);
+                egui::ComboBox::from_id_salt("accel").selected_text(text).show_ui(ui, |ui| {
+                    for (a, t) in accels {
+                        ui.selectable_value(&mut s.accel, *a, *t);
+                    }
+                });
+                ui.end_row();
+            }
+
+            if s.matte == MatteKind::Matanyone2 {
+                ui.label("Python");
+                path_field(ui, &mut s.ma2_python, "matanyone2-env (automatic)", false);
+                ui.end_row();
+                ui.label("Source");
+                path_field(ui, &mut s.ma2_source, "matanyone2-env/MatAnyone2 (automatic)", true);
+                ui.end_row();
+                ui.label("Detail");
+                ui.add(egui::Slider::new(&mut s.ma2_size, 360..=1080).step_by(60.0).suffix(" px"))
+                    .on_hover_text("Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at three times the speed.");
+                ui.end_row();
+            }
+        });
+    }
+}
+
+/// A path, or a hint for the default when there's none, with buttons to choose or clear it.
+fn path_field(ui: &mut egui::Ui, path: &mut Option<PathBuf>, default: &str, folder: bool) {
+    ui.horizontal(|ui| {
+        let text = path.as_ref().map_or_else(|| default.to_string(), |p| p.display().to_string());
+        let label = if path.is_some() { egui::RichText::new(text) } else { egui::RichText::new(text).weak() };
+        ui.add(egui::Label::new(label).truncate()).on_hover_text("The default is used when this is unset");
+        if ui.small_button("…").clicked() {
+            let dialog = rfd::FileDialog::new();
+            if let Some(p) = if folder { dialog.pick_folder() } else { dialog.pick_file() } {
+                *path = Some(p);
+            }
+        }
+        if path.is_some() && ui.small_button("✕").on_hover_text("Use the default").clicked() {
+            *path = None;
+        }
+    });
+}
+
+/// The .onnx files in models/, as paths relative to where cameo finds models.
+fn models() -> Vec<PathBuf> {
+    let dir = find_resource(Path::new("models"));
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")))
+        .filter_map(|p| p.file_name().map(|n| Path::new("models").join(n)))
+        .collect();
+    found.sort();
+    found
+}
+
+impl eframe::App for Launcher {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_child();
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
+        });
+        if !dropped.is_empty() {
+            self.add(dropped);
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Videos");
+                self.playlist_ui(ui);
+                ui.add_space(8.0);
+                ui.heading("Playback");
+                self.playback_ui(ui);
+                ui.add_space(8.0);
+                ui.heading("Matting");
+                self.matting_ui(ui);
+                ui.add_space(12.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let can_play = !self.settings.playlist.is_empty();
+                    let play = egui::Button::new(egui::RichText::new("▶  Play").size(18.0)).min_size([110.0, 34.0].into());
+                    if ui.add_enabled(can_play, play).clicked() {
+                        self.play();
+                    }
+                    if self.child.is_some() && ui.add(egui::Button::new("■  Stop").min_size([80.0, 34.0].into())).clicked() {
+                        self.stop();
+                        self.reload();
+                        self.message = None;
+                    }
+                    if cfg!(windows) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (label, tip) = if self.installed {
+                                ("Remove from menus", "Remove \"Play with Cameo\" from the right-click menu, and the Start menu shortcut")
+                            } else {
+                                ("Add to right-click menu", "Add \"Play with Cameo\" to the right-click menu of videos and folders (under \"Show more options\" on Windows 11), and Cameo to the Start menu")
+                            };
+                            if ui.button(label).on_hover_text(tip).clicked() {
+                                let result = if self.installed { install::uninstall() } else { install::install() };
+                                self.message = Some(match result {
+                                    Ok(()) if self.installed => ("Removed.".into(), false),
+                                    Ok(()) => ("Added. On Windows 11, look under \"Show more options\".".into(), false),
+                                    Err(e) => (format!("{e:#}"), true),
+                                });
+                                self.installed = install::is_installed();
+                            }
+                        });
+                    }
+                });
+                if let Some((text, error)) = &self.message {
+                    let color = if *error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+                    ui.colored_label(color, text);
+                }
+            });
+        });
+
+        self.save();
+        if self.child.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.save();
+    }
+}

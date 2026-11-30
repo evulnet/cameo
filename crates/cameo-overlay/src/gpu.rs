@@ -7,6 +7,8 @@ use winit::window::Window;
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
+const PARAMS_SIZE: u64 = 80;
+
 /// Per-frame drawing parameters. Keep in sync with `Params` in shader.wgsl.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Ui {
@@ -18,6 +20,13 @@ pub struct Ui {
     pub paused: bool,
     /// Seek bar track in window pixels: x0, y0, x1, y1.
     pub bar: [f32; 4],
+    pub looping: bool,
+    pub show_volume: bool,
+    /// Volume, 0..1; `None` without sound.
+    pub volume: Option<f32>,
+    pub muted: bool,
+    /// Volume bar track in window pixels.
+    pub volume_bar: [f32; 4],
 }
 
 pub struct Gpu {
@@ -119,7 +128,7 @@ impl Gpu {
         let premultiply = matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied) as u32 as f32;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
-            size: 48,
+            size: PARAMS_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -195,7 +204,16 @@ impl Gpu {
             ui.bar[1],
             ui.bar[2],
             ui.bar[3],
+            ui.volume_bar[0],
+            ui.volume_bar[1],
+            ui.volume_bar[2],
+            ui.volume_bar[3],
+            flag(ui.show_volume && ui.volume.is_some()),
+            ui.volume.unwrap_or(0.0),
+            flag(ui.muted),
+            flag(ui.looping),
         ];
+        debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
         let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_ne_bytes()).collect();
         self.queue.write_buffer(&self.params, 0, &bytes);
     }

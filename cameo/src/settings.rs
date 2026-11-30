@@ -1,0 +1,167 @@
+//! Settings shared by the launcher and `cameo play`: the launcher edits them, playback
+//! uses them for anything not given on the command line, and remembers the volume.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Accel, MatteKind};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// 0..1.
+    pub volume: f32,
+    pub muted: bool,
+    /// Repeat the video, or the whole playlist.
+    pub looping: bool,
+    pub matte: MatteKind,
+    pub accel: Accel,
+    /// ONNX model for RVM. Relative paths are looked up in the current directory, then
+    /// next to cameo and the directories above it.
+    pub model: PathBuf,
+    pub ma2_python: Option<PathBuf>,
+    pub ma2_source: Option<PathBuf>,
+    pub ma2_size: u32,
+    pub cache_dir: Option<PathBuf>,
+    /// Where along the taskbar the subject stands (see `cameo play --help`).
+    pub stand: String,
+    pub scale: f64,
+    pub opacity: f32,
+    /// Global hotkey; empty or "none" for none.
+    pub hotkey: String,
+    /// Let clicks through the transparent parts of the overlay.
+    pub click_through: bool,
+    /// The launcher's playlist.
+    pub playlist: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            muted: false,
+            looping: false,
+            matte: MatteKind::Rvm,
+            accel: Accel::Auto,
+            model: PathBuf::from("models/rvm_mobilenetv3_fp32.onnx"),
+            ma2_python: None,
+            ma2_source: None,
+            ma2_size: 720,
+            cache_dir: None,
+            stand: "start".into(),
+            scale: 1.0,
+            opacity: 1.0,
+            hotkey: "ctrl+alt+C".into(),
+            click_through: true,
+            playlist: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// The settings file, or the defaults if there isn't one (or it can't be read).
+    pub fn load() -> Self {
+        Self::load_from(&path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+                log::warn!("ignoring {}: {e}", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        self.save_to(&path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Write a temporary file and rename it over, so a crash can't leave half a file.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Changes the saved settings: reads them afresh (the launcher may have changed them
+    /// meanwhile), applies `f`, and writes them back.
+    pub fn update(f: impl FnOnce(&mut Settings)) {
+        let mut s = Self::load();
+        f(&mut s);
+        if let Err(e) = s.save() {
+            log::warn!("couldn't save settings to {}: {e:#}", path().display());
+        }
+    }
+}
+
+/// `$CAMEO_CONFIG`, or settings.toml in the user's config directory.
+pub fn path() -> PathBuf {
+    if let Some(p) = std::env::var_os("CAMEO_CONFIG") {
+        return PathBuf::from(p);
+    }
+    config_dir().join("settings.toml")
+}
+
+pub fn config_dir() -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("cameo")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/cameo")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("cameo")
+    }
+}
+
+/// Finds a file or directory cameo ships with (models, gpu-runtime, matanyone2-env)
+/// given as a relative path: in the current directory, else next to the executable or in
+/// one of the three directories above it (so a build in target/release finds the
+/// repository's). Absolute paths, and ones not found anywhere, come back unchanged.
+pub fn find_resource(path: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path.to_path_buf();
+    }
+    let exe = std::env::current_exe().ok();
+    exe.iter()
+        .flat_map(|e| e.ancestors().skip(1).take(4))
+        .map(|dir| dir.join(path))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_and_tolerates_missing_or_partial_files() {
+        let dir = std::env::temp_dir().join(format!("cameo-settings-test-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let s = Settings {
+            volume: 0.3,
+            muted: true,
+            matte: MatteKind::Matanyone2,
+            playlist: vec!["a.mp4".into()],
+            ..Default::default()
+        };
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), s);
+        // Older files without newer keys still load, with defaults for the rest.
+        std::fs::write(&path, "volume = 0.5\n").unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.volume, 0.5);
+        assert_eq!(loaded.hotkey, Settings::default().hotkey);
+        // Garbage falls back to the defaults.
+        std::fs::write(&path, "volume = [").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

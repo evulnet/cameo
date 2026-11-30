@@ -1,0 +1,769 @@
+//! Cameo: plays video with the background removed, as a floating overlay on the desktop.
+//! `cameo` (and, on Windows, the console-less `cameow`) both start at [`main`].
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use cameo_core::{FrameSource, Matter, StreamInfo};
+use cameo_decode::{DecodeOptions, FfmpegSource};
+use cameo_overlay::{Overlay, OverlayOptions, Stand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+
+mod buffered;
+mod export;
+pub mod install;
+mod launcher;
+mod player;
+pub mod playlist;
+pub mod settings;
+
+use player::{Outcome, Provider, Readiness, Session};
+use settings::{Settings, find_resource};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Play video with the background removed, floating on your desktop",
+    after_help = "With no arguments, opens the launcher. `cameo VIDEO...` is short for `cameo play VIDEO...`."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Play videos as a transparent desktop overlay. Options not given here come from the
+    /// launcher's settings.
+    Play(PlayArgs),
+    /// Open the launcher: a window to pick videos and change settings.
+    Launch,
+    /// Add "Play with Cameo" to the right-click menu of videos and folders, and a Start
+    /// menu shortcut to the launcher (Windows; for the current user only).
+    Install,
+    /// Undo `install`.
+    Uninstall,
+    /// Decode and matte as fast as possible, and report throughput. No window.
+    Bench(BenchArgs),
+    /// Matte a whole video offline and write a video with an alpha channel.
+    Render(RenderArgs),
+}
+
+#[derive(Args)]
+struct Input {
+    /// Video file to read.
+    video: PathBuf,
+    /// Resize the video to this width before matting (keeps aspect ratio).
+    #[arg(long)]
+    width: Option<u32>,
+    #[command(flatten)]
+    matte: MatteArgs,
+}
+
+#[derive(Args)]
+struct MatteArgs {
+    /// How to separate the subject from the background [default: rvm].
+    #[arg(long, value_enum)]
+    matte: Option<MatteKind>,
+    /// ONNX model file for `--matte rvm` [default: models/rvm_mobilenetv3_fp32.onnx].
+    #[arg(long)]
+    model: Option<PathBuf>,
+    /// Inference accelerator for model-based matting. Falls back to CPU if unavailable
+    /// [default: auto].
+    #[arg(long, value_enum)]
+    accel: Option<Accel>,
+    /// RVM downsample ratio. Lower is faster and coarser; picked from the frame size if unset.
+    #[arg(long)]
+    ratio: Option<f32>,
+    /// Chroma key colour for `--matte chroma`, as hex RGB.
+    #[arg(long, default_value = "00b140")]
+    key: String,
+    #[command(flatten)]
+    ma2: Ma2Args,
+}
+
+/// Options for `--matte matanyone2`.
+#[derive(Args)]
+struct Ma2Args {
+    /// Python with PyTorch and MatAnyone 2 (see scripts/setup-matanyone2.*). Defaults to
+    /// matanyone2-env/ in the current directory or next to cameo, then `python`.
+    #[arg(long, env = "CAMEO_MA2_PYTHON")]
+    ma2_python: Option<PathBuf>,
+    /// MatAnyone 2 source checkout to import from (defaults to matanyone2-env/MatAnyone2).
+    #[arg(long, env = "CAMEO_MA2_SOURCE")]
+    ma2_source: Option<PathBuf>,
+    /// Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at
+    /// three times the speed [default: 720].
+    #[arg(long)]
+    ma2_size: Option<u32>,
+    /// Start playing after buffering this many seconds at most, even if playback will
+    /// have to stop and buffer again later. By default it waits until it can play to the
+    /// end without stopping.
+    #[arg(long)]
+    buffer_max: Option<f64>,
+    /// Where to keep matted frames (default: the user cache directory, or $CAMEO_CACHE).
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct PlayArgs {
+    /// Videos to play, in order. Folders play the videos in them, sorted by name, and
+    /// .m3u playlists play their entries.
+    #[arg(required = true)]
+    videos: Vec<PathBuf>,
+    /// Resize the video to this width before matting (keeps aspect ratio).
+    #[arg(long)]
+    width: Option<u32>,
+    #[command(flatten)]
+    matte: MatteArgs,
+    /// Repeat the video (or the whole playlist) when it ends.
+    #[arg(long = "loop", overrides_with = "no_loop")]
+    looping: bool,
+    /// Don't repeat, even if the launcher's settings say to.
+    #[arg(long, overrides_with = "looping")]
+    no_loop: bool,
+    /// Volume, 0 to 100 [default: the last volume used].
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    volume: Option<u8>,
+    /// Start muted.
+    #[arg(long)]
+    mute: bool,
+    /// Take all mouse input over the window. By default clicks on transparent parts
+    /// pass through to the windows underneath, and clicking the subject focuses it.
+    #[arg(long)]
+    interactive: bool,
+    /// Global hotkey that focuses the overlay, for its playback controls. "none" for none
+    /// [default: ctrl+alt+C].
+    #[arg(long)]
+    hotkey: Option<String>,
+    /// Start the first video at this time, in seconds or as M:SS / H:MM:SS.
+    #[arg(long, value_parser = parse_time)]
+    start: Option<f64>,
+    /// Window size relative to the video [default: 1].
+    #[arg(long)]
+    scale: Option<f64>,
+    /// Where along the taskbar the subject stands: "start" (over the Start button),
+    /// "left" or "right" (the whole video against that edge of the screen, so a subject
+    /// that walks around stays on screen), "center", or a percentage across the screen
+    /// [default: start].
+    #[arg(long, value_parser = clap::value_parser!(Stand))]
+    stand: Option<Stand>,
+    /// Window position as X,Y in pixels, instead of standing the subject on the taskbar.
+    #[arg(long, value_parser = parse_pos)]
+    pos: Option<(i32, i32)>,
+    /// Overall opacity, 0 to 1 [default: 1].
+    #[arg(long)]
+    opacity: Option<f32>,
+}
+
+#[derive(Args)]
+struct BenchArgs {
+    #[command(flatten)]
+    input: Input,
+    /// Stop after this many frames.
+    #[arg(long, default_value_t = 300)]
+    frames: u64,
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    #[command(flatten)]
+    input: Input,
+    /// Output file: .mov (ProRes 4444), .webm (VP9 with alpha), or a directory for PNG frames.
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatteKind {
+    /// Robust Video Matting (neural network, needs a model file).
+    Rvm,
+    /// Chroma key for green-screen footage.
+    Chroma,
+    /// MatAnyone 2: much cleaner edges than RVM, but slower than real time on most GPUs,
+    /// so playback buffers first. Needs Python and PyTorch (scripts/setup-matanyone2.*).
+    /// Non-commercial license.
+    Matanyone2,
+    /// No matting; keep the source's own alpha.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accel {
+    Auto,
+    Cpu,
+    Cuda,
+    Tensorrt,
+    Coreml,
+    Directml,
+}
+
+/// [`MatteArgs`] with what wasn't given filled in from the settings.
+#[derive(Clone)]
+struct Matte {
+    kind: MatteKind,
+    model: PathBuf,
+    accel: Accel,
+    ratio: Option<f32>,
+    key: String,
+    ma2_python: Option<PathBuf>,
+    ma2_source: Option<PathBuf>,
+    ma2_size: u32,
+    buffer_max: Option<f64>,
+    cache_dir: Option<PathBuf>,
+}
+
+impl MatteArgs {
+    fn resolve(&self, s: &Settings) -> Matte {
+        Matte {
+            kind: self.matte.unwrap_or(s.matte),
+            model: find_resource(self.model.as_ref().unwrap_or(&s.model)),
+            accel: self.accel.unwrap_or(s.accel),
+            ratio: self.ratio,
+            key: self.key.clone(),
+            ma2_python: self.ma2.ma2_python.clone().or_else(|| s.ma2_python.clone()),
+            ma2_source: self.ma2.ma2_source.clone().or_else(|| s.ma2_source.clone()),
+            ma2_size: self.ma2.ma2_size.unwrap_or(s.ma2_size),
+            buffer_max: self.ma2.buffer_max,
+            cache_dir: self.ma2.cache_dir.clone().or_else(|| s.cache_dir.clone()),
+        }
+    }
+}
+
+fn parse_pos(s: &str) -> Result<(i32, i32), String> {
+    let (x, y) = s.split_once(',').ok_or("expected X,Y")?;
+    Ok((x.trim().parse().map_err(|e| format!("{e}"))?, y.trim().parse().map_err(|e| format!("{e}"))?))
+}
+
+fn parse_time(s: &str) -> Result<f64, String> {
+    let mut secs = 0.0;
+    for part in s.split(':') {
+        let v: f64 = part.trim().parse().map_err(|_| format!("invalid time {s:?}"))?;
+        secs = secs * 60.0 + v;
+    }
+    if secs < 0.0 || s.split(':').count() > 3 {
+        return Err(format!("invalid time {s:?}"));
+    }
+    Ok(secs)
+}
+
+fn parse_hex_rgb(s: &str) -> anyhow::Result<[u8; 3]> {
+    let s = s.trim_start_matches('#');
+    if s.len() != 6 {
+        bail!("expected 6 hex digits, got {s:?}");
+    }
+    let v = u32::from_str_radix(s, 16)?;
+    Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+/// The matter for live matting, or for `matanyone2` the one that seeds each run.
+fn build_matter(args: &Matte) -> anyhow::Result<Box<dyn Matter>> {
+    Ok(match args.kind {
+        MatteKind::None => Box::new(cameo_matte::Passthrough),
+        MatteKind::Chroma => Box::new(cameo_matte::ChromaKey::new(parse_hex_rgb(&args.key)?)),
+        MatteKind::Rvm | MatteKind::Matanyone2 => rvm(args)?,
+    })
+}
+
+#[cfg(feature = "onnx")]
+fn rvm(args: &Matte) -> anyhow::Result<Box<dyn Matter>> {
+    use cameo_matte::{Accelerator, Rvm, RvmOptions};
+    let accelerator = match args.accel {
+        Accel::Auto => Accelerator::Auto,
+        Accel::Cpu => Accelerator::Cpu,
+        Accel::Cuda => Accelerator::Cuda,
+        Accel::Tensorrt => Accelerator::TensorRt,
+        Accel::Coreml => Accelerator::CoreMl,
+        Accel::Directml => Accelerator::DirectMl,
+    };
+    let opts = RvmOptions { accelerator, downsample_ratio: args.ratio, ..Default::default() };
+    Ok(Box::new(Rvm::load(&args.model, opts)?))
+}
+
+#[cfg(not(feature = "onnx"))]
+fn rvm(_: &Matte) -> anyhow::Result<Box<dyn Matter>> {
+    bail!("this build has no ONNX support; rebuild with `--features onnx` or use `--matte chroma`")
+}
+
+/// How to open a video.
+struct OpenOptions<'a> {
+    matte: &'a Matte,
+    width: Option<u32>,
+    /// Make frames exactly this size (to match the window, for later playlist items).
+    size: Option<(u32, u32)>,
+    /// Seconds in.
+    start: f64,
+    /// A matter to reuse (from the last video), instead of loading a new one.
+    matter: Option<Box<dyn Matter>>,
+}
+
+/// Opens the video with the configured matting.
+fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
+    let matter = match o.matter {
+        Some(mut m) => {
+            m.reset();
+            m
+        }
+        None => build_matter(o.matte)?,
+    };
+    // Models specialized to one resolution get frames of exactly that size (letterboxed).
+    let mut decode = DecodeOptions { width: o.width, size: matter.fixed_size().or(o.size), ..Default::default() };
+    let probe = FfmpegSource::open(video, decode.clone()).with_context(|| format!("opening {}", video.display()))?;
+    let info = probe.info();
+    decode.start_frame = (o.start * info.fps).round() as u64;
+    if let Some(n) = info.frames {
+        decode.start_frame = decode.start_frame.min(n.saturating_sub(1));
+    }
+    drop(probe);
+    Ok(match o.matte.kind {
+        MatteKind::Matanyone2 => {
+            let opts = buffer_options(o.matte)?;
+            Box::new(buffered::Buffered::new(video, decode, matter, opts)?)
+        }
+        _ => {
+            let source = FfmpegSource::open(video, decode)?;
+            Box::new(player::Live::new(source, matter))
+        }
+    })
+}
+
+fn buffer_options(args: &Matte) -> anyhow::Result<buffered::BufferOptions> {
+    // A matanyone2-env/ made by scripts/setup-matanyone2.*, here or next to the executable.
+    let env_dir = Some(find_resource(Path::new("matanyone2-env"))).filter(|d| d.is_dir());
+    let venv_python = |env: &PathBuf| {
+        [env.join("venv/Scripts/python.exe"), env.join("venv/bin/python")].into_iter().find(|p| p.exists())
+    };
+    let python = args
+        .ma2_python
+        .clone()
+        .or_else(|| env_dir.as_ref().and_then(venv_python))
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+    let source = args
+        .ma2_source
+        .clone()
+        .or_else(|| env_dir.map(|d| d.join("MatAnyone2")))
+        .filter(|d| d.join("matanyone2").is_dir());
+    let cache_root = args.cache_dir.clone().unwrap_or_else(buffered::default_cache_root);
+    Ok(buffered::BufferOptions {
+        worker: buffered::WorkerConfig {
+            python,
+            source,
+            max_size: args.ma2_size,
+            script_dir: cache_root.join("worker"),
+            script: None,
+        },
+        cache_root,
+        max_wait: args.buffer_max.map(Duration::from_secs_f64),
+    })
+}
+
+/// Runs cameo with the command line `args` (without the program name). `gui` is set for
+/// `cameow`, which has no console: it logs to a file and shows errors in a dialog.
+pub fn main(args: Vec<OsString>, gui: bool) -> std::process::ExitCode {
+    init_logging(gui);
+    #[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
+    add_gpu_runtime_to_path();
+    let result = match parse(args) {
+        Ok(cmd) => run(cmd),
+        Err(e) if gui && e.use_stderr() => Err(anyhow::anyhow!("{e}")),
+        Err(e) => e.exit(),
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("{e:#}");
+            if gui {
+                show_error(&format!("{e:#}"));
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Reads the command line; no arguments means the launcher.
+fn parse(mut args: Vec<OsString>) -> Result<Command, clap::Error> {
+    if args.is_empty() {
+        return Ok(Command::Launch);
+    }
+    // `cameo VIDEO...` (from "Open with", or dropping files on the executable) plays them.
+    const KNOWN: &[&str] = &["play", "launch", "install", "uninstall", "bench", "render", "help"];
+    let first = args[0].to_string_lossy();
+    let is_flag = first.starts_with('-');
+    let meta = ["-h", "--help", "-V", "--version"].contains(&first.as_ref());
+    if !KNOWN.contains(&first.as_ref()) && !meta && (!is_flag || args.len() > 1) {
+        args.insert(0, "play".into());
+    }
+    args.insert(0, "cameo".into());
+    Cli::try_parse_from(args).map(|c| c.command)
+}
+
+fn run(command: Command) -> anyhow::Result<()> {
+    match command {
+        Command::Play(args) => play(args),
+        Command::Launch => launcher::run(),
+        Command::Install => install::install(),
+        Command::Uninstall => install::uninstall(),
+        Command::Bench(args) => bench(args),
+        Command::Render(args) => render(args),
+    }
+}
+
+fn init_logging(gui: bool) {
+    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if gui {
+        // No console: append to a log file instead.
+        let path = settings::config_dir().join("cameo.log");
+        let _ = std::fs::create_dir_all(settings::config_dir());
+        // Start afresh when it gets big.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 4 << 20) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            builder.target(env_logger::Target::Pipe(Box::new(file)));
+        }
+    }
+    builder.init();
+}
+
+/// A message box (or stderr, where there's no way to show one).
+fn show_error(message: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Cameo")
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+/// Puts the NVIDIA DLLs from scripts/fetch-gpu-runtime.ps1 on PATH, so the CUDA and
+/// TensorRT providers can load them. Looks in `$CAMEO_GPU_RUNTIME`, then `gpu-runtime`
+/// next to the executable, then in the current directory.
+#[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
+fn add_gpu_runtime_to_path() {
+    let candidates =
+        [std::env::var_os("CAMEO_GPU_RUNTIME").map(PathBuf::from), Some(find_resource(Path::new("gpu-runtime")))];
+    let Some(dir) = candidates.into_iter().flatten().find(|d| d.join("cudart64_13.dll").exists()) else {
+        log::debug!("no gpu-runtime folder found; relying on PATH for the NVIDIA DLLs");
+        return;
+    };
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    log::info!("using NVIDIA runtime from {}", dir.display());
+    let mut paths = vec![dir];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    if let Ok(path) = std::env::join_paths(paths) {
+        // SAFETY: called at the top of main, before any other threads exist.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
+fn play(args: PlayArgs) -> anyhow::Result<()> {
+    let settings = Settings::load();
+    let items = playlist::expand(&args.videos)?;
+    let matte = args.matte.resolve(&settings);
+    let start = args.start.unwrap_or(0.0);
+
+    // Open the first video that works: its size is the window's.
+    let mut failures = 0;
+    let (mut index, provider) = loop {
+        let Some(video) = items.get(failures) else {
+            bail!("couldn't play any of the {} videos", items.len());
+        };
+        let opts = OpenOptions { matte: &matte, width: args.width, size: None, start, matter: None };
+        match open(video, opts) {
+            Ok(p) => break (failures, p),
+            Err(e) if items.len() > 1 => {
+                log::error!("skipping {}: {e:#}", video.display());
+                failures += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let info = provider.info();
+    let size = (info.width, info.height);
+
+    let overlay = Overlay::new()?;
+    let handle = overlay.handle();
+    let (controls, control_rx) = std::sync::mpsc::channel();
+
+    let looping = if args.looping {
+        true
+    } else if args.no_loop {
+        false
+    } else {
+        settings.looping
+    };
+    let mut session = Session {
+        volume: args.volume.map_or(settings.volume, |v| v as f32 / 100.0),
+        muted: args.mute || (settings.muted && args.volume.is_none()),
+        looping,
+        index,
+        items: items.len(),
+        on_change: Box::new(|_| {}),
+    };
+    let saver = Saver::default();
+    session.on_change = Box::new(saver.clone().into_callback());
+
+    // Decoding, matting and pacing run on their own thread; the window owns the main one.
+    let worker = std::thread::spawn(move || -> anyhow::Result<()> {
+        let mut provider = Some(provider);
+        let mut start = start;
+        let mut matter = None;
+        // Videos in a row that failed to open or play; stop when they all have.
+        let mut failed = 0;
+        let result = loop {
+            session.index = index;
+            let video = &items[index];
+            let opened = match provider.take() {
+                Some(p) => Ok(p),
+                None => {
+                    let opts = OpenOptions {
+                        matte: &matte,
+                        width: args.width,
+                        size: Some(size),
+                        start,
+                        matter: matter.take(),
+                    };
+                    open(video, opts)
+                }
+            };
+            let outcome = opened.and_then(|mut p| {
+                log::info!("playing {} ({} of {})", video.display(), index + 1, items.len());
+                let audio =
+                    cameo_audio::Audio::open(video, None, start, session.volume, session.muted).unwrap_or_else(|e| {
+                        log::warn!("playing without sound: {e:#}");
+                        None
+                    });
+                let outcome = player::run(&mut p, audio, &control_rx, &handle, &mut session);
+                matter = p.take_matter();
+                outcome
+            });
+            start = 0.0;
+            let outcome = match outcome {
+                Ok(o) => {
+                    failed = 0;
+                    o
+                }
+                Err(e) if items.len() > 1 => {
+                    log::error!("skipping {}: {e:#}", video.display());
+                    failed += 1;
+                    if failed >= items.len() {
+                        break Err(e.context("no video in the playlist would play"));
+                    }
+                    Outcome::Next
+                }
+                Err(e) => break Err(e),
+            };
+            let n = items.len();
+            index = match outcome {
+                Outcome::Closed => break Ok(()),
+                Outcome::Ended | Outcome::Next if index + 1 < n => index + 1,
+                Outcome::Ended | Outcome::Next if session.looping => 0,
+                Outcome::Ended | Outcome::Next => break Ok(()),
+                Outcome::Previous if index > 0 => index - 1,
+                Outcome::Previous => n - 1,
+            };
+        };
+        saver.flush(&session);
+        handle.finish();
+        result
+    });
+
+    let opts = OverlayOptions {
+        click_through: !args.interactive && settings.click_through,
+        scale: args.scale.unwrap_or(settings.scale),
+        position: args.pos,
+        opacity: args.opacity.unwrap_or(settings.opacity),
+        hotkey: Some(args.hotkey.unwrap_or(settings.hotkey))
+            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("none")),
+        stand: match args.stand {
+            Some(s) => s,
+            None => settings.stand.parse().unwrap_or_else(|e| {
+                log::warn!("ignoring stand = {:?} in the settings: {e}", settings.stand);
+                Stand::default()
+            }),
+        },
+    };
+    log::info!(
+        "click the subject (or press the hotkey) for controls: Space pause, Left/Right seek 5 s \
+         (Shift: 30 s), 0-9 jump, Up/Down or the wheel volume, M mute, R repeat, N/P next/previous, \
+         Esc unfocus, Q quit"
+    );
+    let ui = overlay.run(info, opts, move |c| {
+        let _ = controls.send(c);
+    });
+    let work = worker.join().map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
+    ui.and(work)
+}
+
+/// Saves volume, mute and repeat as they change, but at most twice a second (dragging the
+/// volume changes it many times); [`Saver::flush`] saves the last change.
+#[derive(Clone, Default)]
+struct Saver {
+    pending: Arc<AtomicBool>,
+}
+
+impl Saver {
+    const EVERY: Duration = Duration::from_millis(500);
+
+    fn into_callback(self) -> impl FnMut(&Session) + Send {
+        let mut last: Option<Instant> = None;
+        move |s: &Session| {
+            if last.is_some_and(|t| t.elapsed() < Self::EVERY) {
+                self.pending.store(true, Ordering::Relaxed);
+                return;
+            }
+            last = Some(Instant::now());
+            self.pending.store(false, Ordering::Relaxed);
+            save_session(s);
+        }
+    }
+
+    fn flush(&self, s: &Session) {
+        if self.pending.swap(false, Ordering::Relaxed) {
+            save_session(s);
+        }
+    }
+}
+
+fn save_session(s: &Session) {
+    let (volume, muted, looping) = (s.volume, s.muted, s.looping);
+    Settings::update(|saved| {
+        saved.volume = volume;
+        saved.muted = muted;
+        saved.looping = looping;
+    });
+}
+
+/// Waits until `provider` has frame `index` (for offline use of a buffered matte).
+fn wait_ready(provider: &mut dyn Provider, index: u64) -> anyhow::Result<()> {
+    while let Readiness::Buffering(_) = provider.readiness(index, false)? {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+impl Input {
+    fn open(&self, matte: &Matte) -> anyhow::Result<Box<dyn Provider>> {
+        open(&self.video, OpenOptions { matte, width: self.width, size: None, start: 0.0, matter: None })
+    }
+}
+
+fn bench(args: BenchArgs) -> anyhow::Result<()> {
+    let matte = args.input.matte.resolve(&Settings::load());
+    if let MatteKind::Matanyone2 = matte.kind {
+        return bench_buffered(args, &matte);
+    }
+    let matter = build_matter(&matte)?;
+    let decode =
+        DecodeOptions { width: args.input.width, size: matter.fixed_size(), looping: true, ..Default::default() };
+    let mut source = FfmpegSource::open(&args.input.video, decode)?;
+    let mut matter = matter;
+    let StreamInfo { width, height, fps, .. } = source.info();
+    let (mut decode, mut matte, mut n) = (Duration::ZERO, Duration::ZERO, 0u64);
+    // The first frame includes one-off setup (e.g. TensorRT engine build), so time it separately.
+    let mut warmup = None;
+    while n < args.frames + 1 {
+        let t0 = Instant::now();
+        let Some(mut frame) = source.next_frame()? else { break };
+        let t1 = Instant::now();
+        matter.process(&mut frame)?;
+        let t2 = Instant::now();
+        if warmup.is_none() {
+            warmup = Some(t2 - t0);
+        } else {
+            decode += t1 - t0;
+            matte += t2 - t1;
+        }
+        n += 1;
+    }
+    let n = n.saturating_sub(1).max(1) as f64;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n;
+    println!("{width}x{height} source @ {fps:.2} fps, matte={}, {} frames", matter.name(), n as u64);
+    println!("first frame (warm-up): {:.1} ms", warmup.unwrap_or_default().as_secs_f64() * 1000.0);
+    println!("decode: {:.2} ms/frame", ms(decode));
+    println!("matte:  {:.2} ms/frame", ms(matte));
+    if let Some(report) = matter.timing_report() {
+        println!("{report}");
+    }
+    println!(
+        "total:  {:.1} fps ({})",
+        1000.0 / (ms(decode) + ms(matte)),
+        if 1000.0 / (ms(decode) + ms(matte)) >= fps { "real-time" } else { "slower than real-time" }
+    );
+    Ok(())
+}
+
+/// Throughput of the buffered matte: mattes `--frames` frames from the start into the cache.
+fn bench_buffered(args: BenchArgs, matte: &Matte) -> anyhow::Result<()> {
+    let mut provider = args.input.open(matte)?;
+    let info = provider.info();
+    let n = info.frames.map_or(args.frames, |t| t.min(args.frames));
+    let start = Instant::now();
+    wait_ready(provider.as_mut(), 0)?;
+    let first = start.elapsed();
+    wait_ready(provider.as_mut(), n.saturating_sub(1))?;
+    let all = start.elapsed();
+    println!("{}x{} source @ {:.2} fps, matte=matanyone2, {n} frames", info.width, info.height, info.fps);
+    println!("start-up and first frame: {:.1} s", first.as_secs_f64());
+    let fps = (n.saturating_sub(1)) as f64 / (all - first).as_secs_f64().max(1e-9);
+    println!(
+        "matting: {fps:.1} fps ({})",
+        if fps >= info.fps { "real-time" } else { "slower than real-time: playback buffers" }
+    );
+    Ok(())
+}
+
+fn render(args: RenderArgs) -> anyhow::Result<()> {
+    let mut provider = args.input.open(&args.input.matte.resolve(&Settings::load()))?;
+    let info = provider.info();
+    let mut sink = export::Sink::create(&args.output, info)?;
+    let start = Instant::now();
+    let mut n = 0u64;
+    loop {
+        wait_ready(provider.as_mut(), n)?;
+        let Some(frame) = provider.next()? else { break };
+        sink.write(&frame)?;
+        n += 1;
+        if n.is_multiple_of(100) {
+            log::info!("{n} frames ({:.1} fps)", n as f64 / start.elapsed().as_secs_f64());
+        }
+    }
+    sink.finish()?;
+    log::info!("wrote {n} frames to {} in {:.1?}", args.output.display(), start.elapsed());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_strs(args: &[&str]) -> Result<Command, clap::Error> {
+        parse(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn bare_videos_play_and_nothing_launches() {
+        assert!(matches!(parse_strs(&[]), Ok(Command::Launch)));
+        let Ok(Command::Play(p)) = parse_strs(&["a.mp4", "b dir"]) else { panic!() };
+        assert_eq!(p.videos, [PathBuf::from("a.mp4"), PathBuf::from("b dir")]);
+        let Ok(Command::Play(p)) = parse_strs(&["--matte", "chroma", "--loop", "a.mp4"]) else { panic!() };
+        assert_eq!(p.matte.matte, Some(MatteKind::Chroma));
+        assert!(p.looping);
+        // Settings fill in what isn't given.
+        let s = Settings { matte: MatteKind::Matanyone2, ..Default::default() };
+        assert_eq!(p.matte.resolve(&s).kind, MatteKind::Chroma);
+        let Ok(Command::Play(p)) = parse_strs(&["play", "a.mp4"]) else { panic!() };
+        assert_eq!(p.matte.resolve(&s).kind, MatteKind::Matanyone2);
+        assert!(matches!(parse_strs(&["install"]), Ok(Command::Install)));
+        assert!(parse_strs(&["--help"]).is_err()); // shows help
+        assert!(parse_strs(&["play"]).is_err()); // needs a video
+    }
+}

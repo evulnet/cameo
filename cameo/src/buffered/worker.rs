@@ -49,6 +49,7 @@ pub fn spawn(cfg: &WorkerConfig) -> anyhow::Result<(WorkerInput, WorkerOutput)> 
         }
     };
     let mut cmd = Command::new(&cfg.python);
+    cameo_core::no_console(&mut cmd);
     // -u: unbuffered, so results arrive as soon as they're written.
     cmd.arg("-u").arg(&script).args(["--max-size", &cfg.max_size.to_string()]);
     if let Some(src) = &cfg.source {

@@ -194,8 +194,7 @@ mod imp {
                 &mut len,
             )
         };
-        status == 0
-            && String::from_utf16_lossy(&buf).trim_end_matches('\0').parse::<u32>().is_ok_and(|b| b >= 22000)
+        status == 0 && String::from_utf16_lossy(&buf).trim_end_matches('\0').parse::<u32>().is_ok_and(|b| b >= 22000)
     }
 
     pub fn spot() -> Option<Spot> {

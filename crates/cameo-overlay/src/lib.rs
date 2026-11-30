@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use cameo_core::{Frame, StreamInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
@@ -98,6 +98,17 @@ pub enum Control {
     SeekBy(f64),
     /// Jump to this fraction of the video, 0..1.
     SeekTo(f64),
+    /// Set the volume, 0..1.
+    SetVolume(f32),
+    /// Change the volume by this much (negative for quieter).
+    VolumeBy(f32),
+    ToggleMute,
+    /// Turn repeating (the video, or the whole playlist) on or off.
+    ToggleLoop,
+    /// The next video in the playlist.
+    Next,
+    /// The previous video in the playlist (or the start of this one, if it's been playing a while).
+    Previous,
 }
 
 /// Playback state shown in the seek bar.
@@ -111,6 +122,11 @@ pub struct PlaybackStatus {
     /// How much of each slice of the timeline is matted already, 0..255. Empty if
     /// matting happens live.
     pub ready: Vec<u8>,
+    /// Volume, 0..1; `None` if the video has no sound.
+    pub volume: Option<f32>,
+    pub muted: bool,
+    /// Repeating the video or playlist.
+    pub looping: bool,
 }
 
 pub enum OverlayEvent {
@@ -176,7 +192,8 @@ impl Overlay {
             hittest: true,
             cursor: None,
             modifiers: ModifiersState::empty(),
-            scrubbing: false,
+            drag: None,
+            volume_until: None,
             ui: gpu::Ui::default(),
             spot: None,
             placed: false,
@@ -200,6 +217,14 @@ const CURSOR_POLL: Duration = Duration::from_millis(16);
 const HIT_ALPHA: u8 = 96;
 /// How long the seek bar stays up after a seek.
 const SEEK_LINGER: Duration = Duration::from_millis(2500);
+/// Volume change per key press or wheel notch.
+const VOLUME_STEP: f32 = 0.05;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drag {
+    Seek,
+    Volume,
+}
 
 struct App {
     info: StreamInfo,
@@ -221,7 +246,10 @@ struct App {
     cursor: Option<PhysicalPosition<f64>>,
     modifiers: ModifiersState,
     /// Dragging the playhead.
-    scrubbing: bool,
+    /// Dragging the playhead or the volume knob.
+    drag: Option<Drag>,
+    /// Keep the volume bar up until then, after a change.
+    volume_until: Option<Instant>,
     ui: gpu::Ui,
     /// Where the subject should stand, while it hasn't been placed there yet.
     spot: Option<desktop::Spot>,
@@ -383,8 +411,8 @@ impl App {
     }
 
     /// A short seek bar just above the subject's head, centred on it. Its backdrop
-    /// reaches 4.4 bar heights left of the track (room for the pause icon) and 1.2 bar
-    /// heights around the rest (see shader.wgsl).
+    /// reaches 4.4 bar heights left of the track (room for the pause icon), 3.4 right of
+    /// it (the loop icon) and 1.2 above and below (see shader.wgsl).
     fn layout_bar(&self, subject: Option<[f32; 4]>) -> [f32; 4] {
         let Some(w) = &self.window else { return [0.0; 4] };
         let size = w.inner_size();
@@ -403,27 +431,61 @@ impl App {
             // No room above the head: over the lower legs.
             top = (sb - gap - pad - h).clamp(margin + pad, (ht - margin - pad - h).max(margin + pad));
         }
-        [left + left_pad, top, left + width - pad, top + h]
+        [left + left_pad, top, left + width - pad - 2.2 * h, top + h]
     }
 
     /// Generous hit area around the bar, so it's easy to click.
     fn on_bar(&self, p: PhysicalPosition<f64>) -> bool {
-        let [x0, y0, x1, y1] = self.bar_rect();
-        let slack = (y1 - y0) * 2.0;
-        let (x, y) = (p.x as f32, p.y as f32);
-        self.bar_visible() && x >= x0 - slack && x <= x1 + slack && y >= y0 - slack && y <= y1 + slack
+        self.bar_visible() && near(self.bar_rect(), p)
     }
 
     fn bar_fraction(&self, p: PhysicalPosition<f64>) -> f64 {
-        let [x0, _, x1, _] = self.bar_rect();
-        ((p.x as f32 - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) as f64
+        fraction(self.bar_rect(), p)
     }
 
     fn bar_visible(&self) -> bool {
         self.status.paused
-            || self.scrubbing
+            || self.drag.is_some()
             || self.status.buffering.is_some()
             || self.seek_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// With sound, a short volume bar under the seek bar, whenever that's up or the
+    /// volume has just changed.
+    fn volume_visible(&self) -> bool {
+        self.status.volume.is_some() && (self.bar_visible() || self.volume_until.is_some_and(|t| Instant::now() < t))
+    }
+
+    /// The volume bar's track, in window pixels: centred under the seek bar (over it if
+    /// there's no room below).
+    fn volume_rect(&self) -> [f32; 4] {
+        let Some(w) = &self.window else { return [0.0; 4] };
+        let [x0, y0, x1, y1] = self.bar_rect();
+        let unit = (w.scale_factor() as f32).max(1.0);
+        let h = y1 - y0;
+        let pad = 1.2 * h;
+        let gap = 6.0 * unit;
+        let track = (110.0 * unit).min(x1 - x0);
+        // The seek bar's backdrop spans x0 - 4.4h .. x1 + 3.4h; the volume bar's, track +
+        // 5.6h with the speaker on the left.
+        let centre = (x0 - 4.4 * h + x1 + pad + 2.2 * h) / 2.0;
+        let left = centre - (track + 5.6 * h) / 2.0 + 4.4 * h;
+        let below = y1 + pad + gap + pad;
+        let top =
+            if below + h + pad + 8.0 * unit <= w.inner_size().height as f32 { below } else { y0 - pad - gap - pad - h };
+        [left, top, left + track, top + h]
+    }
+
+    /// The loop toggle at the right end of the seek bar.
+    fn on_loop_icon(&self, p: PhysicalPosition<f64>) -> bool {
+        let [_, y0, x1, y1] = self.bar_rect();
+        let h = y1 - y0;
+        let (cx, cy) = (x1 + 2.1 * h, (y0 + y1) / 2.0);
+        self.bar_visible() && (p.x as f32 - cx).hypot(p.y as f32 - cy) <= 1.6 * h
+    }
+
+    fn on_volume(&self, p: PhysicalPosition<f64>) -> bool {
+        self.volume_visible() && near(self.volume_rect(), p)
     }
 
     /// Whether window pixel `p` shows the subject.
@@ -444,7 +506,7 @@ impl App {
     /// While clicks pass through, take the mouse only over the subject (and the seek bar
     /// when it's shown), so clicks anywhere else reach the windows underneath.
     fn poll_cursor(&mut self) {
-        if !self.opts.click_through || self.scrubbing {
+        if !self.opts.click_through || self.drag.is_some() {
             return;
         }
         let Some(w) = &self.window else { return };
@@ -460,7 +522,7 @@ impl App {
             (p.x >= 0.0 && p.y >= 0.0 && p.x < size.width as f64 && p.y < size.height as f64).then_some(p)
         });
         let take = match inside {
-            Some(p) => self.on_subject(p) || self.on_bar(p),
+            Some(p) => self.on_subject(p) || self.on_bar(p) || self.on_volume(p),
             // Mouse position unknown on this platform: take input only while focused.
             None if !cursor::AVAILABLE => self.focused,
             None => false,
@@ -479,7 +541,7 @@ impl App {
         self.focused = on;
         log::debug!("overlay {}", if on { "focused" } else { "unfocused" });
         if !on {
-            self.scrubbing = false;
+            self.drag = None;
         }
         self.refresh_ui();
     }
@@ -516,7 +578,8 @@ impl App {
 
     fn refresh_ui(&mut self) {
         let show_bar = self.bar_visible();
-        if !show_bar {
+        let show_volume = self.volume_visible();
+        if !show_bar && !show_volume {
             self.bar_anchor = None;
         } else if !self.bar_anchor.is_some_and(|(_, on_subject)| on_subject) {
             // Pin the bar where it appears; place it again once there's a subject.
@@ -530,6 +593,11 @@ impl App {
             buffering: self.status.buffering,
             paused: self.status.paused,
             bar: self.bar_rect(),
+            looping: self.status.looping,
+            show_volume,
+            volume: self.status.volume,
+            muted: self.status.muted,
+            volume_bar: self.volume_rect(),
         };
         if ui != self.ui {
             self.ui = ui;
@@ -561,6 +629,15 @@ impl App {
             Key::Character(c) if c == "j" => Control::SeekBy(-10.0),
             Key::Character(c) if c == "l" => Control::SeekBy(10.0),
             Key::Named(NamedKey::Home) => Control::SeekTo(0.0),
+            Key::Named(NamedKey::ArrowUp) => Control::VolumeBy(VOLUME_STEP),
+            Key::Named(NamedKey::ArrowDown) => Control::VolumeBy(-VOLUME_STEP),
+            Key::Character(c) if c.eq_ignore_ascii_case("m") => Control::ToggleMute,
+            Key::Character(c) if c.eq_ignore_ascii_case("r") => Control::ToggleLoop,
+            Key::Character(c) if c.eq_ignore_ascii_case("n") => Control::Next,
+            Key::Character(c) if c.eq_ignore_ascii_case("p") => Control::Previous,
+            Key::Named(NamedKey::MediaTrackNext) => Control::Next,
+            Key::Named(NamedKey::MediaTrackPrevious) => Control::Previous,
+            Key::Named(NamedKey::MediaPlayPause) => Control::TogglePause,
             Key::Character(c) if c.len() == 1 && c.as_bytes()[0].is_ascii_digit() => {
                 Control::SeekTo((c.as_bytes()[0] - b'0') as f64 / 10.0)
             }
@@ -570,11 +647,35 @@ impl App {
     }
 
     fn control(&mut self, c: Control) {
-        if matches!(c, Control::SeekBy(_) | Control::SeekTo(_)) {
-            self.seek_until = Some(Instant::now() + SEEK_LINGER);
+        let now = Instant::now();
+        match c {
+            Control::SeekBy(_) | Control::SeekTo(_) => self.seek_until = Some(now + SEEK_LINGER),
+            // Show the change straight away; the player's next status confirms it.
+            Control::SetVolume(v) => self.preview_volume(v),
+            Control::VolumeBy(d) => self.preview_volume(self.status.volume.unwrap_or(0.0) + d),
+            Control::ToggleMute => {
+                self.status.muted = !self.status.muted;
+                self.volume_until = Some(now + SEEK_LINGER);
+            }
+            Control::ToggleLoop => {
+                self.status.looping = !self.status.looping;
+                self.seek_until = Some(now + SEEK_LINGER);
+            }
+            Control::Next | Control::Previous => self.seek_until = Some(now + SEEK_LINGER),
+            Control::TogglePause => {}
         }
         (self.controls)(c);
         self.refresh_ui();
+    }
+
+    fn preview_volume(&mut self, v: f32) {
+        if let Some(volume) = &mut self.status.volume {
+            *volume = v.clamp(0.0, 1.0);
+            if v > 0.0 {
+                self.status.muted = false;
+            }
+        }
+        self.volume_until = Some(Instant::now() + SEEK_LINGER);
     }
 
     fn mouse_down(&mut self) {
@@ -584,9 +685,14 @@ impl App {
             self.set_focus(true);
         }
         match self.cursor {
+            Some(p) if self.on_loop_icon(p) => self.control(Control::ToggleLoop),
             Some(p) if self.on_bar(p) => {
-                self.scrubbing = true;
+                self.drag = Some(Drag::Seek);
                 self.preview_seek(p);
+            }
+            Some(p) if self.on_volume(p) => {
+                self.drag = Some(Drag::Volume);
+                self.control(Control::SetVolume(fraction(self.volume_rect(), p) as f32));
             }
             // Anywhere else that takes clicks: move the window by dragging.
             _ => {
@@ -620,8 +726,9 @@ impl ApplicationHandler<OverlayEvent> for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let poll = (self.opts.click_through && cursor::AVAILABLE).then(|| Instant::now() + CURSOR_POLL);
-        let hide_bar = self.seek_until.filter(|t| *t > Instant::now());
-        match poll.into_iter().chain(hide_bar).min() {
+        let now = Instant::now();
+        let hide = [self.seek_until, self.volume_until].into_iter().flatten().filter(|t| *t > now);
+        match poll.into_iter().chain(hide).min() {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
             None => el.set_control_flow(ControlFlow::Wait),
         }
@@ -641,10 +748,12 @@ impl ApplicationHandler<OverlayEvent> for App {
                 {
                     gpu.set_ready(&status.ready);
                 }
-                let scrub = self.status.progress;
+                let (progress, volume) = (self.status.progress, self.status.volume);
                 self.status = status;
-                if self.scrubbing {
-                    self.status.progress = scrub;
+                match self.drag {
+                    Some(Drag::Seek) => self.status.progress = progress,
+                    Some(Drag::Volume) => self.status.volume = volume,
+                    None => {}
                 }
                 self.refresh_ui();
             }
@@ -680,16 +789,30 @@ impl ApplicationHandler<OverlayEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
-                if self.scrubbing {
-                    self.preview_seek(position);
+                match self.drag {
+                    Some(Drag::Seek) => self.preview_seek(position),
+                    Some(Drag::Volume) => {
+                        self.control(Control::SetVolume(fraction(self.volume_rect(), position) as f32))
+                    }
+                    None => {}
                 }
             }
-            WindowEvent::CursorLeft { .. } if !self.scrubbing => self.cursor = None,
+            WindowEvent::CursorLeft { .. } if self.drag.is_none() => self.cursor = None,
+            WindowEvent::MouseWheel { delta, .. } if self.status.volume.is_some() => {
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                };
+                if notches != 0.0 {
+                    self.control(Control::VolumeBy(notches * VOLUME_STEP));
+                }
+            }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.mouse_down(),
-                ElementState::Released if self.scrubbing => {
-                    self.scrubbing = false;
-                    if let Some(p) = self.cursor {
+                ElementState::Released if self.drag.is_some() => {
+                    if self.drag.take() == Some(Drag::Seek)
+                        && let Some(p) = self.cursor
+                    {
                         let fraction = self.bar_fraction(p);
                         self.control(Control::SeekTo(fraction));
                     }
@@ -721,6 +844,18 @@ impl ApplicationHandler<OverlayEvent> for App {
             _ => {}
         }
     }
+}
+
+/// Where `p` falls along a track, 0..1.
+fn fraction([x0, _, x1, _]: [f32; 4], p: PhysicalPosition<f64>) -> f64 {
+    ((p.x as f32 - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) as f64
+}
+
+/// Whether `p` is on a track or close to it: a generous target, so it's easy to hit.
+fn near([x0, y0, x1, y1]: [f32; 4], p: PhysicalPosition<f64>) -> bool {
+    let slack = (y1 - y0) * 2.0;
+    let (x, y) = (p.x as f32, p.y as f32);
+    x >= x0 - slack && x <= x1 + slack && y >= y0 - slack && y <= y1 + slack
 }
 
 mod platform {

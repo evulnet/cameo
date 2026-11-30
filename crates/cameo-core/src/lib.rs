@@ -102,6 +102,17 @@ pub trait Matter: Send {
     }
 }
 
+/// Keeps a helper process (ffmpeg, Python) from opening a console window on Windows, which
+/// it would when cameo itself has none (`cameow`).
+pub fn no_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
