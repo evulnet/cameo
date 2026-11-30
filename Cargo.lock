@@ -361,6 +361,7 @@ dependencies = [
  "cameo-overlay",
  "clap",
  "eframe",
+ "egui",
  "env_logger",
  "log",
  "lz4_flex",

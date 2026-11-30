@@ -6,6 +6,7 @@
 //! seeded with a mask from RVM, and buffers again.
 
 mod cache;
+pub mod housekeeping;
 mod worker;
 
 use std::collections::VecDeque;
@@ -28,6 +29,8 @@ pub struct BufferOptions {
     pub worker: WorkerConfig,
     /// Directory for the matte cache.
     pub cache_root: PathBuf,
+    /// Keep the cache under this many bytes, deleting what was played longest ago.
+    pub cache_limit: Option<u64>,
     /// Start playing after at most this long, even if playback will have to stop and
     /// buffer again later. `None` waits until it can play to the end without stopping.
     pub max_wait: Option<Duration>,
@@ -81,6 +84,10 @@ impl Buffered {
         let key = cache_key(video, &info, &opts.worker)?;
         let path = opts.cache_root.join(key).join("alpha.cache");
         let cache = AlphaCache::open(&path, info.width, info.height)?;
+        housekeeping::touch(&path);
+        if let Some(limit) = opts.cache_limit {
+            housekeeping::trim(&opts.cache_root, limit, &path);
+        }
         if cache.len() > 0 {
             log::info!("matte cache has {} frames already ({})", cache.len(), path.display());
         }
@@ -453,7 +460,8 @@ pub fn default_cache_root() -> PathBuf {
         return dir;
     }
     let base = if cfg!(windows) {
-        env("LOCALAPPDATA")
+        // A folder of its own: %LOCALAPPDATA%\cameo also has MatAnyone 2's environment.
+        return env("LOCALAPPDATA").unwrap_or_else(std::env::temp_dir).join("cameo").join("cache");
     } else if cfg!(target_os = "macos") {
         env("HOME").map(|h| h.join("Library/Caches"))
     } else {
@@ -525,6 +533,7 @@ mod tests {
                 script: Some(fake.clone()),
             },
             cache_root: root.join(cache),
+            cache_limit: None,
             max_wait: None,
         };
         let open = |o: BufferOptions, start: u64| {

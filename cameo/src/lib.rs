@@ -234,6 +234,7 @@ struct Matte {
     ma2_size: u32,
     buffer_max: Option<f64>,
     cache_dir: Option<PathBuf>,
+    cache_limit_gb: f64,
 }
 
 impl MatteArgs {
@@ -249,6 +250,7 @@ impl MatteArgs {
             ma2_size: self.ma2.ma2_size.unwrap_or(s.ma2_size),
             buffer_max: self.ma2.buffer_max,
             cache_dir: self.ma2.cache_dir.clone().or_else(|| s.cache_dir.clone()),
+            cache_limit_gb: s.cache_limit_gb,
         }
     }
 }
@@ -378,6 +380,7 @@ fn buffer_options(args: &Matte) -> Option<buffered::BufferOptions> {
             script: None,
         },
         cache_root,
+        cache_limit: (args.cache_limit_gb > 0.0).then_some((args.cache_limit_gb * 1e9) as u64),
         max_wait: args.buffer_max.map(Duration::from_secs_f64),
     })
 }

@@ -24,6 +24,8 @@ pub struct Settings {
     pub ma2_source: Option<PathBuf>,
     pub ma2_size: u32,
     pub cache_dir: Option<PathBuf>,
+    /// Keep MatAnyone 2's matte cache under this size, deleting what was played longest ago.
+    pub cache_limit_gb: f64,
     /// Where along the taskbar the subject stands (see `cameo play --help`).
     pub stand: String,
     pub scale: f64,
@@ -49,6 +51,7 @@ impl Default for Settings {
             ma2_source: None,
             ma2_size: 720,
             cache_dir: None,
+            cache_limit_gb: 10.0,
             stand: "start".into(),
             scale: 1.0,
             opacity: 1.0,
@@ -128,7 +131,10 @@ pub fn data_dir() -> PathBuf {
     } else if cfg!(target_os = "macos") {
         home().join("Library/Application Support/cameo")
     } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("cameo")
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".local/share"))
+            .join("cameo")
     }
 }
 
