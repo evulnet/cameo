@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use anyhow::{Context, bail};
 
 const SCRIPT: &str = include_str!("../../../scripts/matanyone2_worker.py");
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -54,6 +54,7 @@ pub fn spawn(cfg: &WorkerConfig) -> anyhow::Result<(WorkerInput, WorkerOutput)> 
     cameo_core::no_console(&mut cmd);
     // -u: unbuffered, so results arrive as soon as they're written.
     cmd.arg("-u").arg(&script).args(["--max-size", &cfg.max_size.to_string()]);
+    cmd.args(["--refine-max", &super::REFINE_MAX.to_string()]);
     if let Some(src) = &cfg.source {
         let mut paths = vec![src.clone()];
         paths.extend(std::env::split_paths(&std::env::var_os("PYTHONPATH").unwrap_or_default()));
@@ -92,6 +93,12 @@ impl WorkerInput {
     /// Queues an RGB frame; its alpha comes back through [`WorkerOutput::read`].
     pub fn frame(&mut self, width: u32, height: u32, rgb: &[u8]) -> anyhow::Result<()> {
         self.message(b'F', width, height, rgb)
+    }
+
+    /// Goes back over the run's last `n` frames before the latest one, from the latest
+    /// one's matte; their alphas come back newest first, after those already queued.
+    pub fn refine(&mut self, width: u32, height: u32, n: u32) -> anyhow::Result<()> {
+        self.message(b'R', width, height, &n.to_le_bytes())
     }
 
     fn message(&mut self, kind: u8, width: u32, height: u32, data: &[u8]) -> anyhow::Result<()> {

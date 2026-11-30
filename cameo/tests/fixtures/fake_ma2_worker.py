@@ -17,9 +17,10 @@ def read(n):
     return buf
 
 
-out.write(b"CAMEOMA2" + struct.pack("<I", 1))
+out.write(b"CAMEOMA2" + struct.pack("<I", 2))
 out.flush()
 started = False
+history = []
 while True:
     kind = read(1)
     if kind == b"Q":
@@ -28,8 +29,17 @@ while True:
     if kind == b"S":
         read(w * h)
         started = True
+        history = []
     elif kind == b"F":
         rgb = read(w * h * 3)
         assert started, "frame before mask"
-        out.write(rgb[0::3])
+        history.append(rgb[0::3])
+        out.write(history[-1])
         out.flush()
+    elif kind == b"R":
+        (n,) = struct.unpack("<I", read(4))
+        assert n <= len(history) - 1, "going back further than the run"
+        for alpha in reversed(history[-1 - n:-1]):
+            out.write(alpha)
+        out.flush()
+        history = []

@@ -9,6 +9,10 @@ Protocol, all integers little-endian u32:
   cameo -> worker:
     b"S" w h + w*h bytes   start a new run with this mask (0/255) for its first frame
     b"F" w h + w*h*3 bytes RGB frame; the worker answers with w*h bytes of alpha
+    b"R" w h + n           go back over the run's last n frames before the latest one,
+                           newest first, in a second pass that starts from the latest
+                           one's matte instead of the rough first mask. The worker answers
+                           with n alphas (w*h bytes each). The run itself carries on.
     b"Q"                   quit
 Cameo may send several frames before reading their results; they come back in order.
 Errors go to stderr, and the worker exits.
@@ -20,13 +24,14 @@ MatAnyone 2 (https://github.com/pq-yang/MatAnyone2) is under the NTU S-Lab Licen
 non-commercial use only.
 """
 import argparse
+import collections
 import os
 import queue
 import struct
 import sys
 import threading
 
-PROTOCOL = 1
+PROTOCOL = 2
 
 
 def read_exact(stream, view):
@@ -307,6 +312,8 @@ def main():
     ap.add_argument("--max-size", type=int, default=720,
                     help="shorter side of the frames the model sees; larger is sharper and slower")
     ap.add_argument("--warmup", type=int, default=10, help="extra passes over each run's first frame")
+    ap.add_argument("--refine-max", type=int, default=150,
+                    help="most frames a run's start can be gone back over (they're kept on the GPU)")
     ap.add_argument("--device", default=None)
     ap.add_argument("--plain", action="store_true",
                     help="run MatAnyone 2's inference code as it is (much slower on CUDA)")
@@ -356,7 +363,7 @@ def main():
                 hdr = bytearray(8)
                 read_exact(inp, memoryview(hdr))
                 w, h = struct.unpack("<II", hdr)
-                n = w * h * 3 if kind == b"F" else w * h
+                n = w * h * 3 if kind == b"F" else 4 if kind == b"R" else w * h
                 buf = in_buf(n) if kind == b"F" else torch.empty(n, dtype=torch.uint8)
                 read_exact(inp, memoryview(buf.numpy())[:n])
                 inbox.put((bytes(kind), w, h, buf))
@@ -401,9 +408,33 @@ def main():
             return int(h / s * a.max_size), int(w / s * a.max_size)
         return h, w
 
+    def emit(core, prob, w, h, nh, nw):
+        """Sends a frame's alpha, at the frame's size."""
+        pha = core.output_prob_to_mask(prob).float()
+        if (nh, nw) != (h, w):
+            pha = F.interpolate(pha[None, None], size=(h, w), mode="bilinear")[0, 0]
+        pha = (pha.clamp(0, 1) * 255).round().to(torch.uint8).view(-1)
+        res = out_buf(w * h)
+        res[:w * h].copy_(pha, non_blocking=cuda)
+        done = None
+        if cuda:
+            done = torch.cuda.Event()
+            done.record()
+        outbox.put((done, res, w * h))
+
+    def closed_mask(m):
+        """MatAnyone 2's own clean-up of a first-frame mask (0/255, h x w numpy)."""
+        m = gen_erosion(gen_dilate(m, 10, 10), 10, 10)
+        return torch.from_numpy(np.ascontiguousarray(m)).float().to(dev)
+
     core = None
     mask = None
     first = False
+    # The run's frames so far (at the model's size, 8-bit, on the GPU) and the latest
+    # result, for going back over its start; dropped once it has been.
+    history = collections.deque(maxlen=a.refine_max + 1)
+    keep = False
+    last_prob = None
     autocast = torch.amp.autocast("cuda", enabled=cuda)
     try:
         with torch.inference_mode(), autocast:
@@ -411,14 +442,14 @@ def main():
                 kind, w, h, buf = item
                 nh, nw = inference_size(h, w)
                 if kind == b"S":
-                    m = buf.numpy().reshape(h, w)
-                    # Same clean-up as MatAnyone 2's own video pipeline.
-                    m = gen_erosion(gen_dilate(m, 10, 10), 10, 10)
-                    mask = torch.from_numpy(np.ascontiguousarray(m)).float().to(dev)
+                    mask = closed_mask(buf.numpy().reshape(h, w))
                     if (nh, nw) != (h, w):
                         mask = F.interpolate(mask[None, None], size=(nh, nw), mode="nearest")[0, 0]
                     core = InferenceCore(net, device=dev)
                     first = True
+                    history.clear()
+                    keep = True
+                    last_prob = None
                 elif kind == b"F":
                     if core is None:
                         raise RuntimeError("frame before the first mask")
@@ -429,6 +460,8 @@ def main():
                     img = rgb.view(h, w, 3).permute(2, 0, 1).float() / 255.0
                     if (nh, nw) != (h, w):
                         img = F.interpolate(img[None], size=(nh, nw), mode="area")[0]
+                    if keep:
+                        history.append((img * 255).round().to(torch.uint8))
                     if first:
                         core.step(img, mask, objects=[1])
                         for _ in range(a.warmup):
@@ -436,19 +469,27 @@ def main():
                         first = False
                     else:
                         prob = core.step(img)
-                    pha = core.output_prob_to_mask(prob).float()
-                    if (nh, nw) != (h, w):
-                        pha = F.interpolate(pha[None, None], size=(h, w), mode="bilinear")[0, 0]
-                    pha = (pha.clamp(0, 1) * 255).round().to(torch.uint8).view(-1)
-                    res = out_buf(w * h)
-                    res[:w * h].copy_(pha, non_blocking=cuda)
-                    done = None
+                    last_prob = prob
+                    emit(core, prob, w, h, nh, nw)
                     if cuda:
-                        done = torch.cuda.Event()
-                        done.record()
                         copied.synchronize()
                     free_in.put(buf)
-                    outbox.put((done, res, w * h))
+                elif kind == b"R":
+                    (n,) = struct.unpack("<I", bytes(buf.numpy()[:4]))
+                    if last_prob is None or n > len(history) - 1:
+                        raise RuntimeError(f"can't go back over {n} frames; {len(history) - 1} kept")
+                    frames = list(history)
+                    seed = frames[-1].float() / 255.0
+                    m = (core.output_prob_to_mask(last_prob) > 0.5).to(torch.uint8) * 255
+                    back = InferenceCore(net, device=dev)
+                    back.step(seed, closed_mask(m.cpu().numpy()), objects=[1])
+                    for _ in range(a.warmup):
+                        back.step(seed, first_frame_pred=True)
+                    for img8 in reversed(frames[-1 - n:-1]):
+                        emit(back, back.step(img8.float() / 255.0), w, h, nh, nw)
+                    del back, frames
+                    history.clear()
+                    keep = False
                 else:
                     raise RuntimeError(f"unknown message {kind!r}")
     finally:

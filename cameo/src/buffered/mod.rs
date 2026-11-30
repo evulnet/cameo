@@ -71,6 +71,11 @@ struct State {
     end: Option<u64>,
     stop: bool,
     rate: Rate,
+    /// The start of the run in progress, until it has been gone back over (see
+    /// `REFINE_SECONDS`): matted, but not as well as it will be.
+    refining: Option<std::ops::Range<u64>>,
+    /// Frames gone back over so far.
+    refined: u64,
 }
 
 impl Buffered {
@@ -161,14 +166,20 @@ impl Provider for Buffered {
     }
 
     fn readiness(&mut self, index: u64, lead: bool) -> anyhow::Result<Readiness> {
-        let (rate, loading, error, end) = {
+        let (rate, loading, error, end, refining) = {
             let st = self.shared.state.lock().unwrap();
-            (st.rate.fps(), st.loading, st.error.clone(), st.end)
+            (st.rate.fps(), st.loading, st.error.clone(), st.end, st.refining.clone())
         };
         if end.is_some_and(|e| index >= e) {
             return Ok(Readiness::Ready); // the end: the next frame is None
         }
-        let have = self.shared.cache.first_missing(index) - index;
+        let mut have = self.shared.cache.first_missing(index) - index;
+        // Frames about to be matted again better don't count (unless the producer's gone).
+        if let Some(r) = refining.filter(|_| error.is_none())
+            && r.end > index
+        {
+            have = have.min(r.start.saturating_sub(index));
+        }
         let remaining = end.or(self.shared.total).map(|t| t.saturating_sub(index));
         if let Some(e) = error {
             // Without the producer, only what's cached can play.
@@ -299,6 +310,22 @@ impl Rate {
     }
 }
 
+/// How far a run of MatAnyone 2 goes before going back over its start: its first frames
+/// come from RVM's rough mask and are the worst of it, while by then it has a good matte
+/// of the subject and has seen the scene. At most `REFINE_MAX` frames (the worker keeps
+/// them on the GPU meanwhile); runs shorter than `REFINE_MIN` are left as they are.
+const REFINE_SECONDS: f64 = 3.0;
+pub(crate) const REFINE_MAX: u64 = 150;
+const REFINE_MIN: u64 = 12;
+
+/// What the worker's next result is for.
+enum Sent {
+    /// A frame of the run.
+    Frame(u64),
+    /// A frame of the start of the run from `run`, gone back over; `run` itself comes last.
+    Refined { index: u64, run: u64 },
+}
+
 /// The producer: keeps the worker busy matting frames from the last requested position
 /// onwards, skipping frames already in the cache.
 fn produce(
@@ -311,27 +338,44 @@ fn produce(
     let mut source = FfmpegSource::open(video, decode)?;
     let info = source.info();
     let (w, h) = (info.width, info.height);
+    // CAMEO_MA2_NO_REFINE=1 leaves runs' starts as they are, to compare.
+    let refine_len = match std::env::var_os("CAMEO_MA2_NO_REFINE") {
+        Some(_) => 0,
+        None => ((REFINE_SECONDS * info.fps).round() as u64).clamp(REFINE_MIN, REFINE_MAX),
+    };
     let (mut input, mut output) = worker::spawn(cfg)?;
     shared.state.lock().unwrap().loading = false;
     log::info!("MatAnyone 2 ready");
 
-    // Frames sent to the worker, in order, so results can be matched up.
-    let (sent_tx, sent_rx) = std::sync::mpsc::channel::<u64>();
+    // What's been sent to the worker, in order, so results can be matched up.
+    let (sent_tx, sent_rx) = std::sync::mpsc::channel::<Sent>();
     let reader = {
         let shared = shared.clone();
         std::thread::Builder::new().name("matanyone2-out".into()).spawn(move || -> anyhow::Result<()> {
             let mut alpha = vec![0; w as usize * h as usize];
-            for index in sent_rx {
+            for sent in sent_rx {
                 if !output.read(&mut alpha) {
                     anyhow::bail!("the MatAnyone 2 worker stopped; see its messages above");
                 }
-                shared.cache.insert(index, &alpha)?;
-                let mut st = shared.state.lock().unwrap();
-                st.rate.add(Instant::now());
-                if index.is_multiple_of(100)
-                    && let Some(fps) = st.rate.measured()
-                {
-                    let _ = std::fs::write(&shared.rate_file, format!("{fps:.2}"));
+                match sent {
+                    Sent::Frame(index) => {
+                        shared.cache.insert(index, &alpha)?;
+                        let mut st = shared.state.lock().unwrap();
+                        st.rate.add(Instant::now());
+                        if index.is_multiple_of(100)
+                            && let Some(fps) = st.rate.measured()
+                        {
+                            let _ = std::fs::write(&shared.rate_file, format!("{fps:.2}"));
+                        }
+                    }
+                    Sent::Refined { index, run } => {
+                        shared.cache.insert(index, &alpha)?;
+                        let mut st = shared.state.lock().unwrap();
+                        st.refined += 1;
+                        if index == run && st.refining.as_ref().is_some_and(|r| r.start == run) {
+                            st.refining = None;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -341,9 +385,39 @@ fn produce(
     // Next frame to send, and whether the worker is in a run that continues to it.
     let mut next: Option<u64> = None;
     let mut seeded = false;
-    // Where the worker's current run started.
+    // Where the worker's current run started, and whether its start is still to be gone
+    // back over.
     let mut run_start = 0;
+    let mut to_refine = false;
     let mut rgb = vec![0u8; w as usize * h as usize * 3];
+    let lost = || anyhow::anyhow!("lost the MatAnyone 2 reader");
+    // Ends the run from `run_start`, which got to `next - 1`: goes back over its start if it's still to be.
+    let finish =
+        |input: &mut worker::WorkerInput, to_refine: &mut bool, run_start: u64, next: u64| -> anyhow::Result<()> {
+            if !std::mem::take(to_refine) {
+                return Ok(());
+            }
+            let last = next.saturating_sub(1);
+            let n = last.saturating_sub(run_start);
+            if n < REFINE_MIN {
+                let mut st = shared.state.lock().unwrap();
+                if st.refining.as_ref().is_some_and(|r| r.start == run_start) {
+                    st.refining = None;
+                }
+                return Ok(());
+            }
+            log::debug!(
+                "going back over {} to {}",
+                format_time(run_start as f64 / info.fps),
+                format_time(last as f64 / info.fps)
+            );
+            shared.state.lock().unwrap().refining = Some(run_start..last);
+            input.refine(w, h, n as u32)?;
+            for index in (run_start..last).rev() {
+                sent_tx.send(Sent::Refined { index, run: run_start }).map_err(|_| lost())?;
+            }
+            Ok(())
+        };
     let result = loop {
         // Follow the player's latest seek.
         let request = {
@@ -369,17 +443,30 @@ fn produce(
             // would start from a rough mask again.
             let carry_on = seeded && next.is_some_and(|n| (run_start..=n).contains(&start));
             if !carry_on {
+                // Playback is elsewhere now, so the run's start is left as it is.
+                if std::mem::take(&mut to_refine) {
+                    let mut st = shared.state.lock().unwrap();
+                    if st.refining.as_ref().is_some_and(|r| r.start == run_start) {
+                        st.refining = None;
+                    }
+                }
                 next = Some(start);
                 seeded = false;
             }
         }
         let Some(index) = next else { continue };
         if shared.state.lock().unwrap().end.is_some_and(|e| index >= e) {
+            if let Err(e) = finish(&mut input, &mut to_refine, run_start, index) {
+                break Err(e);
+            }
             next = None;
             continue;
         }
         if shared.cache.contains(index) {
             // Ran into frames matted earlier: carry on after them.
+            if let Err(e) = finish(&mut input, &mut to_refine, run_start, index) {
+                break Err(e);
+            }
             next = Some(shared.cache.first_missing(index));
             seeded = false;
             continue;
@@ -389,6 +476,9 @@ fn produce(
         }
         let Some(frame) = source.next_frame()? else {
             // The end of the video (possibly earlier than its estimated length).
+            if let Err(e) = finish(&mut input, &mut to_refine, run_start, index) {
+                break Err(e);
+            }
             let mut st = shared.state.lock().unwrap();
             st.end = Some(st.end.map_or(index, |e| e.min(index)));
             next = None;
@@ -406,9 +496,14 @@ fn produce(
                 log::warn!("RVM found no one in this frame to start from; the matte may be empty");
             }
             input.start(w, h, &mask)?;
-            shared.state.lock().unwrap().rate.restart();
+            let mut st = shared.state.lock().unwrap();
+            st.rate.restart();
+            // Playback waits for the start to be gone back over.
+            st.refining = (refine_len > 0).then(|| index..index + refine_len);
+            drop(st);
             seeded = true;
             run_start = index;
+            to_refine = refine_len > 0;
         }
         for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
             dst.copy_from_slice(&src[..3]);
@@ -416,10 +511,16 @@ fn produce(
         if let Err(e) = input.frame(w, h, &rgb) {
             break Err(e);
         }
-        if sent_tx.send(index).is_err() {
-            break Err(anyhow::anyhow!("lost the MatAnyone 2 reader"));
+        if sent_tx.send(Sent::Frame(index)).is_err() {
+            break Err(lost());
         }
         next = Some(index + 1);
+        if to_refine
+            && index - run_start >= refine_len
+            && let Err(e) = finish(&mut input, &mut to_refine, run_start, index + 1)
+        {
+            break Err(e);
+        }
     };
     drop(sent_tx);
     drop(input);
@@ -585,6 +686,9 @@ mod tests {
             b.seek(b.shared.cache.first_missing(0).min(99)).unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Each run's start was gone back over (the fake worker's results for those are
+        // the frames' own red channels too, so `check` shows they went to the right frames).
+        assert!(b.shared.state.lock().unwrap().refined > 0, "no run's start was gone back over");
         drop(b);
 
         // A later session plays from the cache, even with no working worker.
