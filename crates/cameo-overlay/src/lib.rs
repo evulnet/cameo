@@ -198,6 +198,10 @@ impl Overlay {
             ui: gpu::Ui::default(),
             spot: None,
             placed: false,
+            placing_since: None,
+            moved_by_user: false,
+            offscreen_since: None,
+            place_checked: None,
             previous: None,
             bar_anchor: None,
             seek_until: None,
@@ -211,6 +215,16 @@ impl Overlay {
         }
     }
 }
+
+/// The share of the frame a subject covers before the window is placed by it: less is
+/// likely a title card or a speck. After `PLACE_WAIT`, any subject will do.
+const MIN_COVER: f32 = 0.005;
+const PLACE_WAIT: Duration = Duration::from_secs(5);
+/// How long the subject can be mostly off screen before the window is placed again.
+const OFFSCREEN_GRACE: Duration = Duration::from_secs(2);
+/// Space between the subject (or its seek bar) and the sides of the screen, in points.
+const SIDE_MARGIN: f64 = 32.0;
+const PLACE_CHECK: Duration = Duration::from_millis(100);
 
 /// How often to check what's under the mouse while clicks pass through.
 const CURSOR_POLL: Duration = Duration::from_millis(16);
@@ -256,6 +270,14 @@ struct App {
     spot: Option<desktop::Spot>,
     /// Moved so the subject stands on `spot` (or the user chose the position).
     placed: bool,
+    /// When frames started showing while not yet placed.
+    placing_since: Option<Instant>,
+    /// The user chose the position or dragged the window: don't move it again.
+    moved_by_user: bool,
+    /// Since when the subject's been mostly off screen.
+    offscreen_since: Option<Instant>,
+    /// When `place` last looked for the subject.
+    place_checked: Option<Instant>,
     /// The window that had keyboard focus before the overlay, to give it back.
     previous: Option<desktop::WindowRef>,
     /// Where the seek bar is while it's shown (it stays put so it's easy to hit), and
@@ -328,6 +350,7 @@ impl App {
     fn position(&mut self, el: &ActiveEventLoop, size: PhysicalSize<u32>) -> Option<PhysicalPosition<i32>> {
         if let Some((x, y)) = self.opts.position {
             self.placed = true;
+            self.moved_by_user = true;
             return Some(PhysicalPosition::new(x, y));
         }
         let spot = desktop::spot().or_else(|| {
@@ -362,28 +385,78 @@ impl App {
 
     /// The subject in window pixels, from the frame on screen.
     fn subject_rect(&self) -> Option<[f32; 4]> {
+        self.subject().map(|(r, _)| r)
+    }
+
+    /// The subject in window pixels, and the share of the frame it covers.
+    fn subject(&self) -> Option<([f32; 4], f32)> {
         let (frame, w) = (self.shown.as_ref()?, self.window.as_ref()?);
         let b = desktop::subject_bounds(&frame.rgba, frame.width, frame.height, HIT_ALPHA)?;
         let size = w.inner_size();
         let sx = size.width as f32 / frame.width.max(1) as f32;
         let sy = size.height as f32 / frame.height.max(1) as f32;
-        Some([b.left as f32 * sx, b.top as f32 * sy, b.right as f32 * sx, b.bottom as f32 * sy])
+        let cover = b.area as f32 / (frame.width as f32 * frame.height as f32).max(1.0);
+        Some(([b.left as f32 * sx, b.top as f32 * sy, b.right as f32 * sx, b.bottom as f32 * sy], cover))
     }
 
-    /// Once the first frame with a subject is on screen, move the window so the subject's
-    /// feet are on the taskbar and it's over the Start button (but entirely on screen).
-    fn place(&mut self) {
-        if self.placed {
-            return;
+    /// Moves the window so the subject's feet are on the taskbar and it's over the Start
+    /// button, with it and its seek bar entirely on screen. Waits for a subject big enough
+    /// to go by (not a speck of a title card), and does it again if the subject ends up
+    /// off screen without the user moving it there. True if it moved.
+    fn place(&mut self) -> bool {
+        let now = Instant::now();
+        // Finding the subject scans the whole frame: not every frame.
+        if (self.placed && self.moved_by_user) || self.place_checked.is_some_and(|t| now - t < PLACE_CHECK) {
+            return false;
         }
-        let (Some(spot), Some(rect), Some(w)) = (self.spot, self.subject_rect(), &self.window) else { return };
+        self.place_checked = Some(now);
+        let subject = self.subject();
+        let big = subject.is_some_and(|(_, cover)| cover >= MIN_COVER);
+        if self.placed {
+            if self.moved_by_user || !big || !self.subject_offscreen() {
+                self.offscreen_since = None;
+                return false;
+            }
+            let since = *self.offscreen_since.get_or_insert(now);
+            if now - since < OFFSCREEN_GRACE {
+                return false;
+            }
+            log::debug!("the subject is off screen; placing it again");
+            self.offscreen_since = None;
+        } else {
+            let since = *self.placing_since.get_or_insert(now);
+            if !big && (subject.is_none() || now - since < PLACE_WAIT) {
+                return false;
+            }
+        }
+        let (Some(spot), Some((rect, _)), Some(w)) = (self.spot, subject, &self.window) else { return false };
         self.placed = true;
-        let margin = (8.0 * w.scale_factor()) as i32;
+        if let Some(frame) = &self.shown {
+            log::debug!("placing on a frame with {}", describe(frame));
+        }
+        // Keep the seek bar's backdrop on screen too, and clear of the screen's edges.
+        let [bl, br] = self.bar_backdrop(Some(rect));
+        let margin = (SIDE_MARGIN * w.scale_factor()) as i32;
         let [l, _, r, bottom] = rect.map(|v| v.round() as i32);
-        let x = self.window_x(spot, w.inner_size().width as i32, [l, r], margin);
+        let span = [l.min(bl.round() as i32), r.max(br.round() as i32)];
+        let x = self.window_x(spot, w.inner_size().width as i32, span, margin);
         let pos = PhysicalPosition::new(x, spot.floor - bottom);
         log::debug!("moving the overlay to {pos:?} so the subject stands on the taskbar");
         w.set_outer_position(pos);
+        true
+    }
+
+    /// Whether most of the subject is outside the screen it was put on.
+    fn subject_offscreen(&self) -> bool {
+        let (Some(spot), Some(rect), Some(w)) = (self.spot, self.subject_rect(), &self.window) else { return false };
+        let Ok(pos) = w.inner_position() else { return false };
+        let [l, t, r, b] = rect;
+        let (l, r) = (pos.x as f32 + l, pos.x as f32 + r);
+        let (t, b) = (pos.y as f32 + t, pos.y as f32 + b);
+        let across = (r.min(spot.right as f32) - l.max(spot.left as f32)).max(0.0);
+        // The floor is the taskbar's top; the screen goes a little further down.
+        let up = (b.min(spot.floor as f32 + 64.0) - t.max(0.0)).max(0.0);
+        across < (r - l) / 2.0 || up < (b - t) / 2.0
     }
 
     fn fail(&mut self, el: &ActiveEventLoop, e: anyhow::Error) {
@@ -433,6 +506,14 @@ impl App {
             top = (sb - gap - pad - h).clamp(margin + pad, (ht - margin - pad - h).max(margin + pad));
         }
         [left + left_pad, top, left + width - pad - 2.2 * h, top + h]
+    }
+
+    /// The left and right edges of the seek bar's backdrop for `subject`, in window pixels.
+    fn bar_backdrop(&self, subject: Option<[f32; 4]>) -> [f32; 2] {
+        let unit = self.window.as_ref().map_or(1.0, |w| (w.scale_factor() as f32).max(1.0));
+        let h = 6.0 * unit;
+        let [l, _, r, _] = self.layout_bar(subject);
+        [l - 4.4 * h, r + 3.4 * h]
     }
 
     /// Generous hit area around the bar, so it's easy to click.
@@ -697,6 +778,7 @@ impl App {
             }
             // Anywhere else that takes clicks: move the window by dragging.
             _ => {
+                self.moved_by_user = true;
                 let _ = w.drag_window();
             }
         }
@@ -842,13 +924,7 @@ impl ApplicationHandler<OverlayEvent> for App {
                     FIRST.call_once(|| log::debug!("first frame read back from the GPU: {}", describe(&frame)));
                     self.shown = Some(frame);
                 }
-                if let Some(frame) = &self.shown
-                    && !self.placed
-                {
-                    log::debug!("first frame: {}", describe(frame));
-                }
-                if self.shown.is_some() && !self.placed {
-                    self.place();
+                if self.shown.is_some() && self.place() {
                     self.refresh_ui();
                 }
                 let (Some(gpu), Some(window)) = (&mut self.gpu, &self.window) else { return };

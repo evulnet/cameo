@@ -49,6 +49,8 @@ pub struct Bounds {
     pub top: u32,
     pub right: u32,
     pub bottom: u32,
+    /// How many pixels inside count.
+    pub area: u32,
 }
 
 /// The box around pixels with alpha of at least `min_alpha`. Rows and columns with only
@@ -74,7 +76,8 @@ pub fn subject_bounds(rgba: &[u8], width: u32, height: u32, min_alpha: u8) -> Op
     let bottom = rows.iter().rposition(|n| *n >= min_row)?;
     let left = cols.iter().position(|n| *n >= min_col)?;
     let right = cols.iter().rposition(|n| *n >= min_col)?;
-    Some(Bounds { left: left as u32, top: top as u32, right: right as u32 + 1, bottom: bottom as u32 + 1 })
+    let area = rows[top..=bottom].iter().sum();
+    Some(Bounds { left: left as u32, top: top as u32, right: right as u32 + 1, bottom: bottom as u32 + 1, area })
 }
 
 #[cfg(target_os = "windows")]
@@ -268,7 +271,7 @@ mod tests {
         }
         set(95, 2); // a lone speck
         let b = subject_bounds(&rgba, w, h, 96).unwrap();
-        assert_eq!(b, Bounds { left: 30, top: 10, right: 50, bottom: 70 });
+        assert_eq!(b, Bounds { left: 30, top: 10, right: 50, bottom: 70, area: 20 * 60 });
         assert_eq!(subject_bounds(&vec![0; (w * h * 4) as usize], w, h, 96), None);
     }
 }

@@ -291,7 +291,16 @@ fn rvm(args: &Matte) -> anyhow::Result<Box<dyn Matter>> {
         Accel::Directml => Accelerator::DirectMl,
     };
     let opts = RvmOptions { accelerator, downsample_ratio: args.ratio, ..Default::default() };
-    Ok(Box::new(Rvm::load(&args.model, opts)?))
+    match Rvm::load(&args.model, opts.clone()) {
+        Ok(rvm) => Ok(Box::new(rvm)),
+        // For MatAnyone 2, RVM only finds the subject in one frame per run, so any
+        // accelerator will do.
+        Err(e) if args.kind == MatteKind::Matanyone2 && accelerator != Accelerator::Auto => {
+            log::warn!("{e:#}; finding the subject for MatAnyone 2 with the automatic accelerator instead");
+            Ok(Box::new(Rvm::load(&args.model, RvmOptions { accelerator: Accelerator::Auto, ..opts })?))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(not(feature = "onnx"))]

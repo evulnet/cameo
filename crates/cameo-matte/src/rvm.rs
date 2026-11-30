@@ -257,7 +257,16 @@ fn open_session(env: &Environment, acc: Accelerator, model: &Path) -> ort::Resul
         Session::builder(env)?.with_execution_providers(eps)?.commit_from_file(model)
     };
     if acc != Accelerator::Auto {
-        return open(providers(acc, model));
+        return open(providers(acc, model)).map_err(|e| {
+            if acc == Accelerator::TensorRt && e.to_string().contains("has no shape specified") {
+                ort::Error::new(format!(
+                    "TensorRT needs a model made for one resolution (scripts/prepare_model.py --width W --height H \
+                     --rgba-io), or use --accel cuda. ({e})"
+                ))
+            } else {
+                e
+            }
+        });
     }
     let mut tries: Vec<Accelerator> = Vec::new();
     if cfg!(feature = "tensorrt") {

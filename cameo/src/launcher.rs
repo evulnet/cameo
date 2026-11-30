@@ -340,6 +340,18 @@ impl Launcher {
                     }
                 });
                 ui.end_row();
+                let note = if s.accel == Accel::Tensorrt && !made_for_one_size(&s.model) {
+                    Some("TensorRT needs a model made for one resolution (scripts/prepare_model.py).")
+                } else if s.matte == MatteKind::Matanyone2 {
+                    Some("For RVM, which finds the subject; MatAnyone 2 itself runs in PyTorch.")
+                } else {
+                    None
+                };
+                if let Some(note) = note {
+                    ui.label("");
+                    ui.label(egui::RichText::new(note).weak().small());
+                    ui.end_row();
+                }
             }
 
             if s.matte == MatteKind::Matanyone2 {
@@ -350,8 +362,9 @@ impl Launcher {
                 path_field(ui, &mut s.ma2_source, "matanyone2-env/MatAnyone2 (automatic)", true);
                 ui.end_row();
                 ui.label("Detail");
-                ui.add(egui::Slider::new(&mut s.ma2_size, 360..=1080).step_by(60.0).suffix(" px"))
-                    .on_hover_text("Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at three times the speed.");
+                ui.add(egui::Slider::new(&mut s.ma2_size, 360..=1080).step_by(60.0).suffix(" px")).on_hover_text(
+                    "Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at twice the speed.",
+                );
                 ui.end_row();
             }
         });
@@ -458,5 +471,29 @@ impl eframe::App for Launcher {
 
     fn on_exit(&mut self) {
         self.save();
+    }
+}
+
+/// Whether a model's name says it's specialized to one resolution, like
+/// `rvm_mobilenetv3_1920x1080_r0.267_fp16_rgba.onnx`.
+fn made_for_one_size(model: &std::path::Path) -> bool {
+    let name = model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    name.split(['_', '.', '-']).any(|part| {
+        part.split_once('x').is_some_and(|(w, h)| {
+            !w.is_empty() && !h.is_empty() && w.bytes().chain(h.bytes()).all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::made_for_one_size;
+    use std::path::Path;
+
+    #[test]
+    fn tells_specialized_models_by_name() {
+        assert!(made_for_one_size(Path::new("models/rvm_mobilenetv3_1920x1080_r0.267_fp16_rgba.onnx")));
+        assert!(!made_for_one_size(Path::new("models/rvm_mobilenetv3_fp32.onnx")));
+        assert!(!made_for_one_size(Path::new("x.onnx")));
     }
 }
