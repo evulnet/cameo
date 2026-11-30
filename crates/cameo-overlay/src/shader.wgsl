@@ -30,8 +30,8 @@ struct Params {
     // Progress towards enough buffered matte to play, 0..1; negative when not buffering.
     buffering: f32,
     paused: f32,
-    // Window width in pixels.
-    window_width: f32,
+    // The video's width in window pixels.
+    video_width: f32,
     // Seek bar track in window pixels: x0, y0, x1, y1.
     bar: vec4<f32>,
     // Volume bar track in window pixels.
@@ -49,10 +49,12 @@ struct Params {
     // Nobody's in the picture: a warning sign's centre (window pixels) and size (0 hides it).
     nobody: vec4<f32>,
     // A shadow under the subject: style (0 none, 1 ground, 2 drop), strength, softness
-    // (ground; 0..1) or blur radius (drop; window pixels), window height.
+    // (ground; 0..1) or blur radius (drop; window pixels), the video's height.
     shadow: vec4<f32>,
     // Ground: the oval's centre and half axes; drop: its offset. Window pixels.
     shadow_shape: vec4<f32>,
+    // Where the video is in the window (x0, y0, x1, y1), with room around it for the shadow.
+    video: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -90,7 +92,7 @@ fn alpha_at(p: vec2<f32>) -> f32 {
 // itself is transparent. Reaches about 4 window pixels out, whatever the overlay's scale.
 fn outline(uv: vec2<f32>) -> f32 {
     let dims = vec2<f32>(textureDimensions(frame_tex));
-    let step = 2.0 * dims.x / max(params.window_width, 1.0);
+    let step = 2.0 * dims.x / max(params.video_width, 1.0);
     let center = uv * dims;
     var near = 0.0;
     for (var k = 0; k < 12; k++) {
@@ -272,8 +274,8 @@ fn shadow(p: vec2<f32>) -> f32 {
     }
     // The silhouette moved by the offset, blurred over a disc: a spiral of taps, turned
     // a little differently at each pixel so that a few taps don't show as rings.
-    let size = vec2<f32>(params.window_width, s.w);
-    let base = (p - g.xy) / size;
+    let size = params.video.zw - params.video.xy;
+    let base = (p - g.xy - params.video.xy) / size;
     let r = s.z / size;
     let turn = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     let n = 24;
@@ -291,9 +293,14 @@ fn shadow(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    var c = subject(in.uv);
-    if params.highlight > 0.5 {
-        c = over(c, rgba(ACCENT, outline(in.uv) * 0.9));
+    // The video's part of the window; the rest is room for the shadow.
+    let uv = (in.pos.xy - params.video.xy) / (params.video.zw - params.video.xy);
+    var c = vec4<f32>(0.0);
+    if all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) {
+        c = subject(uv);
+        if params.highlight > 0.5 {
+            c = over(c, rgba(ACCENT, outline(uv) * 0.9));
+        }
     }
     if params.shadow.x > 0.5 && c.a < 0.999 {
         c = over(c, rgba(vec3<f32>(0.0), shadow(in.pos.xy)));

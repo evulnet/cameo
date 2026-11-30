@@ -261,8 +261,8 @@ On screen (and in screengrabs, but not in saved videos):
   light. `--shadow-strength` and `--shadow-softness` (0 to 1) set how dark and blurred it
   is; for a drop shadow, `--shadow-angle` is where the light comes from (degrees from
   straight above; -45, the default, is the top left) and `--shadow-distance` how far it
-  falls (a share of the video's height, 0.03 by default). It's drawn inside the video's
-  frame, so a subject whose feet are at the very bottom shows only the top of an oval.
+  falls (a share of the video's height, 0.03 by default). The window leaves room around
+  the video for it, so it isn't cut off where the subject reaches the edge of the frame.
 
 ## How it works
 

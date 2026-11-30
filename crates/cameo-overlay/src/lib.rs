@@ -40,7 +40,8 @@ pub struct OverlayOptions {
     pub click_through: bool,
     /// Window size as a fraction of the video's size.
     pub scale: f64,
-    /// Top-left position in physical pixels. If `None`, the subject stands on the taskbar.
+    /// The video's top-left position in physical pixels. If `None`, the subject stands on
+    /// the taskbar.
     pub position: Option<(i32, i32)>,
     /// Overall opacity multiplier, 0..1.
     pub opacity: f32,
@@ -233,6 +234,7 @@ impl Overlay {
             nobody_since: None,
             last_subject: None,
             feet: None,
+            pad: [0; 4],
             flash_until: None,
             moved_by_user: false,
             placed_at: None,
@@ -332,6 +334,8 @@ struct App {
     last_subject: Option<[f32; 4]>,
     /// The subject's feet in window pixels (left, right, bottom), while there's somebody.
     feet: Option<[f32; 3]>,
+    /// Room around the video in the window for the shadow (left, top, right, bottom).
+    pad: [u32; 4],
     /// The user chose the position or dragged the window: don't move it again.
     moved_by_user: bool,
     /// Where the window was last put, to tell when the user has dragged it.
@@ -355,10 +359,13 @@ struct App {
 
 impl App {
     fn create_window(&mut self, el: &ActiveEventLoop) -> anyhow::Result<()> {
-        let size = PhysicalSize::new(
+        let video = (
             (self.info.width as f64 * self.opts.scale).round().max(1.0) as u32,
             (self.info.height as f64 * self.opts.scale).round().max(1.0) as u32,
         );
+        self.pad = self.opts.shadow.padding(video.1 as f32);
+        let [l, t, r, b] = self.pad;
+        let size = PhysicalSize::new(video.0 + l + r, video.1 + t + b);
         let mut attrs = WindowAttributes::default()
             .with_title("Cameo")
             .with_inner_size(size)
@@ -416,7 +423,8 @@ impl App {
         if let Some((x, y)) = self.opts.position {
             self.placed = true;
             self.moved_by_user = true;
-            return Some(PhysicalPosition::new(x, y));
+            // The video's top left goes there, with the room for the shadow around it.
+            return Some(PhysicalPosition::new(x - self.pad[0] as i32, y - self.pad[1] as i32));
         }
         let spot = desktop::spot().or_else(|| {
             // No taskbar to stand on: the bottom middle of the screen.
@@ -431,9 +439,13 @@ impl App {
         })?;
         log::debug!("standing the subject on {spot:?}");
         self.spot = Some(spot);
-        let (w, h) = (size.width as i32, size.height as i32);
-        // Until the subject's position in the frame is known, guess it's in the middle.
-        let pos = PhysicalPosition::new(self.window_x(spot, w, [w / 2, w / 2], 0), spot.floor - h);
+        let w = size.width as i32;
+        let [l, _, r, b] = self.pad.map(|v| v as i32);
+        // Until the subject's position in the frame is known, guess it's in the middle,
+        // with the bottom of the video on the taskbar.
+        let middle = (l + w - r) / 2;
+        let pos =
+            PhysicalPosition::new(self.window_x(spot, w, [middle, middle], 0), spot.floor - (size.height as i32 - b));
         self.placed_at = Some(pos);
         Some(pos)
     }
@@ -442,8 +454,9 @@ impl App {
     /// where asked, keeping it `margin` inside the screen.
     fn window_x(&self, spot: desktop::Spot, width: i32, [l, r]: [i32; 2], margin: i32) -> i32 {
         let target = match self.opts.stand {
-            Stand::Left => return spot.left,
-            Stand::Right => return spot.right - width,
+            // The video against the edge (its padding for the shadow can go off screen).
+            Stand::Left => return spot.left - self.pad[0] as i32,
+            Stand::Right => return spot.right - width + self.pad[2] as i32,
             Stand::Start => spot.x,
             Stand::At(f) => spot.left + ((spot.right - spot.left) as f64 * f).round() as i32,
         };
@@ -460,12 +473,13 @@ impl App {
     fn subject(&self) -> Option<([f32; 4], f32, [f32; 3])> {
         let (frame, w) = (self.shown.as_ref()?, self.window.as_ref()?);
         let b = desktop::subject_bounds(&frame.rgba, frame.width, frame.height, HIT_ALPHA)?;
-        let size = w.inner_size();
-        let sx = size.width as f32 / frame.width.max(1) as f32;
-        let sy = size.height as f32 / frame.height.max(1) as f32;
+        let [x0, y0, x1, y1] = video_rect(w.inner_size(), self.pad);
+        let sx = (x1 - x0) / frame.width.max(1) as f32;
+        let sy = (y1 - y0) / frame.height.max(1) as f32;
         let cover = b.area as f32 / (frame.width as f32 * frame.height as f32).max(1.0);
-        let rect = [b.left as f32 * sx, b.top as f32 * sy, b.right as f32 * sx, b.bottom as f32 * sy];
-        Some((rect, cover, [b.feet[0] as f32 * sx, b.feet[1] as f32 * sx, rect[3]]))
+        let (x, y) = (|v: u32| x0 + v as f32 * sx, |v: u32| y0 + v as f32 * sy);
+        let rect = [x(b.left), y(b.top), x(b.right), y(b.bottom)];
+        Some((rect, cover, [x(b.feet[0]), x(b.feet[1]), rect[3]]))
     }
 
     /// Looks for the subject in the frame shown (now and then: it scans the whole frame),
@@ -637,7 +651,11 @@ impl App {
         let margin = 8.0 * unit;
         let gap = 16.0 * unit;
         // Without a subject, the middle of the window.
-        let [sl, st, sr, sb] = subject.unwrap_or([wd * 0.3, ht * 0.5, wd * 0.7, ht * 0.5]);
+        let [sl, st, sr, sb] = subject.unwrap_or_else(|| {
+            let [x0, y0, x1, y1] = video_rect(size, self.pad);
+            let (x, y) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            [x - (x1 - x0) * 0.2, y, x + (x1 - x0) * 0.2, y]
+        });
         let width = ((sr - sl) * 1.2).clamp(220.0 * unit, 420.0 * unit).min(wd - 2.0 * margin);
         let left = ((sl + sr - width) / 2.0).clamp(margin, (wd - margin - width).max(margin));
         let mut top = st - gap - pad - h;
@@ -684,14 +702,20 @@ impl App {
     /// (the window is placed as if it's in the middle, standing on the taskbar).
     fn spinner(&self) -> Option<[f32; 4]> {
         let w = self.window.as_ref().filter(|_| self.spinning())?;
-        let size = w.inner_size();
         let unit = (w.scale_factor() as f32).max(1.0);
         let turn = (self.started.elapsed().as_secs_f32() * 0.8).fract();
         let [x, y] = match self.subject_rect() {
             Some([l, t, r, b]) => [(l + r) * 0.5, t + (b - t) * 0.35],
-            None => [size.width as f32 * 0.5, size.height as f32 * 0.6],
+            None => self.video_middle(w),
         };
         Some([x, y, 18.0 * unit, turn])
+    }
+
+    /// Where a subject's chest would be with none to go by: the middle of the video, a
+    /// little low.
+    fn video_middle(&self, w: &Window) -> [f32; 2] {
+        let [x0, y0, x1, y1] = video_rect(w.inner_size(), self.pad);
+        [(x0 + x1) * 0.5, y0 + (y1 - y0) * 0.6]
     }
 
     /// Whether the nobody sign is up: playing, but nobody in the picture for a while.
@@ -706,11 +730,10 @@ impl App {
     /// as big as the spinner.
     fn nobody_sign(&self) -> Option<[f32; 4]> {
         let w = self.window.as_ref().filter(|_| self.nobody())?;
-        let size = w.inner_size();
         let unit = (w.scale_factor() as f32).max(1.0);
         let [x, y] = match self.last_subject {
             Some([l, t, r, b]) => [(l + r) * 0.5, t + (b - t) * 0.35],
-            None => [size.width as f32 * 0.5, size.height as f32 * 0.6],
+            None => self.video_middle(w),
         };
         Some([x, y, 18.0 * unit, 0.0])
     }
@@ -756,9 +779,9 @@ impl App {
     /// Whether window pixel `p` shows the subject.
     fn on_subject(&self, p: PhysicalPosition<f64>) -> bool {
         let (Some(frame), Some(w)) = (&self.shown, &self.window) else { return false };
-        let size = w.inner_size();
-        let fx = p.x * frame.width as f64 / size.width.max(1) as f64;
-        let fy = p.y * frame.height as f64 / size.height.max(1) as f64;
+        let [x0, y0, x1, y1] = video_rect(w.inner_size(), self.pad).map(|v| v as f64);
+        let fx = (p.x - x0) * frame.width as f64 / (x1 - x0).max(1.0);
+        let fy = (p.y - y0) * frame.height as f64 / (y1 - y0).max(1.0);
         // Look at a few pixels around the point, so thin limbs and soft edges still count.
         [(0, 0), (-2, 0), (2, 0), (0, -2), (0, 2)].iter().any(|(dx, dy)| {
             let (x, y) = (fx as i64 + dx, fy as i64 + dy);
@@ -868,6 +891,7 @@ impl App {
             nobody: self.nobody_sign(),
             flash: self.flash_until.is_some_and(|t| Instant::now() < t),
             feet: self.feet,
+            video: self.window.as_ref().map_or([0.0; 4], |w| video_rect(w.inner_size(), self.pad)),
         };
         if ui != self.ui {
             self.ui = ui;
@@ -1176,6 +1200,15 @@ fn describe(frame: &Frame) -> String {
 }
 
 /// Where `p` falls along a track, 0..1.
+/// Where the video is in a window of `size` with `pad` around it for the shadow (x0, y0,
+/// x1, y1), in window pixels.
+fn video_rect(size: PhysicalSize<u32>, [l, t, r, b]: [u32; 4]) -> [f32; 4] {
+    let (w, h) = (size.width as f32, size.height as f32);
+    let x0 = (l as f32).min(w - 1.0).max(0.0);
+    let y0 = (t as f32).min(h - 1.0).max(0.0);
+    [x0, y0, (w - r as f32).max(x0 + 1.0), (h - b as f32).max(y0 + 1.0)]
+}
+
 fn fraction([x0, _, x1, _]: [f32; 4], p: PhysicalPosition<f64>) -> f64 {
     ((p.x as f32 - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) as f64
 }

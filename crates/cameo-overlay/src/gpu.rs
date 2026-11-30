@@ -12,7 +12,7 @@ use crate::yuv::YuvToRgba;
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
-const PARAMS_SIZE: u64 = 144;
+const PARAMS_SIZE: u64 = 160;
 
 /// How often frames that came on the GPU are read back, for the pixels clicks and
 /// placement look at.
@@ -44,6 +44,9 @@ pub struct Ui {
     pub flash: bool,
     /// The subject's feet (left, right, bottom), for a ground shadow.
     pub feet: Option<[f32; 3]>,
+    /// Where the video is in the window (x0, y0, x1, y1): the window has room around it
+    /// for the shadow. All zero for the whole window.
+    pub video: [f32; 4],
 }
 
 pub struct Gpu {
@@ -616,6 +619,11 @@ fn params_bytes(
     ui: &Ui,
 ) -> Vec<u8> {
     let flag = |b: bool| b as u32 as f32;
+    let video = if ui.video[2] > ui.video[0] && ui.video[3] > ui.video[1] {
+        ui.video
+    } else {
+        [0.0, 0.0, width as f32, height as f32]
+    };
     let values = [
         premultiply,
         opacity * if ui.flash { 0.3 } else { 1.0 },
@@ -624,7 +632,7 @@ fn params_bytes(
         ui.progress,
         ui.buffering.unwrap_or(-1.0),
         flag(ui.paused),
-        width as f32,
+        video[2] - video[0],
         ui.bar[0],
         ui.bar[1],
         ui.bar[2],
@@ -642,7 +650,8 @@ fn params_bytes(
         .into_iter()
         .chain(ui.spinner.unwrap_or_default())
         .chain(ui.nobody.unwrap_or_default())
-        .chain(shadow.uniform(ui.feet, height as f32))
+        .chain(shadow.uniform(ui.feet, video[3] - video[1]))
+        .chain(video)
         .collect();
     debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
     values.iter().flat_map(|f| f.to_ne_bytes()).collect()
@@ -664,6 +673,11 @@ mod tests {
     /// Draws a frame (a 20 x 40 block of subject in a 64 x 64 window) and reads back the
     /// alpha the overlay ends up with, straight.
     fn draw(shadow: ShadowOptions, feet: Option<[f32; 3]>) -> Option<Vec<u8>> {
+        draw_in(shadow, feet, [0.0; 4])
+    }
+
+    /// [`draw`], with the video at `video` in the window.
+    fn draw_in(shadow: ShadowOptions, feet: Option<[f32; 3]>, video: [f32; 4]) -> Option<Vec<u8>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
@@ -714,7 +728,7 @@ mod tests {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let ui = Ui { feet, ..Default::default() };
+        let ui = Ui { feet, video, ..Default::default() };
         queue.write_buffer(&params, 0, &params_bytes(0.0, 1.0, (n, n), &shadow, &ui));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -803,5 +817,28 @@ mod tests {
         assert!(side > 0 && side < middle, "{side}");
         assert_eq!(far, 0);
         assert_eq!(at(&draw(ground, None).unwrap(), 32, 50), 0);
+    }
+
+    /// With room around the video (here half size, at 16..48 x 0..32), the subject is
+    /// drawn only inside it and the shadow outside it too.
+    #[test]
+    fn draws_shadows_beside_the_video() {
+        let at = |a: &[u8], x: u32, y: u32| a[(y * 64 + x) as usize];
+        let video = [16.0, 0.0, 48.0, 32.0];
+        let Some(off) = draw_in(ShadowOptions::default(), None, video) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        // The block is at 27..37 x 5..25 now.
+        assert_eq!((at(&off, 32, 15), at(&off, 24, 15), at(&off, 32, 40), at(&off, 8, 8)), (255, 0, 0, 0));
+        // Feet at the bottom of the video: the oval goes on below it.
+        let ground = ShadowOptions { style: ShadowStyle::Ground, strength: 0.5, ..Default::default() };
+        let a = draw_in(ground, Some([27.0, 37.0, 32.0]), video).unwrap();
+        assert!(at(&a, 32, 32) > 40, "{}", at(&a, 32, 32));
+        // A drop shadow is the silhouette moved by a share of the video's height (0.25 of
+        // 32: 8 pixels down).
+        let drop = ShadowOptions { style: ShadowStyle::Drop, softness: 0.0, angle: 0.0, distance: 0.25, ..ground };
+        let a = draw_in(drop, None, video).unwrap();
+        assert!(at(&a, 32, 30) > 100 && at(&a, 32, 34) == 0, "{} {}", at(&a, 32, 30), at(&a, 32, 34));
     }
 }
