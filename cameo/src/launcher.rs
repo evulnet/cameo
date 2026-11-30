@@ -557,7 +557,9 @@ impl Launcher {
                 for k in [MatteKind::Rvm, MatteKind::Matanyone2, MatteKind::Chroma, MatteKind::None] {
                     ui.selectable_value(&mut s.matte, k, label(k));
                 }
-            });
+            })
+            .response
+            .on_hover_text("Videos that already have transparency (ones saved with Save transparent…) play as they are, without matting.");
             ui.end_row();
             if s.matte == MatteKind::Matanyone2 {
                 ui.label("Detail");

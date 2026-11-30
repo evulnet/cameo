@@ -237,6 +237,9 @@ pub enum Accel {
 #[derive(Clone)]
 struct Matte {
     kind: MatteKind,
+    /// `kind` was asked for on the command line: use it even on videos with their own
+    /// alpha, which otherwise play as they are.
+    chosen: bool,
     model: PathBuf,
     accel: Accel,
     ratio: Option<f32>,
@@ -253,6 +256,7 @@ impl MatteArgs {
     fn resolve(&self, s: &Settings) -> Matte {
         Matte {
             kind: self.matte.unwrap_or(s.matte),
+            chosen: self.matte.is_some(),
             model: find_resource(self.model.as_ref().unwrap_or(&s.model)),
             accel: self.accel.unwrap_or(s.accel),
             ratio: self.ratio,
@@ -345,6 +349,21 @@ struct OpenOptions<'a> {
 
 /// Opens the video with the configured matting.
 fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
+    let mut decode = DecodeOptions { width: o.width, size: o.size, ..Default::default() };
+    let probe = FfmpegSource::open(video, decode.clone()).with_context(|| format!("opening {}", video.display()))?;
+    let info = probe.info();
+    decode.start_frame = (o.start * info.fps).round() as u64;
+    if let Some(n) = info.frames {
+        decode.start_frame = decode.start_frame.min(n.saturating_sub(1));
+    }
+    let own_alpha = probe.has_alpha();
+    drop(probe);
+    // A video with its own transparency (one Cameo saved, say) needs no matting.
+    if own_alpha && o.matte.kind != MatteKind::None && !o.matte.chosen {
+        log::info!("{} has its own transparency: playing it as it is, without matting", video.display());
+        let source = FfmpegSource::open(video, decode)?;
+        return Ok(Box::new(player::Live::passthrough(source, o.matter)));
+    }
     let matter = match o.matter {
         Some(mut m) => {
             m.reset();
@@ -353,14 +372,7 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
         None => build_matter(o.matte)?,
     };
     // Models specialized to one resolution get frames of exactly that size (letterboxed).
-    let mut decode = DecodeOptions { width: o.width, size: matter.fixed_size().or(o.size), ..Default::default() };
-    let probe = FfmpegSource::open(video, decode.clone()).with_context(|| format!("opening {}", video.display()))?;
-    let info = probe.info();
-    decode.start_frame = (o.start * info.fps).round() as u64;
-    if let Some(n) = info.frames {
-        decode.start_frame = decode.start_frame.min(n.saturating_sub(1));
-    }
-    drop(probe);
+    decode.size = matter.fixed_size().or(o.size);
     Ok(match o.matte.kind {
         MatteKind::Matanyone2 if let Some(opts) = buffer_options(o.matte) => {
             Box::new(buffered::Buffered::new(video, decode, matter, opts)?)

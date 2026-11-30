@@ -46,13 +46,21 @@ pub trait Provider: Send {
 pub struct Live {
     source: FfmpegSource,
     matter: Box<dyn Matter>,
+    /// For a video with its own alpha, played as it is: the matter it came with, kept
+    /// for the next video.
+    spare: Option<Option<Box<dyn Matter>>>,
 }
 
 impl Live {
     pub fn new(source: FfmpegSource, mut matter: Box<dyn Matter>) -> Self {
         // Frames from here go to the overlay, which can take them on the GPU.
         matter.allow_gpu_output(true);
-        Self { source, matter }
+        Self { source, matter, spare: None }
+    }
+
+    /// Plays the video's own alpha, keeping `spare` (if any) for the next video.
+    pub fn passthrough(source: FfmpegSource, spare: Option<Box<dyn Matter>>) -> Self {
+        Self { source, matter: Box::new(cameo_matte::Passthrough), spare: Some(spare) }
     }
 }
 
@@ -82,6 +90,9 @@ impl Provider for Live {
     }
 
     fn take_matter(mut self: Box<Self>) -> Option<Box<dyn Matter>> {
+        if let Some(spare) = self.spare {
+            return spare;
+        }
         self.matter.allow_gpu_output(false);
         Some(self.matter)
     }

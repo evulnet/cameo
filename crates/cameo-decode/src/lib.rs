@@ -37,12 +37,22 @@ pub struct FfmpegSource {
     frame_index: u64,
     /// PTS offset accumulated across loops.
     loop_offset: Duration,
+    alpha: Alpha,
+}
+
+/// Whether a video has its own alpha channel, and the decoder that keeps it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Alpha {
+    has: bool,
+    /// ffmpeg's own VP8/VP9 decoders drop the alpha that WebM keeps alongside; libvpx's
+    /// keep it.
+    decoder: Option<&'static str>,
 }
 
 impl FfmpegSource {
     pub fn open(path: impl AsRef<Path>, opts: DecodeOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let probed = probe(&path, &opts)?;
+        let (probed, alpha) = probe(&path, &opts)?;
         let info = match (opts.size, opts.width) {
             (Some((width, height)), _) => StreamInfo { width, height, ..probed },
             (None, Some(w)) => {
@@ -52,9 +62,21 @@ impl FfmpegSource {
             (None, None) => probed,
         };
         let start = opts.start_frame;
-        let (child, reader) = spawn(&path, &opts, &info, start)?;
-        log::debug!("decoding {} as {}x{} @ {:.3} fps", path.display(), info.width, info.height, info.fps);
-        Ok(Self { path, opts, info, child, reader, frame_index: start, loop_offset: Duration::ZERO })
+        let (child, reader) = spawn(&path, &opts, &info, start, alpha)?;
+        log::debug!(
+            "decoding {} as {}x{} @ {:.3} fps{}",
+            path.display(),
+            info.width,
+            info.height,
+            info.fps,
+            if alpha.has { ", with its alpha" } else { "" }
+        );
+        Ok(Self { path, opts, info, child, reader, frame_index: start, loop_offset: Duration::ZERO, alpha })
+    }
+
+    /// Whether the video has its own transparency (an alpha channel), so needs no matting.
+    pub fn has_alpha(&self) -> bool {
+        self.alpha.has
     }
 
     /// Index of the frame the next `next_frame` call returns.
@@ -65,7 +87,7 @@ impl FfmpegSource {
     fn respawn(&mut self, index: u64) -> Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let (child, reader) = spawn(&self.path, &self.opts, &self.info, index)?;
+        let (child, reader) = spawn(&self.path, &self.opts, &self.info, index, self.alpha)?;
         self.child = child;
         self.reader = reader;
         self.frame_index = index;
@@ -152,7 +174,7 @@ fn tool(opts: &DecodeOptions, name: &str) -> PathBuf {
     }
 }
 
-fn probe(path: &Path, opts: &DecodeOptions) -> Result<StreamInfo> {
+fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha)> {
     let out = cameo_core::no_console(&mut Command::new(tool(opts, "ffprobe")))
         .args([
             "-v",
@@ -160,7 +182,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<StreamInfo> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt:stream_tags=alpha_mode:format=duration",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -170,7 +192,30 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<StreamInfo> {
     if !out.status.success() {
         return Err(Error::Decode(format!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
-    parse_probe(&String::from_utf8_lossy(&out.stdout))
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok((parse_probe(&text)?, parse_alpha(&text)))
+}
+
+fn parse_alpha(text: &str) -> Alpha {
+    let (mut codec, mut pix_fmt, mut alpha_mode) = ("", "", false);
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("codec_name", v)) => codec = v.trim(),
+            Some(("pix_fmt", v)) => pix_fmt = v.trim(),
+            Some((k, v)) if k.eq_ignore_ascii_case("TAG:alpha_mode") => alpha_mode = v.trim() == "1",
+            _ => {}
+        }
+    }
+    // Pixel formats with an alpha channel: yuva420p, rgba, bgra, argb, ya8, gbrap...
+    let alpha_format = pix_fmt.starts_with("yuva")
+        || pix_fmt.starts_with("ya")
+        || pix_fmt.starts_with("gbrap")
+        || ["rgba", "bgra", "argb", "abgr", "ayuv"].iter().any(|f| pix_fmt.starts_with(f));
+    match codec {
+        "vp9" if alpha_mode => Alpha { has: true, decoder: Some("libvpx-vp9") },
+        "vp8" if alpha_mode => Alpha { has: true, decoder: Some("libvpx") },
+        _ => Alpha { has: alpha_format, decoder: None },
+    }
 }
 
 fn parse_probe(text: &str) -> Result<StreamInfo> {
@@ -200,7 +245,13 @@ fn parse_rate(s: &str) -> Option<f64> {
     (n > 0.0 && d > 0.0).then(|| n / d)
 }
 
-fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64) -> Result<(Child, BufReader<ChildStdout>)> {
+fn spawn(
+    path: &Path,
+    opts: &DecodeOptions,
+    info: &StreamInfo,
+    start: u64,
+    alpha: Alpha,
+) -> Result<(Child, BufReader<ChildStdout>)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -210,11 +261,16 @@ fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64) -> Re
         // container's timestamps can't skip the wanted frame.
         cmd.args(["-ss", &format!("{:.6}", (start as f64 - 0.5) / info.fps)]);
     }
+    if let Some(decoder) = alpha.decoder {
+        cmd.args(["-c:v", decoder]);
+    }
     cmd.arg("-i").arg(path);
     let (w, h) = (info.width, info.height);
     let filter = match opts.size {
         Some(_) => format!(
-            "scale={w}:{h}:flags=bicubic:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+            "scale={w}:{h}:flags=bicubic:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={}",
+            // Bars around a video with its own alpha are see-through too.
+            if alpha.has { "black@0" } else { "black" }
         ),
         None => format!("scale={w}:{h}:flags=bicubic"),
     };
@@ -245,6 +301,17 @@ mod tests {
         assert_eq!(info.frames, Some(300));
         let info = parse_probe("width=2\nheight=2\navg_frame_rate=25/1\nnb_frames=7\nduration=1.0\n").unwrap();
         assert_eq!(info.frames, Some(7));
+    }
+
+    #[test]
+    fn finds_alpha() {
+        let vp9 = "codec_name=vp9\npix_fmt=yuv420p\nTAG:alpha_mode=1\n";
+        assert_eq!(parse_alpha(vp9), Alpha { has: true, decoder: Some("libvpx-vp9") });
+        assert!(!parse_alpha("codec_name=vp9\npix_fmt=yuv420p\n").has);
+        assert!(parse_alpha("codec_name=prores\npix_fmt=yuva444p12le\n").has);
+        assert!(parse_alpha("codec_name=png\npix_fmt=rgba\n").has);
+        assert!(!parse_alpha("codec_name=h264\npix_fmt=yuv420p\n").has);
+        assert!(!parse_alpha("codec_name=prores\npix_fmt=yuv444p12le\n").has);
     }
 
     #[test]

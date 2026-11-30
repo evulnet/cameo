@@ -15,8 +15,9 @@ renders the result with `wgpu`. Ways to use it:
 - **Save transparent** (`cameo render`, or **Save transparent…** in the launcher): matte
   the whole video and save it with its background removed, as a video with an alpha
   channel and the original sound: WebM (VP9, small; browsers, OBS) or MOV (ProRes 4444,
-  large; video editors). The sound is copied as it is when the format takes it. Play
-  the result with `--matte none`, at no inference cost.
+  large; video editors). The sound is copied as it is when the format takes it. Videos
+  with their own transparency, like these, play as they are, with no matting (unless
+  `--matte` says otherwise).
 
 > Status: early prototype. The pipeline works end to end. The transparent window
 > still needs testing on each platform (see [Platform notes](#platform-notes)).
@@ -94,7 +95,7 @@ cargo run --release -- bench my-video.mp4 --width 1280
 # Offline: matte once, then replay the result for free
 cargo run --release -- render my-video.mp4                    # "my-video (transparent).webm"
 cargo run --release -- render my-video.mp4 -o subject.mov     # ProRes 4444 with alpha
-cargo run --release -- play subject.mov --matte none --loop
+cargo run --release -- play subject.mov --loop               # its own alpha: no matting
 
 # Green-screen footage, no model needed
 cargo run --release -- play greenscreen.mp4 --matte chroma --key 00b140
