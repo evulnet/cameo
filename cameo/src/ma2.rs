@@ -60,7 +60,8 @@ pub fn setup_command(dest: Option<&Path>) -> anyhow::Result<Command> {
     let dest = dest.map_or_else(default_dir, Path::to_path_buf);
     let dir = settings::data_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
-    let (name, text) = if cfg!(windows) { ("setup-matanyone2.ps1", SCRIPT_PS1) } else { ("setup-matanyone2.sh", SCRIPT_SH) };
+    let (name, text) =
+        if cfg!(windows) { ("setup-matanyone2.ps1", SCRIPT_PS1) } else { ("setup-matanyone2.sh", SCRIPT_SH) };
     let script = dir.join(name);
     std::fs::write(&script, text).with_context(|| format!("writing {}", script.display()))?;
     let mut command = if cfg!(windows) {

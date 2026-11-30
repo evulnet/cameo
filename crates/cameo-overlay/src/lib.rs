@@ -541,9 +541,9 @@ impl App {
         // Before there's a picture, the spinner shows the buffering instead.
         self.got_frame
             && (self.status.paused
-            || self.drag.is_some()
-            || self.status.buffering.is_some()
-            || self.seek_until.is_some_and(|t| Instant::now() < t))
+                || self.drag.is_some()
+                || self.status.buffering.is_some()
+                || self.seek_until.is_some_and(|t| Instant::now() < t))
     }
 
     /// Whether the spinner is up: until the first frame, and while playback waits for
