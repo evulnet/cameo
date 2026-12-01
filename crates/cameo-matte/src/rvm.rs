@@ -323,8 +323,14 @@ fn open_session(env: &Environment, acc: Accelerator, model: &Path) -> ort::Resul
         });
     }
     let mut tries: Vec<Accelerator> = Vec::new();
+    // TensorRT only takes models made for one size, and fails on others with pages of
+    // errors (the released model takes any size), so it isn't tried for those.
     if cfg!(feature = "tensorrt") {
-        tries.push(Accelerator::TensorRt);
+        if fixed_shape(env, model) {
+            tries.push(Accelerator::TensorRt);
+        } else {
+            log::debug!("not trying TensorRT: the model takes any size");
+        }
     }
     if cfg!(feature = "cuda") {
         tries.push(Accelerator::Cuda);
@@ -346,6 +352,16 @@ fn open_session(env: &Environment, acc: Accelerator, model: &Path) -> ort::Resul
     }
     log::info!("matting on the CPU");
     open(Vec::new())
+}
+
+/// Whether the model's frame input has a fixed shape (a CPU session, only to look).
+fn fixed_shape(env: &Environment, model: &Path) -> bool {
+    let Ok(session) = Session::builder(env).and_then(|mut b| b.commit_from_file(model)) else { return false };
+    session
+        .inputs()
+        .iter()
+        .filter(|i| i.name() == "rgba" || i.name() == "src")
+        .any(|i| i.dtype().tensor_shape().is_some_and(|s| s.iter().all(|d| *d > 0)))
 }
 
 /// The execution providers for `acc` (not `Auto`), which fail rather than fall back to the CPU.
