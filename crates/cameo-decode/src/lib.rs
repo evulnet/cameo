@@ -1061,7 +1061,7 @@ mod tests {
                     assert!(want.nv12);
                     let got = picture.download(info.width, info.height).unwrap();
                     assert!(
-                        got == want.planes,
+                        same_frame(&got, &want.planes, info.width, info.height),
                         "{}: frame {} differs: {} (from {})",
                         clip.display(),
                         start + n,
@@ -1153,7 +1153,7 @@ mod tests {
                 }
             };
             assert!(
-                Some(&planes) == want.get(n),
+                want.get(n).is_some_and(|want| same_frame(&planes, want, w, h)),
                 "frame {n} differs: {}",
                 differences(&planes, want.get(n).map_or(&[][..], |p| &p[..]), w, h)
             );
@@ -1163,6 +1163,37 @@ mod tests {
         assert!(on_surfaces > 60, "only {on_surfaces} frames from VideoToolbox");
         eprintln!("{} frames from ffmpeg, then {on_surfaces} from VideoToolbox", n - on_surfaces);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether VideoToolbox's frame `got` is ffmpeg's `want` (both NV12). The same, on a
+    /// Mac; in a virtual machine (as CI's are), where the decoder gives another format for
+    /// VideoToolbox to convert, the same luma and chroma close to it.
+    #[cfg(target_os = "macos")]
+    fn same_frame(got: &[u8], want: &[u8], w: u32, h: u32) -> bool {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const i8,
+                out: *mut std::ffi::c_void,
+                len: *mut usize,
+                new: *const std::ffi::c_void,
+                new_len: usize,
+            ) -> i32;
+        }
+        if got == want {
+            return true;
+        }
+        let mut vm = 0i32;
+        let mut len = size_of::<i32>();
+        // SAFETY: an int out-parameter, its size given.
+        let read = unsafe {
+            sysctlbyname(c"kern.hv_vmm_present".as_ptr(), (&raw mut vm).cast(), &mut len, std::ptr::null(), 0)
+        };
+        let luma = (w * h) as usize;
+        if read != 0 || vm == 0 || got.len() != want.len() || got[..luma] != want[..luma] {
+            return false;
+        }
+        let off: u64 = got[luma..].iter().zip(&want[luma..]).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+        (off as f64 / (got.len() - luma) as f64) < 4.0
     }
 
     /// How NV12 frames `a` and `b` differ, for a test's message.
