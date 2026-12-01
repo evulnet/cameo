@@ -25,6 +25,9 @@ pub struct Settings {
     pub ma2_size: u32,
     /// Matte 50 and 60 fps videos at half their frame rate (see `cameo play --help`).
     pub ma2_half_rate: bool,
+    /// How MatAnyone 2 remembers the subject (see `cameo play --help`, `--ma2-memory`).
+    pub ma2_memory_frames: u32,
+    pub ma2_memory_every: u32,
     /// Start playing after matting ahead this many seconds at most (see `--buffer-max`).
     pub buffer_max: Option<f64>,
     pub cache_dir: Option<PathBuf>,
@@ -91,6 +94,8 @@ impl Default for Settings {
             ma2_source: None,
             ma2_size: 720,
             ma2_half_rate: false,
+            ma2_memory_frames: 5,
+            ma2_memory_every: 5,
             buffer_max: None,
             cache_dir: None,
             cache_limit_gb: 10.0,
@@ -122,6 +127,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// MatAnyone 2's memory, from `ma2_memory_*`.
+    pub fn ma2_memory(&self) -> crate::buffered::Memory {
+        crate::buffered::Memory::new(self.ma2_memory_frames, self.ma2_memory_every)
+    }
+
     /// The settings file, or the defaults if there isn't one (or it can't be read).
     pub fn load() -> Self {
         Self::load_from(&path())

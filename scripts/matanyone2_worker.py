@@ -43,6 +43,8 @@ import sys
 import threading
 
 PROTOCOL = 3
+# Memory read-out: at most about this many similarities at once (2 bytes each).
+READ_AT_ONCE = 1 << 26
 
 
 def read_exact(stream, view):
@@ -427,19 +429,27 @@ def speed_up(net, dev, cache_dir, build=False):
         # MatAnyone 2's similarity, -|mk|^2.qe + 2 mk.(qk*qe) - qe.qk^2, times ms/sqrt(CK),
         # as one matmul (padded to a multiple of 8 for tensor cores).
         ck = mk.shape[1]
-        b_sq = (qe * qk.pow(2)).sum(1, keepdim=True)
         pad = -(2 * ck + 1) % 8
-        q = torch.cat([qe, 2 * qk * qe, -b_sq, qe.new_zeros(qe.shape[0], pad, qe.shape[2])], 1)
         m = torch.cat([-mk.pow(2), mk, torch.ones_like(ms), ms.new_zeros(ms.shape[0], pad, ms.shape[2])], 1)
-        m = m * (ms / math.sqrt(ck))
-        sim = torch.bmm(q.transpose(1, 2).half(), m.half())  # B x HW x N, fp16 like the original's
-        top, idx = torch.topk(sim, k=k, dim=2, sorted=False)
-        w = top.exp_()
-        w /= w.sum(2, keepdim=True)
-        b, cv, _ = v.shape
-        hw = idx.shape[1]
-        g = torch.gather(v, 2, idx.view(b, 1, hw * k).expand(b, cv, hw * k)).view(b, cv, hw, k)
-        return (g * w.to(g.dtype).unsqueeze(1)).sum(-1)
+        m = (m * (ms / math.sqrt(ck))).half()
+        b, cv, n = v.shape
+        # The similarities (HW x N) for so many pixels at a time: all of them with the
+        # default memory, but a larger one would need many GB at once.
+        step = max(256, READ_AT_ONCE // max(n, 1))
+        out = []
+        for s in range(0, qk.shape[2], step):
+            qk_, qe_ = qk[:, :, s:s + step], qe[:, :, s:s + step]
+            b_sq = (qe_ * qk_.pow(2)).sum(1, keepdim=True)
+            q = torch.cat([qe_, 2 * qk_ * qe_, -b_sq, qe_.new_zeros(qe_.shape[0], pad, qe_.shape[2])], 1)
+            sim = torch.bmm(q.transpose(1, 2).half(), m)  # B x hw x N, fp16 like the original's
+            top, idx = torch.topk(sim, k=k, dim=2, sorted=False)
+            del sim
+            w = top.exp_()
+            w /= w.sum(2, keepdim=True)
+            hw = idx.shape[1]
+            g = torch.gather(v, 2, idx.view(b, 1, hw * k).expand(b, cv, hw * k)).view(b, cv, hw, k)
+            out.append((g * w.to(g.dtype).unsqueeze(1)).sum(-1))
+        return out[0] if len(out) == 1 else torch.cat(out, 2)
 
     orig_read = memory_manager.MemoryManager.read
 
@@ -475,7 +485,13 @@ def speed_up(net, dev, cache_dir, build=False):
         graph the second time, and replays that from then on. fn must have no side effects
         or host syncs. Outputs are copied out of the graph's buffers, so callers can keep
         them. When `changed` (a TensorRT's poll) gives a new version, fn now runs something
-        else (an engine that's been built), so its graphs are recorded again."""
+        else (an engine that's been built), so its graphs are recorded again.
+        Only the most recently used KEEP graphs are kept: the memory read-out sees a new
+        size each time the memory grows, and each graph holds GPU memory of its own, so
+        keeping them all (with a larger memory) filled the GPU, and on Windows, playing on
+        in system memory instead, slowed down to a crawl."""
+
+        KEEP = 8
 
         def __init__(self, fn, pool, changed=None):
             self.fn, self.pool, self.changed = fn, pool, changed
@@ -489,10 +505,11 @@ def speed_up(net, dev, cache_dir, build=False):
             flat, spec = tree_flatten((args, kwargs))
             key = (repr(spec), tuple((tuple(x.shape), x.dtype, x.stride(), x.device)
                                      if isinstance(x, torch.Tensor) else x for x in flat))
-            entry = self.seen.get(key)
+            entry = self.seen.pop(key, None)
             if entry is None:
                 self.seen[key] = False
                 return self.fn(*args, **kwargs)
+            self.seen[key] = entry  # now the most recently used (dicts keep their order)
             if entry is False:
                 try:
                     entry = self._capture(flat, spec)
@@ -500,6 +517,9 @@ def speed_up(net, dev, cache_dir, build=False):
                     log(f"running {getattr(self.fn, '__name__', '?')} without a CUDA graph ({e})")
                     entry = "eager"
                 self.seen[key] = entry
+                graphs = [k for k, v in self.seen.items() if isinstance(v, tuple)]
+                for k in graphs[:-self.KEEP]:
+                    self.seen[k] = False  # its memory goes back to the pool; recorded again if it comes back
             if entry == "eager":
                 return self.fn(*args, **kwargs)
             graph, static_in, static_out, out_spec = entry
@@ -669,6 +689,9 @@ def main():
     ap.add_argument("--warmup", type=int, default=10, help="extra passes over each run's first frame")
     ap.add_argument("--refine-max", type=int, default=150,
                     help="most frames a run's start can be gone back over (they're kept on the GPU)")
+    ap.add_argument("--mem-frames", type=int, default=5,
+                    help="frames in the working memory, counting the run's first (MatAnyone 2's max_mem_frames)")
+    ap.add_argument("--mem-every", type=int, default=5, help="add a frame to the memory every this many")
     ap.add_argument("--device", default=None)
     ap.add_argument("--plain", action="store_true",
                     help="run MatAnyone 2's inference code as it is (much slower on CUDA)")
@@ -704,6 +727,15 @@ def main():
     cuda = dev.startswith("cuda")
     log(f"loading model on {dev}")
     net = MatAnyone2.from_pretrained("PeiqingYang/MatAnyone2").to(dev).eval()
+    # How it remembers the subject (InferenceCore reads these from net.cfg): the run's
+    # first frame and the latest few others. (Its long-term memory isn't offered: with
+    # speed_up()'s CUDA graphs, its ever-changing sizes made it crawl and use up memory.)
+    from omegaconf import open_dict
+    with open_dict(net.cfg):
+        net.cfg.max_mem_frames = max(2, a.mem_frames)
+        net.cfg.mem_every = max(1, a.mem_every)
+    if (a.mem_frames, a.mem_every) != (5, 5):
+        log(f"memory: {net.cfg.max_mem_frames} frames, one every {net.cfg.mem_every}")
     built = False
     if cuda and not a.plain:
         built = speed_up(net, dev, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tensorrt"),

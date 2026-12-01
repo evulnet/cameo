@@ -110,7 +110,7 @@ struct MatteStatus {
 #[derive(Default)]
 struct StatusShared {
     /// For which cache and size `matted` is.
-    of: Option<(PathBuf, u32, bool)>,
+    of: Option<(PathBuf, u32, bool, buffered::Memory)>,
     /// Each playlist entry's videos (a folder's, a playlist's).
     videos: HashMap<PathBuf, Vec<PathBuf>>,
     /// `None`: nothing matted. Videos whose cache was in use, or that couldn't be read,
@@ -124,6 +124,7 @@ struct StatusJob {
     cache_root: PathBuf,
     max_size: u32,
     half_rate: bool,
+    memory: buffered::Memory,
 }
 
 /// How much of a playlist entry is matted.
@@ -151,7 +152,7 @@ impl MatteStatus {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
-                    let of = Some((job.cache_root.clone(), job.max_size, job.half_rate));
+                    let of = Some((job.cache_root.clone(), job.max_size, job.half_rate, job.memory));
                     {
                         let mut st = s.lock().unwrap();
                         if st.of != of {
@@ -163,7 +164,9 @@ impl MatteStatus {
                         let videos = playlist::expand(std::slice::from_ref(entry)).unwrap_or_default();
                         s.lock().unwrap().videos.insert(entry.clone(), videos.clone());
                         for v in videos {
-                            if let Ok(m) = buffered::matted(&v, &job.cache_root, job.max_size, job.half_rate) {
+                            if let Ok(m) =
+                                buffered::matted(&v, &job.cache_root, job.max_size, job.half_rate, job.memory)
+                            {
                                 s.lock().unwrap().matted.insert(v, m);
                             }
                         }
@@ -423,6 +426,7 @@ impl Launcher {
             cache_root: cache_root(&self.settings),
             max_size: self.settings.ma2_size,
             half_rate: self.settings.ma2_half_rate,
+            memory: self.settings.ma2_memory(),
         };
         // While matting ahead, the video it's on is followed live; the rest now and then.
         let again = self.render.as_ref().is_some_and(|r| r.output.is_none())
@@ -1352,6 +1356,24 @@ impl Launcher {
                  About 1.6 times as fast, so long 60 fps videos start much sooner; edges can look a little doubled in fast \
                  movement. Videos of 30 fps or less aren't affected. Matted again if they were matted the other way.",
             );
+            ui.end_row();
+            ui.label("MA2 memory");
+            ui.horizontal(|ui| {
+                let tip = "How MatAnyone 2 remembers the subject: from the frame where it started matting, and the \
+                           latest few others. By default 5 frames, one every 5, which reaches back under a second at \
+                           25-30 fps: if a face is covered for longer than that, it can take a few seconds to come \
+                           back. More frames, or further apart, reach further back. Videos are matted again with new \
+                           settings. See the README's \"Speed and quality\".";
+                ui.add(egui::DragValue::new(&mut s.ma2_memory_frames).range(2..=50).suffix(" frames"))
+                    .on_hover_text(tip);
+                ui.label("one every");
+                ui.add(egui::DragValue::new(&mut s.ma2_memory_every).range(1..=50)).on_hover_text(tip);
+                let defaults = Settings::default();
+                let default = (defaults.ma2_memory_frames, defaults.ma2_memory_every);
+                if (s.ma2_memory_frames, s.ma2_memory_every) != default && ui.small_button("Default").clicked() {
+                    (s.ma2_memory_frames, s.ma2_memory_every) = default;
+                }
+            });
             ui.end_row();
             ui.label("Matting ahead");
             ui.horizontal(|ui| {

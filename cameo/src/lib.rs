@@ -148,6 +148,18 @@ struct Ma2Args {
     /// matte is cached apart from the full-rate one [default: the launcher's setting, off].
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     ma2_half_rate: Option<bool>,
+    /// How many frames MatAnyone 2 remembers the subject from: the run's first (where it
+    /// started matting) and the latest others. With the default, 5, one every 5 frames, a
+    /// face covered for more than about 20 frames is remembered only from the run's first
+    /// frame. More reaches further back, but each frame takes a little longer. The matte
+    /// is cached apart from the default one [default: the launcher's setting, 5].
+    #[arg(long, value_name = "FRAMES")]
+    ma2_memory: Option<u32>,
+    /// Add a frame to MatAnyone 2's memory every this many frames. More reaches further
+    /// back at the same speed, but adapts more slowly to changes [default: the launcher's
+    /// setting, 5].
+    #[arg(long, value_name = "FRAMES")]
+    ma2_memory_every: Option<u32>,
     /// Start playing after matting ahead for this many seconds at most, even if playback
     /// will have to stop and matte ahead again later. Without it, playback waits until it
     /// can play to the end without stopping, which for a long video matting a little
@@ -337,6 +349,7 @@ struct Matte {
     ma2_source: Option<PathBuf>,
     ma2_size: u32,
     ma2_half_rate: bool,
+    ma2_memory: buffered::Memory,
     buffer_max: Option<f64>,
     cache_dir: Option<PathBuf>,
     cache_limit_gb: f64,
@@ -355,6 +368,10 @@ impl MatteArgs {
             ma2_source: self.ma2.ma2_source.clone().or_else(|| s.ma2_source.clone()),
             ma2_size: self.ma2.ma2_size.unwrap_or(s.ma2_size),
             ma2_half_rate: self.ma2.ma2_half_rate.unwrap_or(s.ma2_half_rate),
+            ma2_memory: buffered::Memory::new(
+                self.ma2.ma2_memory.unwrap_or(s.ma2_memory_frames),
+                self.ma2.ma2_memory_every.unwrap_or(s.ma2_memory_every),
+            ),
             buffer_max: self.ma2.buffer_max.or(s.buffer_max).filter(|b| *b > 0.0),
             cache_dir: self.ma2.cache_dir.clone().or_else(|| s.cache_dir.clone()),
             cache_limit_gb: s.cache_limit_gb,
@@ -552,6 +569,7 @@ fn buffer_options(args: &Matte) -> Option<buffered::BufferOptions> {
             source: env.source,
             hf_home: env.hf_home,
             max_size: args.ma2_size,
+            memory: args.ma2_memory,
             script_dir: cache_root.join("worker"),
             script: None,
         },

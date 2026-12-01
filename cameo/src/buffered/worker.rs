@@ -20,10 +20,42 @@ pub struct WorkerConfig {
     pub hf_home: Option<PathBuf>,
     /// Shorter side of the frames the model sees.
     pub max_size: u32,
+    pub memory: Memory,
     /// Where to write the worker script.
     pub script_dir: PathBuf,
     /// Run this script instead of the built-in worker (tests use a fake one).
     pub script: Option<PathBuf>,
+}
+
+/// How MatAnyone 2 remembers the subject from earlier frames: the run's first frame and
+/// the latest few others, one every `every` frames. The defaults are MatAnyone 2's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    /// Frames in the memory, counting the run's first.
+    pub frames: u32,
+    /// Add a frame to it every this many frames.
+    pub every: u32,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Memory { frames: 5, every: 5 }
+    }
+}
+
+impl Memory {
+    /// Within what the worker takes.
+    pub fn new(frames: u32, every: u32) -> Self {
+        Memory { frames: frames.clamp(2, 50), every: every.clamp(1, 50) }
+    }
+
+    /// For the matte cache's key: empty for the defaults, so those caches stay valid.
+    pub fn cache_tag(&self) -> String {
+        if *self == Memory::default() {
+            return String::new();
+        }
+        format!("|memory {}/{}", self.frames, self.every)
+    }
 }
 
 /// Sends work to the worker.
@@ -59,6 +91,7 @@ pub fn spawn(cfg: &WorkerConfig, size: (u32, u32)) -> anyhow::Result<(WorkerInpu
     // -u: unbuffered, so results arrive as soon as they're written.
     cmd.arg("-u").arg(&script).args(["--max-size", &cfg.max_size.to_string()]);
     cmd.args(["--refine-max", &super::REFINE_MAX.to_string()]);
+    cmd.args(["--mem-frames", &cfg.memory.frames.to_string(), "--mem-every", &cfg.memory.every.to_string()]);
     cmd.args(["--prepare", &format!("{}x{}", size.0, size.1)]);
     if let Some(src) = &cfg.source {
         let mut paths = vec![src.clone()];

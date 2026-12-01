@@ -20,7 +20,7 @@ use cameo_core::{Frame, FrameSource, Matter, StreamInfo};
 use cameo_decode::{DecodeOptions, FfmpegSource};
 
 use cache::AlphaCache;
-pub use worker::WorkerConfig;
+pub use worker::{Memory, WorkerConfig};
 
 use crate::player::{Prepared, Provider, Readiness, format_time};
 
@@ -125,7 +125,7 @@ impl Buffered {
         if half {
             log::info!("matting at half the frame rate ({:.0} fps)", info.fps / 2.0);
         }
-        let key = cache_key(video, &info, source.retimed(), opts.worker.max_size, half)?;
+        let key = cache_key(video, &info, source.retimed(), opts.worker.max_size, half, opts.worker.memory)?;
         let path = opts.cache_root.join(key).join("alpha.cache");
         let cache = AlphaCache::open(&path, info.width, info.height)?;
         housekeeping::touch(&path);
@@ -954,14 +954,21 @@ fn scale_plane(plane: &[u8], w: u32, h: u32, to_w: u32, to_h: u32) -> Vec<u8> {
 
 /// Identifies a video and the settings its matte depends on, so the cache is reused only
 /// when it would give the same result.
-fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, max_size: u32, half: bool) -> anyhow::Result<String> {
+fn cache_key(
+    video: &Path,
+    info: &StreamInfo,
+    retimed: bool,
+    max_size: u32,
+    half: bool,
+    memory: Memory,
+) -> anyhow::Result<String> {
     let path = std::path::absolute(video)?;
     let meta = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     let text = format!(
         // v2: from v1, runs started by a seek could be a frame out (ffmpeg put an extra
         // frame in after some seeks), and the matte from them with it.
-        "{}|{}|{:?}|{}x{}|matanyone2|{}|v2{}{}",
+        "{}|{}|{:?}|{}x{}|matanyone2|{}|v2{}{}{}",
         path.display(),
         meta.len(),
         modified.map(|d| d.as_secs()),
@@ -971,7 +978,8 @@ fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, max_size: u32, half
         // Variable frame rate videos used to be decoded with repeated frames, so the
         // frame numbers of a cache from then don't match.
         if retimed { "|retimed" } else { "" },
-        if half { "|half" } else { "" }
+        if half { "|half" } else { "" },
+        memory.cache_tag()
     );
     // FNV-1a: stable across Rust versions, unlike DefaultHasher.
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -1016,10 +1024,16 @@ impl Matted {
 /// How much of `video` is matted, as it would be played on its own (frames of its own
 /// size). `Ok(None)` for none; an error if the cache is in use (by playback, or matting
 /// ahead) or the video can't be read.
-pub fn matted(video: &Path, cache_root: &Path, max_size: u32, half_rate: bool) -> anyhow::Result<Option<Matted>> {
+pub fn matted(
+    video: &Path,
+    cache_root: &Path,
+    max_size: u32,
+    half_rate: bool,
+    memory: Memory,
+) -> anyhow::Result<Option<Matted>> {
     let probe = cameo_decode::probe_video(video, &DecodeOptions::default())?;
     let info = probe.info;
-    let key = cache_key(video, &info, probe.retimed, max_size, half_rate && info.fps > HALF_RATE_ABOVE)?;
+    let key = cache_key(video, &info, probe.retimed, max_size, half_rate && info.fps > HALF_RATE_ABOVE, memory)?;
     let file = cache_root.join(key).join("alpha.cache");
     let Some(frames) = cache::count(&file, info.width, info.height)? else { return Ok(None) };
     Ok(Some(Matted { frames, total: read_end(&file).or(info.frames) }))
@@ -1146,6 +1160,7 @@ mod tests {
                 source: None,
                 hf_home: None,
                 max_size: 720,
+                memory: Memory::default(),
                 script_dir: root.join("worker"),
                 script: Some(fake.clone()),
             },
@@ -1298,6 +1313,7 @@ mod tests {
                 source: None,
                 hf_home: None,
                 max_size: 720,
+                memory: Memory::default(),
                 script_dir: root.join("worker"),
                 script: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ma2_worker.py")),
             },
