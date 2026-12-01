@@ -923,7 +923,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
     log::info!(
         "click the subject (or press the hotkey) for controls: Space pause, Left/Right seek 5 s \
          (Shift: 30 s), 0-9 jump, Up/Down or the wheel volume, M mute, R repeat, N/P next/previous, \
-         S screengrab, Esc unfocus, Q quit"
+         S screengrab, ? all controls, Esc unfocus, Q quit; double-click the subject for the seek bar"
     );
     let ui = overlay.run(info, opts, move |c| {
         let _ = controls.send(player::Input::Control(c));

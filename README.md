@@ -100,7 +100,8 @@ size between them. Clicks on the
 transparent parts of the overlay go to the windows underneath. Click the subject (or press
 **Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and these controls work. A
 seek bar appears over its head while it's paused, seeking or buffering, with the volume
-under it and a repeat toggle at its end.
+under it and a repeat toggle at its end; double-click the subject to bring them up while
+it plays.
 
 | Input | Action |
 |---|---|
@@ -115,6 +116,7 @@ under it and a repeat toggle at its end.
 | R, or click the repeat icon | Repeat on / off |
 | N / P, or the media keys | Next / previous video (P restarts the video if it's past 3 s) |
 | S | Save a screengrab of the subject: a PNG with transparency, cropped to them, in Pictures/Cameo (`--snapshot-dir`, or Screengrabs in the launcher) |
+| Double-click the subject | Show the seek bar and volume for a few seconds (they stay up while the mouse is over them) |
 | Click the ⚠ (shown while nobody's in the picture) | Show the seek bar |
 | Drag the subject | Move the overlay; remembered for next time |
 | ? (or F1) | Show the controls on the overlay; again (or Esc) to hide them |

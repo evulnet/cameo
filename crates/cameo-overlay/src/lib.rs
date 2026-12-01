@@ -322,6 +322,7 @@ impl Overlay {
             previous: None,
             bar_anchor: None,
             seek_until: None,
+            last_press: None,
             hotkey: None,
             error: None,
         };
@@ -340,8 +341,13 @@ const MIN_COVER: f32 = 0.005;
 const FLASH: Duration = Duration::from_millis(120);
 /// How long nobody's in the picture before the nobody sign goes up.
 const NOBODY_DELAY: Duration = Duration::from_millis(1500);
-/// How long the seek bar stays up after clicking the nobody sign.
+/// How long the seek bar (and volume) stay up after clicking the nobody sign, or
+/// double-clicking the subject; longer while the mouse is over them.
 const SIGN_LINGER: Duration = Duration::from_secs(6);
+/// Two clicks this close together in time (Windows' default), and in space (points), are
+/// a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_DISTANCE: f64 = 6.0;
 /// How long the subject's feet can be below the taskbar before the window is raised.
 const SINK_GRACE: Duration = Duration::from_millis(500);
 /// How long the subject can be mostly off screen before the window is placed again.
@@ -453,6 +459,8 @@ struct App {
     bar_anchor: Option<([f32; 4], bool)>,
     /// Keep the seek bar up until then, after a seek.
     seek_until: Option<Instant>,
+    /// The last click that moved the window (or would have), to tell a double-click.
+    last_press: Option<(Instant, PhysicalPosition<f64>)>,
     hotkey: Option<global_hotkey::GlobalHotKeyManager>,
     error: Option<anyhow::Error>,
 }
@@ -985,9 +993,10 @@ impl App {
             None => false,
         };
         self.set_hittest(take);
-        if take && inside.is_some() {
+        if take && let Some(p) = inside {
             // The window may not have had a CursorMoved yet when the click comes.
             self.cursor = inside;
+            self.keep_controls(p);
         }
     }
 
@@ -1419,7 +1428,8 @@ impl App {
             w.focus_window();
             self.set_focus(true);
         }
-        match self.cursor {
+        let cursor = self.cursor;
+        match cursor {
             Some(p) if self.on_loop_icon(p) => self.control(Control::ToggleLoop),
             Some(p) if self.on_bar(p) => {
                 self.drag = Some(Drag::Seek);
@@ -1434,9 +1444,41 @@ impl App {
                 self.seek_until = Some(Instant::now() + SIGN_LINGER);
                 self.refresh_ui();
             }
+            // Double-clicking the subject brings up the seek bar and volume.
+            Some(p) if self.double_click(p, w.scale_factor()) => {
+                let until = Instant::now() + SIGN_LINGER;
+                self.seek_until = Some(until);
+                self.volume_until = Some(until);
+                self.refresh_ui();
+            }
             // Anywhere else that takes clicks: move the window by dragging.
             _ => {
                 let _ = w.drag_window();
+            }
+        }
+    }
+
+    /// Whether a click at `p` is the second of a double-click; otherwise it's remembered
+    /// as a possible first.
+    fn double_click(&mut self, p: PhysicalPosition<f64>, scale: f64) -> bool {
+        let now = Instant::now();
+        let near = DOUBLE_CLICK_DISTANCE * scale.max(1.0);
+        let double = self
+            .last_press
+            .is_some_and(|(t, q)| now.duration_since(t) <= DOUBLE_CLICK && (p.x - q.x).hypot(p.y - q.y) <= near);
+        self.last_press = if double { None } else { Some((now, p)) };
+        double
+    }
+
+    /// With the mouse over the seek bar or volume, they stay up (once the reason they
+    /// came up has passed, for a moment after it leaves).
+    fn keep_controls(&mut self, p: PhysicalPosition<f64>) {
+        if self.on_bar(p) || self.on_volume(p) {
+            let until = Instant::now() + SEEK_LINGER;
+            for t in [&mut self.seek_until, &mut self.volume_until] {
+                if t.is_some_and(|t| t > Instant::now()) {
+                    *t = Some(t.unwrap().max(until));
+                }
             }
         }
     }
@@ -1558,7 +1600,7 @@ impl ApplicationHandler<OverlayEvent> for App {
                     Some(Drag::Volume) => {
                         self.control(Control::SetVolume(fraction(self.volume_rect(), position) as f32))
                     }
-                    None => {}
+                    None => self.keep_controls(position),
                 }
             }
             WindowEvent::CursorLeft { .. } if self.drag.is_none() => self.cursor = None,
@@ -1671,6 +1713,7 @@ fn help_rows(hotkey: Option<&str>) -> Vec<(String, String)> {
         ("N / P", "Next / previous video"),
         ("S", "Save a screengrab"),
         ("Drag", "Move (remembered)"),
+        ("Double-click", "Show the seek bar and volume"),
         ("?", "Show / hide the controls"),
         (unfocus.as_str(), "Unfocus (or click elsewhere)"),
         ("Q", "Quit"),
