@@ -79,12 +79,20 @@ struct State {
     /// count from the container is only an estimate.
     end: Option<u64>,
     stop: bool,
+    /// Matting speed while playback waits, and while it plays: slower then, as the two
+    /// share the GPU. The lead to play from is planned with the second.
     rate: Rate,
+    playing_rate: Rate,
+    /// When playback last took a frame, so the matted ones can be told apart.
+    played: Option<Instant>,
+    was_playing: bool,
     /// The start of the run in progress, until it has been gone back over (see
     /// `REFINE_SECONDS`): matted, but not as well as it will be.
     refining: Option<std::ops::Range<u64>>,
     /// Frames gone back over so far.
     refined: u64,
+    /// Lead-in frames matted so far (see `warm_until`).
+    led_in: u64,
 }
 
 impl Buffered {
@@ -112,13 +120,20 @@ impl Buffered {
             log::info!("matte cache has {} frames already ({})", cache.len(), path.display());
         }
         let rate_file = path.with_file_name("rate");
-        let previous = std::fs::read_to_string(&rate_file).ok().and_then(|t| t.trim().parse().ok());
+        let (previous, playing) = read_rates(&rate_file);
         let rate = Rate { previous, ..Default::default() };
+        let playing_rate = Rate { previous: playing, ..Default::default() };
         let shared = Arc::new(Shared {
             cache,
             rate_file,
             total: info.frames,
-            state: Mutex::new(State { request: Some(decode.start_frame), loading: true, rate, ..Default::default() }),
+            state: Mutex::new(State {
+                request: Some(decode.start_frame),
+                loading: true,
+                rate,
+                playing_rate,
+                ..Default::default()
+            }),
             wake: Condvar::new(),
         });
         let producer = {
@@ -184,9 +199,9 @@ impl Provider for Buffered {
     }
 
     fn readiness(&mut self, index: u64, lead: bool) -> anyhow::Result<Readiness> {
-        let (rate, loading, error, end, refining) = {
+        let (rate, waiting_rate, loading, error, end, refining) = {
             let st = self.shared.state.lock().unwrap();
-            (st.rate.fps(), st.loading, st.error.clone(), st.end, st.refining.clone())
+            (st.planning_rate(), st.rate.fps(), st.loading, st.error.clone(), st.end, st.refining.clone())
         };
         if end.is_some_and(|e| index >= e) {
             return Ok(Readiness::Ready); // the end: the next frame is None
@@ -215,13 +230,17 @@ impl Provider for Buffered {
         if !ready && self.logged.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
             self.logged = Some(Instant::now());
             match (rate, need) {
-                (Some(r), Some(n)) => log::info!(
-                    "buffering: matting at {r:.1} fps (video is {:.0} fps), {} of {} ready; about {} to go",
-                    self.info.fps,
-                    format_time(have as f64 / self.info.fps),
-                    format_time(n as f64 / self.info.fps),
-                    format_time((n - have) as f64 / r),
-                ),
+                (Some(r), Some(n)) => {
+                    // It mattes at the waiting speed meanwhile.
+                    let now = waiting_rate.unwrap_or(r);
+                    log::info!(
+                        "buffering: matting at {now:.1} fps ({r:.1} while playing; the video is {:.0} fps), {} of {} ready; about {} to go",
+                        self.info.fps,
+                        format_time(have as f64 / self.info.fps),
+                        format_time(n as f64 / self.info.fps),
+                        format_time((n - have) as f64 / now),
+                    )
+                }
                 _ if loading && have == 0 => log::info!("buffering: starting MatAnyone 2..."),
                 _ => log::info!("buffering: measuring matting speed..."),
             }
@@ -239,6 +258,7 @@ impl Provider for Buffered {
     fn next(&mut self) -> anyhow::Result<Option<Frame>> {
         let index = self.source.position();
         let t0 = Instant::now();
+        self.shared.state.lock().unwrap().played = Some(t0);
         let Some(mut frame) = self.source.next_frame()? else { return Ok(None) };
         let t1 = Instant::now();
         // Straight into the frame's alpha plane when it's YUV.
@@ -350,6 +370,35 @@ fn keeps_playing(flowing: bool, have: u64, fps: f64) -> bool {
 /// Seconds of matte left ahead when playback stops to buffer again.
 const LOW_WATER: f64 = 1.0;
 
+impl State {
+    /// A frame came back from the worker at `now`: counts it towards the speed while
+    /// playing or while not, whichever playback is doing.
+    fn matted(&mut self, now: Instant) {
+        let playing = self.played.is_some_and(|t| now.saturating_duration_since(t) < PLAYING_GAP);
+        if playing != self.was_playing {
+            // The other speed from here: measured afresh, not across the time between.
+            self.was_playing = playing;
+            if playing { self.playing_rate.restart() } else { self.rate.restart() }
+        }
+        if playing { self.playing_rate.add(now) } else { self.rate.add(now) }
+    }
+
+    /// The matting speed to plan playback with: while playing, once that's known.
+    fn planning_rate(&self) -> Option<f64> {
+        self.playing_rate.fps().or(self.rate.fps())
+    }
+}
+
+/// Playback that hasn't taken a frame for this long isn't playing.
+const PLAYING_GAP: Duration = Duration::from_millis(250);
+
+/// The speeds saved for a video: while waiting, and while playing (once measured).
+fn read_rates(path: &Path) -> (Option<f64>, Option<f64>) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut words = text.split_whitespace().map(|w| w.parse().ok().filter(|r: &f64| *r > 0.0));
+    (words.next().flatten(), words.next().flatten())
+}
+
 /// Throughput over the last few seconds.
 #[derive(Default)]
 struct Rate {
@@ -400,6 +449,8 @@ const REFINE_MIN: u64 = 12;
 enum Sent {
     /// A frame of the run.
     Frame(u64),
+    /// A frame before the gap a run is for, sent only to settle the model (see `warm_until`).
+    LeadIn,
     /// A frame of the start of the run from `run`, gone back over; `run` itself comes last.
     Refined { index: u64, run: u64 },
 }
@@ -443,12 +494,21 @@ fn produce(
                         Sent::Frame(index) => {
                             shared.cache.insert(index, &alpha)?;
                             let mut st = shared.state.lock().unwrap();
-                            st.rate.add(Instant::now());
+                            st.matted(Instant::now());
                             if index.is_multiple_of(100)
-                                && let Some(fps) = st.rate.measured()
+                                && let Some(fps) = st.rate.fps()
                             {
-                                let _ = std::fs::write(&shared.rate_file, format!("{fps:.2}"));
+                                let text = match st.playing_rate.fps() {
+                                    Some(p) => format!("{fps:.2} {p:.2}"),
+                                    None => format!("{fps:.2}"),
+                                };
+                                let _ = std::fs::write(&shared.rate_file, text);
                             }
+                        }
+                        Sent::LeadIn => {
+                            let mut st = shared.state.lock().unwrap();
+                            st.led_in += 1;
+                            st.matted(Instant::now());
                         }
                         Sent::Refined { index, run } => {
                             shared.cache.insert(index, &alpha)?;
@@ -473,6 +533,11 @@ fn produce(
     // back over.
     let mut run_start = 0;
     let mut to_refine = false;
+    // Frames before this are a lead-in to a short gap: matted only so the model has settled
+    // by the gap, and thrown away (the gap's own frames are matted well from the start, so
+    // aren't gone back over). A run going back over its start needs more frames than a
+    // short gap has.
+    let mut warm_until = 0;
     let mut rgb = vec![0u8; w as usize * h as usize * 3];
     let lost = || anyhow::anyhow!("lost the MatAnyone 2 reader");
     // Ends the run from `run_start`, which got to `next - 1`: goes back over its start if it's still to be.
@@ -525,8 +590,10 @@ fn produce(
             let start = shared.cache.first_missing(from);
             // Frames from the run's start up to `next` are matted or on their way back
             // from the worker, so a seek into them carries on with the run: a new one
-            // would start from a rough mask again.
-            let carry_on = seeded && next.is_some_and(|n| (run_start..=n).contains(&start));
+            // would start from a rough mask again. (Not into a lead-in: those frames are
+            // thrown away.)
+            let carry_on =
+                seeded && next.is_some_and(|n| (run_start.max(warm_until)..=n.max(warm_until)).contains(&start));
             if !carry_on {
                 // Playback is elsewhere now, but the run's start is gone back over first
                 // anyway: left rough, it would stay that way in the cache.
@@ -537,9 +604,11 @@ fn produce(
                 }
                 next = Some(start);
                 seeded = false;
+                warm_until = 0;
             }
         }
         let Some(index) = next else { continue };
+        let lead_in = index < warm_until;
         if shared.state.lock().unwrap().end.is_some_and(|e| index >= e) {
             if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
                 break Err(e);
@@ -547,7 +616,7 @@ fn produce(
             next = None;
             continue;
         }
-        if shared.cache.contains(index) {
+        if !lead_in && shared.cache.contains(index) {
             // Ran into frames matted earlier: carry on after them.
             if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
                 break Err(e);
@@ -555,6 +624,18 @@ fn produce(
             next = Some(shared.cache.first_missing(index));
             seeded = false;
             continue;
+        }
+        if !seeded && !lead_in && refine_len > 0 && index > 0 {
+            let end = shared.state.lock().unwrap().end.or(shared.total);
+            let gap = (index..index + refine_len)
+                .take_while(|i| end.is_none_or(|e| *i < e) && !shared.cache.contains(*i))
+                .count() as u64;
+            if gap < refine_len {
+                log::debug!("a short gap at {}: leading in to it", format_time(index as f64 / info.fps));
+                warm_until = index;
+                next = Some(index.saturating_sub(refine_len));
+                continue;
+            }
         }
         if source.position() != index {
             source.seek(index)?;
@@ -590,12 +671,13 @@ fn produce(
             input.start(w, h, &mask)?;
             let mut st = shared.state.lock().unwrap();
             st.rate.restart();
-            // Playback waits for the start to be gone back over.
-            st.refining = (refine_len > 0).then(|| index..index + refine_len);
+            st.playing_rate.restart();
+            // Playback waits for the start to be gone back over (unless it's a lead-in).
+            to_refine = refine_len > 0 && !lead_in;
+            st.refining = to_refine.then(|| index..index + refine_len);
             drop(st);
             seeded = true;
             run_start = index;
-            to_refine = refine_len > 0;
         }
         for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
             dst.copy_from_slice(&src[..3]);
@@ -604,7 +686,7 @@ fn produce(
         if let Err(e) = input.frame(w, h, &rgb) {
             break Err(e);
         }
-        if sent_tx.send(Sent::Frame(index)).is_err() {
+        if sent_tx.send(if lead_in { Sent::LeadIn } else { Sent::Frame(index) }).is_err() {
             break Err(lost());
         }
         next = Some(index + 1);
@@ -878,6 +960,31 @@ mod tests {
         assert!(b.shared.state.lock().unwrap().refined > 0, "no run's start was gone back over");
         drop(b);
 
+        // A gap shorter than a run's start takes to settle: led into from before it, and
+        // the lead-in thrown away.
+        let mut b = open(opts(python, "gap"), 30);
+        let t0 = Instant::now();
+        while b.shared.cache.len() < 70 || b.shared.state.lock().unwrap().refining.is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "only {} frames matted", b.shared.cache.len());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // (That run was a short one too, to the end: led into from the start.)
+        let (refined, led_in) = {
+            let st = b.shared.state.lock().unwrap();
+            (st.refined, st.led_in)
+        };
+        assert_eq!(led_in, 30);
+        b.seek(20).unwrap();
+        for i in 20..30 {
+            wait(&mut b, i, false).unwrap();
+            check(&b.next().unwrap().unwrap(), &format!("frame {i} in the gap"));
+        }
+        assert_eq!(b.shared.state.lock().unwrap().led_in - led_in, 20, "not led into from the start");
+        assert!((0..20).all(|i| !b.shared.cache.contains(i)), "the lead-in was kept");
+        assert_eq!(b.shared.state.lock().unwrap().refined, refined, "the gap was gone back over");
+        assert_eq!(b.shared.cache.len(), 80);
+        drop(b);
+
         // Matting it all ahead, as `cameo prepare` does.
         let b = open(opts(python, "prepared"), 0);
         let t0 = Instant::now();
@@ -964,6 +1071,50 @@ mod tests {
             let matted = (shown_at * rate).floor() as u64;
             assert!(matted > frame, "frame {frame} shown at {shown_at:.1}s before it was matted");
         }
+    }
+
+    #[test]
+    fn measures_matting_while_playing_apart() {
+        let t0 = Instant::now();
+        let mut st = State::default();
+        // Waiting: 40 fps.
+        for i in 0..40 {
+            st.matted(t0 + Duration::from_millis(25 * i));
+        }
+        assert!((st.planning_rate().unwrap() - 40.0).abs() < 0.1);
+        // Playing (a frame taken every 1/60 s): 30 fps.
+        let t1 = t0 + Duration::from_secs(1);
+        for i in 0..60 {
+            let t = t1 + Duration::from_millis(1000 * i / 60);
+            st.played = Some(t);
+            if i % 2 == 0 {
+                st.matted(t);
+            }
+        }
+        assert!((st.planning_rate().unwrap() - 30.0).abs() < 0.6, "{:?}", st.planning_rate());
+        assert!((st.rate.fps().unwrap() - 40.0).abs() < 0.1);
+        // Waiting again: the waiting speed is measured afresh, the playing one kept.
+        let t2 = t1 + Duration::from_secs(2);
+        for i in 0..20 {
+            st.matted(t2 + Duration::from_millis(20 * i));
+        }
+        assert!((st.rate.fps().unwrap() - 50.0).abs() < 0.1);
+        assert!((st.planning_rate().unwrap() - 30.0).abs() < 0.6);
+    }
+
+    #[test]
+    fn reads_saved_rates() {
+        let dir = std::env::temp_dir().join(format!("cameo-rates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rate");
+        assert_eq!(read_rates(&path), (None, None));
+        std::fs::write(&path, "44.80").unwrap();
+        assert_eq!(read_rates(&path), (Some(44.8), None));
+        std::fs::write(&path, "44.80 31.25").unwrap();
+        assert_eq!(read_rates(&path), (Some(44.8), Some(31.25)));
+        std::fs::write(&path, "junk 0").unwrap();
+        assert_eq!(read_rates(&path), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
