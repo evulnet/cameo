@@ -67,7 +67,7 @@ jobs:
           under the GNU General Public License v3.0. Source, training code and the license text:
           https://github.com/PeterL1n/RobustVideoMatting
           EOF
-          cp README.md LICENSE-MIT LICENSE-APACHE "$dir/"
+          cp README.md LICENSE "$dir/"
           if [ "${{ runner.os }}" = Windows ]; then
             7z a -tzip "$dir.zip" "$dir" > /dev/null
             echo "ASSET=$dir.zip" >> "$GITHUB_ENV"

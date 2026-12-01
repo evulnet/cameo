@@ -1230,7 +1230,7 @@ impl Launcher {
                 ui.heading(format!("Cameo {}", env!("CARGO_PKG_VERSION")));
                 ui.label("Plays videos as an overlay on your desktop, with the background taken out.");
                 ui.hyperlink_to("github.com/evulnet/cameo", "https://github.com/evulnet/cameo");
-                ui.label(egui::RichText::new("Free software, under the MIT or Apache 2.0 license.").small());
+                ui.label(egui::RichText::new("Free software, under the GNU GPL 3.0 or later.").small());
                 ui.add_space(6.0);
                 ui.strong("Made with");
                 egui::Grid::new("licenses").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {

@@ -380,7 +380,9 @@ playback reads them from there.
 
 ## License
 
-Cameo is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Cameo is free software under the [GNU General Public License, version 3](LICENSE) or (at
+your option) any later version. Releases up to v0.1.3 were under MIT or Apache-2.0; from
+then on it's GPL, like the Robust Video Matting model it ships with.
 
 The Robust Video Matting models are licensed under GPL-3.0 by their authors. They aren't
 in this repository (`scripts/fetch-models.*` downloads them); the release packages include
