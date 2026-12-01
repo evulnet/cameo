@@ -263,6 +263,7 @@ impl Overlay {
             status: PlaybackStatus::default(),
             focused: false,
             hittest: true,
+            polled: Instant::now(),
             cursor: None,
             modifiers: ModifiersState::empty(),
             drag: None,
@@ -350,10 +351,11 @@ struct App {
     focused: bool,
     /// Whether the window currently takes mouse input.
     hittest: bool,
+    /// When the mouse was last looked at (see `poll_cursor`).
+    polled: Instant,
     /// Mouse position in window pixels, while it's over the window and taking input.
     cursor: Option<PhysicalPosition<f64>>,
     modifiers: ModifiersState,
-    /// Dragging the playhead.
     /// Dragging the playhead or the volume knob.
     drag: Option<Drag>,
     /// Keep the volume bar up until then, after a change.
@@ -1128,8 +1130,14 @@ impl App {
 
 impl ApplicationHandler<OverlayEvent> for App {
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+        // Whatever woke the loop: a video's frames can come more often than the poll, and
+        // each would put off a poll that waited for its own wake-up.
+        let now = Instant::now();
+        if now >= self.polled + CURSOR_POLL {
+            self.polled = now;
             self.poll_cursor();
+        }
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.refresh_ui(); // the seek bar may be due to go
         }
     }
@@ -1143,8 +1151,8 @@ impl ApplicationHandler<OverlayEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let poll = (self.polls_cursor() && cursor::AVAILABLE).then(|| Instant::now() + CURSOR_POLL);
         let now = Instant::now();
+        let poll = (self.polls_cursor() && cursor::AVAILABLE).then(|| (self.polled + CURSOR_POLL).max(now));
         let hide = [self.seek_until, self.volume_until, self.flash_until].into_iter().flatten().filter(|t| *t > now);
         // While buffering, also wake when the spinner is due to appear.
         let spin = (self.spinning() || self.buffering_since.is_some()).then(|| now + SPIN_FRAME);
