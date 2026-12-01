@@ -195,30 +195,6 @@ mod tests {
     use cameo_core::YuvMatrix;
 
     /// Converts on the CPU, as the shader should.
-    fn cpu(yuv: &Yuv, w: u32, h: u32) -> Vec<u8> {
-        let (cw, ch) = Yuv::chroma_size(w, h);
-        let (m, o) = yuv.colour.to_rgb();
-        let luma = (w * h) as usize;
-        let mut out = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                // The test's chroma is flat, so interpolating it changes nothing.
-                let c = ((y / 2).min(ch - 1) * cw + (x / 2).min(cw - 1)) as usize;
-                let v = [
-                    yuv.planes[(y * w + x) as usize] as f32 / 255.0,
-                    yuv.planes[luma + c] as f32 / 255.0,
-                    yuv.planes[luma + (cw * ch) as usize + c] as f32 / 255.0,
-                ];
-                for i in 0..3 {
-                    let r = m[i];
-                    out.push(((r[0] * v[0] + r[1] * v[1] + r[2] * v[2] + o[i]).clamp(0.0, 1.0) * 255.0).round() as u8);
-                }
-                out.push(yuv.alpha[(y * w + x) as usize]);
-            }
-        }
-        out
-    }
-
     #[test]
     fn converts_like_the_cpu() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -235,9 +211,13 @@ mod tests {
         for (i, p) in planes[..luma].iter_mut().enumerate() {
             *p = 16 + (i * 7 % 220) as u8;
         }
-        // Flat chroma, so interpolation doesn't change it.
-        planes[luma..luma + (cw * ch) as usize].fill(90);
-        planes[luma + (cw * ch) as usize..].fill(170);
+        // Chroma in smooth gradients, so where it's sited shows, but not the GPU's few
+        // bits of interpolation weights.
+        for (i, p) in planes[luma..].iter_mut().enumerate() {
+            let (plane, at) = (i / (cw * ch) as usize, i % (cw * ch) as usize);
+            let (x, y) = (at % cw as usize, at / cw as usize);
+            *p = if plane == 0 { 40 + 5 * x + 3 * y } else { 200 - 4 * x - 6 * y } as u8;
+        }
         let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
         let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
         let yuv = Yuv { planes, alpha, colour, nv12: false, gpu: None, cuda: None, surface: None };
@@ -266,7 +246,11 @@ mod tests {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let want = cpu(&yuv, w, h);
+        // As `Yuv::to_rgba` has it (as MatAnyone 2's worker does too), with the alpha.
+        let mut want = yuv.to_rgba(w, h);
+        for (px, a) in want.as_chunks_mut::<4>().0.iter_mut().zip(&yuv.alpha) {
+            px[3] = *a;
+        }
         for input in [&yuv, &nv12] {
             let mut encoder = device.create_command_encoder(&Default::default());
             convert.run(&queue, &mut encoder, input, None);
@@ -290,7 +274,9 @@ mod tests {
                 let gpu: Vec<u8> =
                     (0..h as usize).flat_map(|y| view[y * row as usize..][..w as usize * 4].to_vec()).collect();
                 let worst = gpu.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-                assert!(worst <= 1, "nv12 {}: differs by up to {worst}", input.nv12);
+                // Within 1 on GPUs; software rasterisers (llvmpipe, in CI) filter in 8 bits,
+                // rounding interpolated chroma, which the matrix doubles for blue.
+                assert!(worst <= 2, "nv12 {}: differs by up to {worst}", input.nv12);
             }
             buffer.unmap();
         }
@@ -394,6 +380,31 @@ mod tests {
     #[test]
     fn reads_iosurfaces_like_an_upload() {
         use cameo_core::FrameSource;
+        #[link(name = "IOSurface", kind = "framework")]
+        unsafe extern "C" {
+            fn IOSurfaceLock(s: *mut std::ffi::c_void, options: u32, seed: *mut u32) -> i32;
+            fn IOSurfaceUnlock(s: *mut std::ffi::c_void, options: u32, seed: *mut u32) -> i32;
+            fn IOSurfaceGetBaseAddressOfPlane(s: *mut std::ffi::c_void, plane: usize) -> *const u8;
+            fn IOSurfaceGetBytesPerRowOfPlane(s: *mut std::ffi::c_void, plane: usize) -> usize;
+        }
+        // The frame's planes, as tightly packed NV12.
+        let download = |s: *mut std::ffi::c_void, w: usize, h: usize| {
+            let (cw, ch) = Yuv::chroma_size(w as u32, h as u32);
+            let mut out = Vec::new();
+            // SAFETY: the frame holds the surface; read while locked.
+            unsafe {
+                assert_eq!(IOSurfaceLock(s, 1, std::ptr::null_mut()), 0);
+                for (plane, row, rows) in [(0, w, h), (1, 2 * cw as usize, ch as usize)] {
+                    let (base, pitch) =
+                        (IOSurfaceGetBaseAddressOfPlane(s, plane), IOSurfaceGetBytesPerRowOfPlane(s, plane));
+                    for y in 0..rows {
+                        out.extend_from_slice(std::slice::from_raw_parts(base.add(y * pitch), row));
+                    }
+                }
+                IOSurfaceUnlock(s, 1, std::ptr::null_mut());
+            }
+            out
+        };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter; skipping");
@@ -416,14 +427,14 @@ mod tests {
             }
             let hwdec = cameo_decode::HwDecode::Method("videotoolbox".into());
             let opts = cameo_decode::DecodeOptions { yuv: true, hwdec, ..Default::default() };
-            let (mut surfaces, mut uploads) = {
+            let mut surfaces = {
                 let _lock = DECODING.lock().unwrap_or_else(|e| e.into_inner());
                 cameo_core::gpu_share::publish_surfaces(true);
-                let surfaces = cameo_decode::FfmpegSource::open(&clip, opts.clone());
+                let surfaces = cameo_decode::FfmpegSource::open(&clip, opts);
                 cameo_core::gpu_share::publish_surfaces(false);
-                (surfaces.unwrap(), cameo_decode::FfmpegSource::open(&clip, opts).unwrap())
+                surfaces.unwrap()
             };
-            let info = uploads.info();
+            let info = surfaces.info();
             let (w, h) = (info.width, info.height);
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -444,12 +455,14 @@ mod tests {
                 mapped_at_creation: false,
             });
             let mut frames = 0;
-            while let Some(a) = surfaces.next_frame().unwrap() {
-                let b = uploads.next_frame().unwrap().expect("as many frames");
+            while let Some(frame) = surfaces.next_frame().unwrap() {
+                let mut on_gpu = *frame.yuv.expect("YUV");
+                on_gpu.alpha = vec![255; (w * h) as usize];
+                let surface = on_gpu.surface.clone().expect("an IOSurface");
+                let uploaded =
+                    Yuv { planes: download(surface.surface, w as usize, h as usize), surface: None, ..on_gpu.clone() };
                 let mut outputs = Vec::new();
-                for frame in [a, b] {
-                    let mut yuv = *frame.yuv.expect("YUV");
-                    yuv.alpha = vec![255; (w * h) as usize];
+                for yuv in [on_gpu, uploaded] {
                     let planes = yuv.surface.as_ref().map(|s| crate::surface::planes(&device, s).unwrap());
                     assert_eq!(planes.is_some(), outputs.is_empty(), "{size}: surfaces from one only");
                     let mut encoder = device.create_command_encoder(&Default::default());

@@ -286,6 +286,12 @@ with `torch.compile`. That's about a third faster again, but it needs Triton
 Compiling takes over a minute for each new frame size; later runs take about 5 s,
 using PyTorch's cache. Other GPUs and the CPU run the original code.
 
+Frames go to the worker as the video's own YUV, which it converts to RGB on its GPU the
+way the overlay does, rather than as RGB from ffmpeg: half the bytes, and no conversion
+on the CPU. On the 5070 Ti that's about 12% less CPU for the whole app while matting
+1080p at 60 fps; the mattes are the same to within rounding (99% of pixels within one
+level). `CAMEO_MA2_RGB=1` sends RGB, to compare.
+
 MatAnyone 2 is under the [NTU S-Lab License 1.0](https://github.com/pq-yang/MatAnyone2/blob/main/LICENSE.txt):
 **non-commercial use only**. It isn't bundled with Cameo; the setup script downloads it.
 

@@ -105,9 +105,11 @@ impl Buffered {
         opts: BufferOptions,
     ) -> anyhow::Result<Self> {
         // Played frames go to the overlay, which can convert them from YUV itself. The
-        // producer's go to the model, as RGB.
+        // producer's go to the model's worker, as YUV it converts on its GPU (half the
+        // bytes of RGB, and no conversion for ffmpeg); `CAMEO_MA2_RGB=1` sends RGB instead.
         let source = FfmpegSource::open(video, DecodeOptions { yuv: opts.gpu_edges, ..decode.clone() })?;
-        let decode = DecodeOptions { yuv: false, loop_ahead: false, ..decode };
+        let yuv = std::env::var_os("CAMEO_MA2_RGB").is_none();
+        let decode = DecodeOptions { yuv, cuda: false, host_memory: true, loop_ahead: false, ..decode };
         let info = source.info();
         let key = cache_key(video, &info, source.retimed(), &opts.worker)?;
         let path = opts.cache_root.join(key).join("alpha.cache");
@@ -679,11 +681,18 @@ fn produce(
             seeded = true;
             run_start = index;
         }
-        for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
-            dst.copy_from_slice(&src[..3]);
-        }
         let Some(Running { input, sent_tx, .. }) = running.as_mut() else { unreachable!("seeded without a worker") };
-        if let Err(e) = input.frame(w, h, &rgb) {
+        let sent = match &frame.yuv {
+            Some(yuv) => input.yuv_frame(w, h, yuv),
+            // (A video with its own alpha comes as RGBA.)
+            None => {
+                for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
+                    dst.copy_from_slice(&src[..3]);
+                }
+                input.frame(w, h, &rgb)
+            }
+        };
+        if let Err(e) = sent {
             break Err(e);
         }
         if sent_tx.send(if lead_in { Sent::LeadIn } else { Sent::Frame(index) }).is_err() {
@@ -724,6 +733,9 @@ fn seed_mask(seed: &mut dyn Matter, frame: &Frame) -> anyhow::Result<Vec<u8>> {
     seed.reset();
     let mut input = frame.clone();
     input.gpu = None;
+    if let Some(yuv) = input.yuv.take() {
+        input.rgba = yuv.to_rgba(input.width, input.height);
+    }
     let mut f = input.clone();
     for i in 0..6 {
         // Only known once it's loaded (for the first frame).
@@ -882,10 +894,19 @@ mod tests {
         Ok(())
     }
 
-    /// The fake worker's "alpha" is the red channel, so every frame can be checked.
+    /// The fake worker's "alpha" is the red channel (the luma, of a YUV frame), so every
+    /// frame can be checked.
     fn check(frame: &Frame, what: &str) {
-        for p in frame.rgba.as_chunks::<4>().0 {
-            assert_eq!(p[3], p[0], "{what}: alpha doesn't match the frame");
+        match &frame.yuv {
+            Some(yuv) => {
+                let luma = &yuv.planes[..yuv.alpha.len()];
+                assert!(!yuv.alpha.is_empty() && yuv.alpha == luma, "{what}: alpha doesn't match the frame");
+            }
+            None => {
+                for p in frame.rgba.as_chunks::<4>().0 {
+                    assert_eq!(p[3], p[0], "{what}: alpha doesn't match the frame");
+                }
+            }
         }
     }
 
@@ -927,7 +948,8 @@ mod tests {
             cache_root: root.join(cache),
             cache_limit: None,
             max_wait: None,
-            gpu_edges: false,
+            // Played as YUV, as the worker is sent it, for `check`.
+            gpu_edges: true,
         };
         let open = |o: BufferOptions, start: u64| {
             let decode = DecodeOptions { start_frame: start, ..Default::default() };

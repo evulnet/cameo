@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use anyhow::{Context, bail};
 
 const SCRIPT: &str = include_str!("../../../scripts/matanyone2_worker.py");
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -87,27 +87,39 @@ pub fn spawn(cfg: &WorkerConfig) -> anyhow::Result<(WorkerInput, WorkerOutput)> 
 impl WorkerInput {
     /// Starts a new run; `mask` (0 or 255 per pixel) marks the subject in its first frame.
     pub fn start(&mut self, width: u32, height: u32, mask: &[u8]) -> anyhow::Result<()> {
-        self.message(b'S', width, height, mask)
+        self.message(b'S', width, height, &[mask])
     }
 
     /// Queues an RGB frame; its alpha comes back through [`WorkerOutput::read`].
     pub fn frame(&mut self, width: u32, height: u32, rgb: &[u8]) -> anyhow::Result<()> {
-        self.message(b'F', width, height, rgb)
+        self.message(b'F', width, height, &[rgb])
+    }
+
+    /// Queues a YUV frame (in CPU memory), which the worker converts to RGB as the overlay
+    /// would; its alpha comes back through [`WorkerOutput::read`].
+    pub fn yuv_frame(&mut self, width: u32, height: u32, yuv: &cameo_core::Yuv) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            yuv.planes.len() == cameo_core::Yuv::planes_len(width, height),
+            "a YUV frame not in CPU memory"
+        );
+        self.message(b'Y', width, height, &[&yuv.conversion(), &yuv.planes])
     }
 
     /// Goes back over the run's last `n` frames before the latest one, from the latest
     /// one's matte; their alphas come back newest first, after those already queued.
     pub fn refine(&mut self, width: u32, height: u32, n: u32) -> anyhow::Result<()> {
-        self.message(b'R', width, height, &n.to_le_bytes())
+        self.message(b'R', width, height, &[&n.to_le_bytes()])
     }
 
-    fn message(&mut self, kind: u8, width: u32, height: u32, data: &[u8]) -> anyhow::Result<()> {
+    fn message(&mut self, kind: u8, width: u32, height: u32, data: &[&[u8]]) -> anyhow::Result<()> {
         let w = &mut self.stdin;
         let result = (|| {
             w.write_all(&[kind])?;
             w.write_all(&width.to_le_bytes())?;
             w.write_all(&height.to_le_bytes())?;
-            w.write_all(data)?;
+            for part in data {
+                w.write_all(part)?;
+            }
             w.flush()
         })();
         result.context("the MatAnyone 2 worker stopped")

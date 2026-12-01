@@ -1,5 +1,6 @@
 """Stands in for scripts/matanyone2_worker.py in tests: same protocol, no model.
-The "alpha" of each frame is its red channel, so results can be checked exactly.
+The "alpha" of each frame is its red channel (its luma, for a YUV frame), so results
+can be checked exactly.
 Pure Python, no dependencies."""
 import struct
 import sys
@@ -17,7 +18,7 @@ def read(n):
     return buf
 
 
-out.write(b"CAMEOMA2" + struct.pack("<I", 2))
+out.write(b"CAMEOMA2" + struct.pack("<I", 3))
 out.flush()
 started = False
 history = []
@@ -30,10 +31,14 @@ while True:
         read(w * h)
         started = True
         history = []
-    elif kind == b"F":
-        rgb = read(w * h * 3)
+    elif kind in (b"F", b"Y"):
+        if kind == b"F":
+            alpha = read(w * h * 3)[0::3]
+        else:
+            cw, ch = (w + 1) // 2, (h + 1) // 2
+            alpha = read(52 + w * h + 2 * cw * ch)[52:52 + w * h]
         assert started, "frame before mask"
-        history.append(rgb[0::3])
+        history.append(alpha)
         out.write(history[-1])
         out.flush()
     elif kind == b"R":

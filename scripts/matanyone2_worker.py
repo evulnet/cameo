@@ -9,6 +9,11 @@ Protocol, all integers little-endian u32:
   cameo -> worker:
     b"S" w h + w*h bytes   start a new run with this mask (0/255) for its first frame
     b"F" w h + w*h*3 bytes RGB frame; the worker answers with w*h bytes of alpha
+    b"Y" w h + 13 f32s + YUV 4:2:0 planes
+                           the same for a YUV frame: Y (w*h bytes), then U and V (each
+                           ceil(w/2)*ceil(h/2) bytes), or with the f32s' last 1, NV12's
+                           interleaved UV. The first 12 are the rows of the YUV -> RGB
+                           matrix, each with its offset after (all values 0..1).
     b"R" w h + n           go back over the run's last n frames before the latest one,
                            newest first, in a second pass that starts from the latest
                            one's matte instead of the rough first mask. The worker answers
@@ -31,7 +36,7 @@ import struct
 import sys
 import threading
 
-PROTOCOL = 2
+PROTOCOL = 3
 
 
 def read_exact(stream, view):
@@ -331,6 +336,41 @@ def area_resize(img, nh, nw):
     return weights(h, nh) @ img @ weights(w, nw).T
 
 
+def chroma_grid(w, h, dev):
+    """Where each pixel's chroma is, for grid_sample: sited with the left pixel of each pair
+    and between the two rows, as cameo's overlay (yuv.wgsl) has it."""
+    import torch
+    cw, ch = (w + 1) // 2, (h + 1) // 2
+    # In chroma texels, x / 2 and y / 2 - 1/4; normalised with texel centres at (i + 0.5).
+    xs = (torch.arange(w, dtype=torch.float32) + 1) / cw - 1
+    ys = (torch.arange(h, dtype=torch.float32) + 0.5) / ch - 1
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    return torch.stack([gx, gy], -1)[None].to(dev)
+
+
+def yuv_to_rgb(buf, w, h, dev, cached):
+    """A b"Y" message's payload (on the CPU) as 3 x h x w RGB, 0..1, on `dev`. `cached`
+    keeps what's the same from frame to frame on `dev`: copying it there each time (from
+    memory that isn't pinned) would wait for the GPU to finish the frame before."""
+    import torch
+    import torch.nn.functional as F
+    cw, ch = (w + 1) // 2, (h + 1) // 2
+    header = bytes(buf[:52].numpy())
+    if header not in cached:
+        params = torch.frombuffer(bytearray(header), dtype=torch.float32)
+        cached[header] = (params[:12].view(3, 4).to(dev), params[12].item() > 0.5)
+    m, nv12 = cached[header]
+    data = buf[52:52 + w * h + 2 * cw * ch].to(dev, non_blocking=True)
+    y = data[:w * h].view(1, h, w).float() / 255.0
+    c = data[w * h:]
+    uv = (c.view(ch, cw, 2).permute(2, 0, 1) if nv12 else c.view(2, ch, cw)).float() / 255.0
+    if (w, h) not in cached:
+        cached[(w, h)] = chroma_grid(w, h, dev)
+    uv = F.grid_sample(uv[None], cached[(w, h)], mode="bilinear", padding_mode="border", align_corners=False)[0]
+    yuv = torch.cat([y, uv]).view(3, -1)
+    return torch.addmm(m[:, 3:], m[:, :3], yuv).clamp(0, 1).view(3, h, w)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-size", type=int, default=720,
@@ -395,8 +435,10 @@ def main():
                 hdr = bytearray(8)
                 read_exact(inp, memoryview(hdr))
                 w, h = struct.unpack("<II", hdr)
-                n = w * h * 3 if kind == b"F" else 4 if kind == b"R" else w * h
-                buf = in_buf(n) if kind == b"F" else torch.empty(n, dtype=torch.uint8)
+                cw, ch = (w + 1) // 2, (h + 1) // 2
+                n = {b"F": w * h * 3, b"Y": 52 + w * h + 2 * cw * ch, b"R": 4}.get(bytes(kind), w * h)
+                frame = kind in (b"F", b"Y")
+                buf = in_buf(n) if frame else torch.empty(n, dtype=torch.uint8)
                 read_exact(inp, memoryview(buf.numpy())[:n])
                 inbox.put((bytes(kind), w, h, buf))
         except EOFError:
@@ -468,6 +510,7 @@ def main():
     keep = False
     last_prob = None
     autocast = torch.amp.autocast("cuda", enabled=cuda)
+    cached = {}
     try:
         with torch.inference_mode(), autocast:
             while (item := inbox.get()) is not None:
@@ -482,14 +525,19 @@ def main():
                     history.clear()
                     keep = True
                     last_prob = None
-                elif kind == b"F":
+                elif kind in (b"F", b"Y"):
                     if core is None:
                         raise RuntimeError("frame before the first mask")
-                    rgb = buf[:w * h * 3].to(dev, non_blocking=True)
+                    if kind == b"Y":
+                        # In full precision, as the overlay would.
+                        with torch.amp.autocast("cuda", enabled=False):
+                            img = yuv_to_rgb(buf, w, h, dev, cached)
+                    else:
+                        rgb = buf[:w * h * 3].to(dev, non_blocking=True)
+                        img = rgb.view(h, w, 3).permute(2, 0, 1).float() / 255.0
                     if cuda:
                         copied = torch.cuda.Event()
                         copied.record()
-                    img = rgb.view(h, w, 3).permute(2, 0, 1).float() / 255.0
                     if (nh, nw) != (h, w) and dev == "mps":
                         img = area_resize(img, nh, nw)
                     elif (nh, nw) != (h, w):

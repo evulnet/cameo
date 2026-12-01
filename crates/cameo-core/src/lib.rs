@@ -56,6 +56,55 @@ impl Yuv {
         let (cw, ch) = Self::chroma_size(width, height);
         width as usize * height as usize + 2 * cw as usize * ch as usize
     }
+
+    /// The frame (from `planes`) as RGBA, opaque, converted as the overlay converts it
+    /// (yuv.wgsl): chroma sited with the left pixel of each pair and between the two rows,
+    /// interpolated bilinearly.
+    pub fn to_rgba(&self, width: u32, height: u32) -> Vec<u8> {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = Self::chroma_size(width, height);
+        let (cw, ch) = (cw as usize, ch as usize);
+        let luma = w * h;
+        let (m, o) = self.colour.to_rgb();
+        let at = |plane: usize, x: usize, y: usize| {
+            let i = if self.nv12 { luma + 2 * (y * cw + x) + plane } else { luma + plane * cw * ch + y * cw + x };
+            self.planes[i] as f32 / 255.0
+        };
+        let sample = |plane, x: f32, y: f32| {
+            let (x, y) = (x.clamp(0.0, (cw - 1) as f32), y.clamp(0.0, (ch - 1) as f32));
+            let (x0, y0) = (x as usize, y as usize);
+            let (x1, y1) = ((x0 + 1).min(cw - 1), (y0 + 1).min(ch - 1));
+            let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+            let row = |y| at(plane, x0, y) * (1.0 - tx) + at(plane, x1, y) * tx;
+            row(y0) * (1.0 - ty) + row(y1) * ty
+        };
+        let mut out = Vec::with_capacity(luma * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let (cx, cy) = (x as f32 * 0.5, y as f32 * 0.5 - 0.25);
+                let v = [self.planes[y * w + x] as f32 / 255.0, sample(0, cx, cy), sample(1, cx, cy)];
+                for i in 0..3 {
+                    let rgb = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2] + o[i];
+                    out.push((rgb.clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+                out.push(255);
+            }
+        }
+        out
+    }
+
+    /// What MatAnyone 2's worker needs to convert the frame as [`to_rgba`](Self::to_rgba)
+    /// does: the rows of [`YuvColour::to_rgb`]'s matrix, each with its offset after, then
+    /// 1 for NV12 (0 for separate U and V planes); as little-endian f32s.
+    pub fn conversion(&self) -> [u8; 52] {
+        let (m, o) = self.colour.to_rgb();
+        let values = (0..3).flat_map(|i| [m[i][0], m[i][1], m[i][2], o[i]]).chain([if self.nv12 { 1.0 } else { 0.0 }]);
+        let mut out = [0; 52];
+        for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            *dst = v.to_le_bytes();
+        }
+        out
+    }
 }
 
 /// How a video's YUV maps to RGB.
