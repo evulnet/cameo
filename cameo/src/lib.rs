@@ -585,7 +585,9 @@ fn init_logging(gui: bool, debug: bool) {
     // Detail from cameo itself (and the helpers' messages), only warnings from its
     // libraries (ONNX Runtime, wgpu, egui), which say a lot at info. ("cameo" covers its
     // crates too: cameo_decode and so on.) RUST_LOG still overrides it.
-    let default = if debug { "warn,cameo=debug" } else { "warn,cameo=info" };
+    // ONNX Runtime's warnings (nodes left on the CPU, copies added) come every time a
+    // model loads and are harmless, so only with --debug.
+    let default = if debug { "warn,cameo=debug" } else { "warn,ort=error,cameo=info" };
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default));
     if gui {
         // No console: append to a log file instead.
