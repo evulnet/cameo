@@ -127,6 +127,10 @@ impl Buffered {
         }
         let rate_file = path.with_file_name("rate");
         let (previous, playing) = read_rates(&rate_file);
+        // Where an earlier run found the video ends: the container's frame count is only
+        // an estimate, and going by it, the last few frames would look unmatted (starting
+        // MatAnyone 2 for nothing, on a video matted to the end).
+        let end = read_end(&path);
         let rate = Rate { previous, ..Default::default() };
         let playing_rate = Rate { previous: playing, ..Default::default() };
         let shared = Arc::new(Shared {
@@ -135,6 +139,7 @@ impl Buffered {
             total: info.frames,
             state: Mutex::new(State {
                 request: Some(decode.start_frame),
+                end,
                 loading: true,
                 rate,
                 playing_rate,
@@ -864,6 +869,11 @@ fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, max_size: u32) -> a
 /// Where a video's cache says it really ends (its frame count), once matting has got there.
 const END_FILE: &str = "end";
 
+/// The end an earlier run found for the video whose cache is `cache_file`.
+fn read_end(cache_file: &Path) -> Option<u64> {
+    std::fs::read_to_string(cache_file.with_file_name(END_FILE)).ok().and_then(|t| t.trim().parse().ok())
+}
+
 /// How much of a video is matted already, for MatAnyone 2 at `max_size` with its cache in
 /// `cache_root`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -888,10 +898,9 @@ pub fn matted(video: &Path, cache_root: &Path, max_size: u32) -> anyhow::Result<
     let probe = cameo_decode::probe_video(video, &DecodeOptions::default())?;
     let info = probe.info;
     let key = cache_key(video, &info, probe.retimed, max_size)?;
-    let dir = cache_root.join(key);
-    let Some(frames) = cache::count(&dir.join("alpha.cache"), info.width, info.height)? else { return Ok(None) };
-    let end = std::fs::read_to_string(dir.join(END_FILE)).ok().and_then(|t| t.trim().parse().ok());
-    Ok(Some(Matted { frames, total: end.or(info.frames) }))
+    let file = cache_root.join(key).join("alpha.cache");
+    let Some(frames) = cache::count(&file, info.width, info.height)? else { return Ok(None) };
+    Ok(Some(Matted { frames, total: read_end(&file).or(info.frames) }))
 }
 
 /// The per-user cache directory: `$CAMEO_CACHE`, or the platform's usual place.
@@ -1094,8 +1103,10 @@ mod tests {
         assert_eq!(p, Prepared { frames: 100, total: Some(100), done: true });
         assert!(b.shared.state.lock().unwrap().refined > 0);
         drop(b);
-        // And done already, the next time, even without a working worker.
+        // And done already, the next time, even without a working worker; knowing where
+        // it ends from the start (not going by the container's estimate).
         let b = open(opts("/nonexistent/python", "prepared"), 0);
+        assert_eq!(b.shared.state.lock().unwrap().end, Some(100));
         let t0 = Instant::now();
         while !b.prepared().is_ok_and(|p| p.unwrap().done) {
             assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", b.prepared());

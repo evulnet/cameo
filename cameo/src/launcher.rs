@@ -801,7 +801,7 @@ impl Launcher {
     /// Runs `command` (render or prepare), following its progress.
     fn start_job(&mut self, mut command: Command, entries: Vec<PathBuf>, output: Option<PathBuf>) {
         // Log to the pipe, to show what went wrong, rather than to cameo.log and a dialog.
-        command.env_remove("CAMEO_GUI").env("RUST_LOG", "info");
+        command.env_remove("CAMEO_GUI").env("RUST_LOG", "info,ort=warn");
         cameo_core::no_console(&mut command);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
@@ -1603,14 +1603,27 @@ impl eframe::App for Launcher {
         if self.about.gpus.is_empty()
             && let Some(render) = frame.wgpu_render_state()
         {
-            let mut gpus: Vec<String> = render
-                .available_adapters
-                .iter()
-                .map(|a| a.get_info())
-                .filter(|i| i.device_type != eframe::wgpu::DeviceType::Cpu)
-                .map(|i| format!("{} ({:?}, driver {})", i.name, i.backend, i.driver_info))
+            // Each GPU once, with the ways there are to it (Vulkan, DX12, GL).
+            let mut found: Vec<(String, Vec<String>, String)> = Vec::new();
+            for i in render.available_adapters.iter().map(|a| a.get_info()) {
+                if i.device_type == eframe::wgpu::DeviceType::Cpu {
+                    continue;
+                }
+                // GL adds "/PCIe/SSE2" to the name, and its driver_info is GL's version.
+                let name = i.name.split('/').next().unwrap_or(&i.name).trim().to_string();
+                let backend = format!("{:?}", i.backend);
+                match found.iter_mut().find(|(n, ..)| *n == name) {
+                    Some((_, backends, _)) => backends.push(backend),
+                    None => found.push((name, vec![backend], i.driver.clone())),
+                }
+            }
+            let mut gpus: Vec<String> = found
+                .into_iter()
+                .map(|(name, backends, driver)| {
+                    let driver = if driver.is_empty() { String::new() } else { format!(", driver {driver}") };
+                    format!("{name} ({}{driver})", backends.join(", "))
+                })
                 .collect();
-            gpus.dedup();
             if gpus.is_empty() {
                 let i = render.adapter.get_info();
                 gpus.push(format!("{} ({:?})", i.name, i.backend));
