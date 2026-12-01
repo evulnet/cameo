@@ -267,11 +267,11 @@ the launcher).
 
 RTX 5070 Ti, 1080p source at 25 fps:
 
-| `--ma2-size` | Matting speed | With `CAMEO_MA2_COMPILE=1` | Wait before playing a 10-minute video |
+| `--ma2-size` | Matting speed | Compiled or with TensorRT | Wait before playing a 10-minute video |
 |---|---|---|---|
-| 1080 | 22 fps | 29 fps | about 1.5 min (none when compiled) |
-| 720 (default) | 48 fps | 66 fps | none |
-| 540 | 83 fps | | none |
+| 1080 | 21 fps | 28–30 fps | about 1.5 min (none when compiled) |
+| 720 (default) | 49 fps | 67–69 fps | none |
+| 540 | 83 fps | 108–114 fps | none |
 
 On an M4 Pro (PyTorch on the GPU through Metal) it's 1.2 fps at 1080, 4.0 at 720 and 9.8
 at 540, so a video plays after waiting for most of it to be matted.
@@ -280,27 +280,20 @@ At 720 the edges look nearly as sharp as at 1080; at 540 they're slightly softer
 
 On NVIDIA GPUs the worker replays each part of the network as a recorded CUDA graph,
 keeps the weights in fp16 and uses a faster memory read-out; the mattes match the
-original code's to within fp16 rounding. `CAMEO_MA2_COMPILE=1` also compiles the decoder
-with `torch.compile`, in channels-last layout. That's about 45% faster again (48 to 70 fps
-at 720p on an RTX 5070 Ti, with mattes within one level of the uncompiled ones), but it needs Triton
-(`pip install "triton-windows<3.8"` on Windows; it comes with PyTorch on Linux).
-Compiling takes over a minute for each new frame size; later runs take about 5 s,
-using PyTorch's cache.
+original code's to within fp16 rounding. On top of that, its convolutional parts (all but
+the object transformer) run as TensorRT engines if `torch_tensorrt` is installed, or
+otherwise are compiled with `torch.compile` if Triton is: either is about 40% faster again
+(49 to 67 fps compiled and 69 with TensorRT at 720p on an RTX 5070 Ti, with mattes within
+one level of the plain ones). The setup script installs Triton with CUDA PyTorch; for
+TensorRT too (about 3 GB more), run `cameo setup-matanyone2 --tensorrt`. TensorRT
+starts matting sooner (the first frames after a seek aren't slower) and uses the least CPU,
+but a little more GPU memory (2.9 GB at 720p, to 2.7 compiled and 2.3 plain).
+`CAMEO_MA2_TENSORRT=0` or `CAMEO_MA2_COMPILE=0` turns either off, to compare.
 
-`CAMEO_MA2_TENSORRT=1` runs the convolutional parts (all but the object transformer) as
-TensorRT engines instead: about as fast as compiling (72 fps at 720p on the 5070 Ti, with
-mattes within one level of the uncompiled ones), without Triton. It needs
-`torch_tensorrt` for the PyTorch you have, and TensorRT for its CUDA; for the setup
-script's PyTorch 2.11 with CUDA 12.8 (`uv` and the Python are in the directory it
-installed to):
-
-    uv pip install --python <python> "tensorrt-cu12==10.15.1.29" "tensorrt-cu12-libs==10.15.1.29" "tensorrt-cu12-bindings==10.15.1.29" dllist
-    uv pip install --python <python> --no-deps --extra-index-url https://download.pytorch.org/whl/cu128 "torch_tensorrt==2.11.0+cu128"
-
-(about 2 GB). The engines are built the first time for each frame size, which takes
-about a minute and a half, and saved in Cameo's cache directory under `worker/tensorrt`
-(about 300 MB for each size); later runs load them in about a second. Other GPUs and the
-CPU run the original code.
+Either way, the first time for each frame size takes a minute or two (shown as starting
+MatAnyone 2). Compiled code goes in PyTorch's cache and loads in about 5 s later; the
+TensorRT engines go in Cameo's cache directory under `worker/tensorrt` (about 300 MB for
+each size) and load in about a second. Other GPUs and the CPU run the original code.
 
 Frames go to the worker as the video's own YUV, which it converts to RGB on its GPU the
 way the overlay does, rather than as RGB from ffmpeg: half the bytes, and no conversion

@@ -61,6 +61,10 @@ enum Command {
         /// Where to put it [default: the per-user data folder, where cameo looks].
         #[arg(long)]
         dest: Option<PathBuf>,
+        /// Install TensorRT too (NVIDIA only; about 3 GB more), which makes matting a little
+        /// faster again and start sooner. Cameo uses it when it's there.
+        #[arg(long)]
+        tensorrt: bool,
     },
     /// Decode and matte as fast as possible, and report throughput. No window.
     Bench(BenchArgs),
@@ -583,7 +587,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Launch => launcher::run(),
         Command::Install => install::install(),
         Command::Uninstall => install::uninstall(),
-        Command::SetupMatanyone2 { dest } => ma2::setup(dest.as_deref()),
+        Command::SetupMatanyone2 { dest, tensorrt } => ma2::setup(dest.as_deref(), tensorrt),
         Command::Bench(args) => bench(args),
         Command::Render(args) => render(args),
         Command::Prepare(args) => prepare(args),
@@ -1223,7 +1227,7 @@ mod tests {
         let Ok(Command::Play(p)) = parse_strs(&["play", "a.mp4"]) else { panic!() };
         assert_eq!(p.matte.resolve(&s).kind, MatteKind::Matanyone2);
         assert!(matches!(parse_strs(&["install"]), Ok(Command::Install)));
-        assert!(matches!(parse_strs(&["setup-matanyone2"]), Ok(Command::SetupMatanyone2 { dest: None })));
+        assert!(matches!(parse_strs(&["setup-matanyone2"]), Ok(Command::SetupMatanyone2 { dest: None, tensorrt: false })));
         assert!(parse_strs(&["--help"]).is_err()); // shows help
         assert!(parse_strs(&["play"]).is_err()); // needs a video
         let Ok(Command::Prepare(p)) = parse_strs(&["prepare", "dir", "--progress"]) else { panic!() };

@@ -478,7 +478,7 @@ fn produce(
     shared.state.lock().unwrap().loading = false;
     let start_worker = || -> anyhow::Result<Running> {
         shared.state.lock().unwrap().loading = true;
-        let started = worker::spawn(cfg);
+        let started = worker::spawn(cfg, (w, h));
         shared.state.lock().unwrap().loading = false;
         let (input, mut output) = started?;
         log::info!("MatAnyone 2 ready");

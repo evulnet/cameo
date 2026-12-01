@@ -38,7 +38,10 @@ pub struct WorkerOutput {
 }
 
 /// Starts the worker and waits for it to load the model (which downloads it the first time).
-pub fn spawn(cfg: &WorkerConfig) -> anyhow::Result<(WorkerInput, WorkerOutput)> {
+/// Starts the worker for frames of `size` (width, height); it says it's ready once it has
+/// made what they need the first time (TensorRT engines, compiled code), so that isn't
+/// counted as matting time.
+pub fn spawn(cfg: &WorkerConfig, size: (u32, u32)) -> anyhow::Result<(WorkerInput, WorkerOutput)> {
     let script = match &cfg.script {
         Some(s) => s.clone(),
         None => {
@@ -55,6 +58,7 @@ pub fn spawn(cfg: &WorkerConfig) -> anyhow::Result<(WorkerInput, WorkerOutput)> 
     // -u: unbuffered, so results arrive as soon as they're written.
     cmd.arg("-u").arg(&script).args(["--max-size", &cfg.max_size.to_string()]);
     cmd.args(["--refine-max", &super::REFINE_MAX.to_string()]);
+    cmd.args(["--prepare", &format!("{}x{}", size.0, size.1)]);
     if let Some(src) = &cfg.source {
         let mut paths = vec![src.clone()];
         paths.extend(std::env::split_paths(&std::env::var_os("PYTHONPATH").unwrap_or_default()));

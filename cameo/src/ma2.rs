@@ -77,9 +77,14 @@ pub fn setup_command(dest: Option<&Path>) -> anyhow::Result<Command> {
     Ok(command)
 }
 
-/// `cameo setup-matanyone2`: sets it up, showing the script's progress.
-pub fn setup(dest: Option<&Path>) -> anyhow::Result<()> {
-    let status = setup_command(dest)?.status().context("running the setup script")?;
+/// `cameo setup-matanyone2`: sets it up, showing the script's progress; with `tensorrt`,
+/// TensorRT too.
+pub fn setup(dest: Option<&Path>, tensorrt: bool) -> anyhow::Result<()> {
+    let mut command = setup_command(dest)?;
+    if tensorrt {
+        command.env("CAMEO_SETUP_TENSORRT", "1");
+    }
+    let status = command.status().context("running the setup script")?;
     anyhow::ensure!(status.success(), "setting up MatAnyone 2 failed ({status})");
     Ok(())
 }

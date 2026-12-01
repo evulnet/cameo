@@ -6,15 +6,20 @@
 # `cameo setup-matanyone2` (or Set up in the launcher) runs this. About 6 GB, mostly PyTorch.
 # MatAnyone 2 is under the NTU S-Lab License 1.0: non-commercial use only.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\setup-matanyone2.ps1 [-Dest dir] [-Torch cu128]
+#   powershell -ExecutionPolicy Bypass -File scripts\setup-matanyone2.ps1 [-Dest dir] [-Torch cu128] [-TensorRT]
 #
 # -Torch picks the PyTorch build: cu128 (needed for RTX 50-series), cu126, or cpu. The
-# default is cu128 with an NVIDIA driver, else cpu.
+# default is cu128 with an NVIDIA driver, else cpu. With CUDA, Triton is installed too, so
+# MatAnyone 2 runs compiled (about 40% faster). -TensorRT (or CAMEO_SETUP_TENSORRT=1)
+# installs TensorRT as well (about 3 GB more), which is a little faster again and starts
+# matting sooner; cameo uses it when it's there.
 
 param(
     [string]$Dest = "",
-    [string]$Torch = ""
+    [string]$Torch = "",
+    [switch]$TensorRT
 )
+if ($env:CAMEO_SETUP_TENSORRT -eq "1") { $TensorRT = $true }
 $ErrorActionPreference = "Stop"
 # Invoke-WebRequest is many times slower with its progress bar.
 $ProgressPreference = "SilentlyContinue"
@@ -57,6 +62,24 @@ Step "Installing PyTorch ($Torch, about 3 GB; this takes a while)"
 Run $uv pip install --quiet --python $py torch torchvision --index-url "https://download.pytorch.org/whl/$Torch"
 # Not `pip install` of MatAnyone 2 itself: its wheel build fails with current build tools,
 # and it would pull in its GUI's dependencies too. Inference needs only these.
+if ($Torch -ne "cpu") {
+    # For torch.compile. triton-windows 3.N goes with PyTorch 2.(N+4) (its README's table).
+    $tv = & $py -c "import torch; v = torch.__version__.split('.'); print(f'3.{int(v[1]) - 4}.*')"
+    Step "Installing Triton ($tv)"
+    & $uv pip install --quiet --python $py "triton-windows==$tv"
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Couldn't install Triton; MatAnyone 2 will run uncompiled, which is slower." }
+}
+if ($TensorRT -and $Torch -eq "cpu") { Write-Warning "TensorRT needs an NVIDIA GPU; not installing it." }
+elseif ($TensorRT) {
+    Step "Installing TensorRT (about 3 GB)"
+    # The torch_tensorrt built for this PyTorch, and what it needs but PyTorch itself (which
+    # it would otherwise take from PyPI, without CUDA) and the "tensorrt" package (which only
+    # downloads the tensorrt-cuNN ones, installed directly instead).
+    $tt = & $py -c "import torch; v = torch.__version__.split('+')[0].split('.'); print(f'{v[0]}.{v[1]}.*')"
+    Run $uv pip install --quiet --python $py --no-deps "torch_tensorrt==$tt" --index-url "https://download.pytorch.org/whl/$Torch"
+    $deps = & $py -c "import importlib.metadata as m, re; print(chr(10).join(r.replace(chr(34), chr(39)) for r in m.requires('torch_tensorrt') if 'extra ==' not in r and re.split(r'[<>=!~; \[]', r)[0] not in ('torch', 'tensorrt')))"
+    Run $uv pip install --quiet --python $py @deps
+}
 Step "Installing MatAnyone 2's dependencies"
 Run $uv pip install --quiet --python $py opencv-python tqdm typer Pillow requests "huggingface_hub==0.36.2" `
     hydra-core omegaconf "imageio[ffmpeg]" einops safetensors
@@ -77,7 +100,7 @@ if (-not ((Test-Path $stamp) -and ((Get-Content $stamp) -eq $Commit))) {
 Step "Downloading MatAnyone 2's weights (about 500 MB)"
 $env:PYTHONPATH = $src
 Run $py -c "from huggingface_hub import snapshot_download; snapshot_download('PeiqingYang/MatAnyone2')"
-Run $py -c "import torch, matanyone2; print('PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available())"
+Run $py -c "import importlib.util as u, torch, matanyone2; print('PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| Triton:', bool(u.find_spec('triton')), '| TensorRT:', bool(u.find_spec('torch_tensorrt')))"
 
 # The venv's files are copies or hard links of what's in the cache, so it can go.
 Remove-Item -Recurse -Force "$Dest\cache" -ErrorAction SilentlyContinue

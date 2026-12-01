@@ -24,8 +24,11 @@ Errors go to stderr, and the worker exits.
 
 On NVIDIA GPUs the model runs much faster than MatAnyone 2's own inference code, with the
 same results (to within fp16 rounding); see speed_up(). --plain turns that off.
-CAMEO_MA2_TENSORRT=1 (with torch_tensorrt installed) and CAMEO_MA2_COMPILE=1 (with
-Triton) make it faster again.
+With torch_tensorrt installed, its convolutional parts run as TensorRT engines; otherwise,
+with Triton installed, they're compiled with torch.compile. Either makes it about 40%
+faster again. CAMEO_MA2_TENSORRT=0 or CAMEO_MA2_COMPILE=0 turns that one off (and =1 asks
+for it, saying why if it can't be had). The first time for each frame size takes a minute
+or two; --prepare does it before the worker says it's ready.
 
 MatAnyone 2 (https://github.com/pq-yang/MatAnyone2) is under the NTU S-Lab License 1.0:
 non-commercial use only.
@@ -389,25 +392,16 @@ def speed_up(net, dev, cache_dir):
             out_flat, out_spec = tree_flatten(out)
             return graph, static_in, out_flat, out_spec
 
-    # Optionally, torch.compile (which needs Triton) fuses the many small element-wise steps
-    # too. It takes a minute or two the first time for each frame size (later runs reuse
-    # its on-disk cache, a few seconds). Not the object transformer: compiled, its results
-    # drift visibly from the original's.
-    compiled = os.environ.get("CAMEO_MA2_COMPILE") == "1"
-    if compiled:
-        import importlib.util
-        if importlib.util.find_spec("triton") is None:
-            log("CAMEO_MA2_COMPILE needs Triton (on Windows: pip install \"triton-windows<3.8\"); not compiling")
-            compiled = False
-
-    # Optionally, the convolutional parts run as TensorRT engines (which need torch_tensorrt):
-    # about as fast as compiled (72 fps at 720p on an RTX 5070 Ti, to 70 compiled and 48
-    # without either), without Triton. They're built the first time for each frame size
-    # (a minute and a half in all) and saved, so later runs load them in about a second.
-    # Not the object transformer (TensorRT's gives NaNs) or the uncertainty head (it
-    # doesn't convert, and is tiny). With both, the rest is compiled.
+    # Where torch_tensorrt is installed, the convolutional parts run as TensorRT engines:
+    # 69 fps at 720p on an RTX 5070 Ti, to 67 compiled (below) and 49 with neither, with
+    # the first results of a run sooner than compiled and the least CPU. They're built the
+    # first time for each frame size (a minute or so in all, and about 300 MB on disk) and
+    # saved, so later runs load them in about a second. Not the object transformer
+    # (TensorRT's gives NaNs) or the uncertainty head (it doesn't convert, and is tiny).
+    # CAMEO_MA2_TENSORRT=0 turns them off; =1 says why when they can't be had.
+    want_trt = os.environ.get("CAMEO_MA2_TENSORRT")
     tensorrt = None
-    if os.environ.get("CAMEO_MA2_TENSORRT") == "1":
+    if want_trt != "0":
         import logging
         # Otherwise they log hundreds of lines for each engine built, and a notice about
         # quantization on import.
@@ -418,8 +412,40 @@ def speed_up(net, dev, cache_dir):
             import torch_tensorrt
             tensorrt = TensorRT(net, torch_tensorrt, cache_dir)
         except ImportError as e:
-            log(f"CAMEO_MA2_TENSORRT needs torch_tensorrt ({e}); not using TensorRT")
+            if want_trt == "1":
+                log(f"CAMEO_MA2_TENSORRT needs torch_tensorrt ({e}); not using TensorRT")
     trt_parts = {"encode_image", "transform_key", "encode_mask", "pixel_fusion", "segment"}
+
+    # Otherwise, where Triton is installed, torch.compile fuses the many small element-wise
+    # steps (with TensorRT, it gains nothing more). It takes a minute or two the first time
+    # for each frame size; later runs reuse its on-disk cache, in a few seconds. Not the
+    # object transformer: compiled, its results drift visibly from the original's.
+    # CAMEO_MA2_COMPILE=0 turns it off; =1 asks for it even with TensorRT.
+    want_compile = os.environ.get("CAMEO_MA2_COMPILE")
+    compiled = want_compile == "1" or (want_compile != "0" and not tensorrt)
+    if compiled:
+        import importlib.util
+        if importlib.util.find_spec("triton") is None:
+            if want_compile == "1":
+                log("CAMEO_MA2_COMPILE needs Triton (on Windows: pip install \"triton-windows<3.8\"); not compiling")
+            compiled = False
+
+    class Compiled:
+        """fn compiled, or fn itself if compiling fails (Triton builds a small C module the
+        first time, say, and there may be no C compiler)."""
+
+        def __init__(self, fn, name):
+            self.fn, self.name, self.compiled = fn, name, torch.compile(fn, dynamic=False)
+            self.__name__ = name
+
+        def __call__(self, *args, **kwargs):
+            if self.compiled is not None:
+                try:
+                    return self.compiled(*args, **kwargs)
+                except Exception as e:
+                    log(f"running {self.name} uncompiled ({type(e).__name__}: {str(e)[:500]})")
+                    self.compiled = None
+            return self.fn(*args, **kwargs)
 
     # Compiled, the convolutions are faster in channels-last layout (about 5% overall at
     # 720p on an RTX 5070 Ti). Not otherwise: uncompiled, the adds and upsampling between
@@ -430,9 +456,9 @@ def speed_up(net, dev, cache_dir):
 
     def wrap(fn, name):
         if tensorrt and name in trt_parts:
-            fn = tensorrt.part(fn, name, torch.compile(fn, dynamic=False) if compiled else fn)
+            fn = tensorrt.part(fn, name, Compiled(fn, name) if compiled else fn)
         elif compiled and name != "readout_query":
-            fn = torch.compile(fn, dynamic=False)
+            fn = Compiled(fn, name)
         return Graphed(fn, pool)
 
     pool = torch.cuda.graph_pool_handle()
@@ -442,6 +468,7 @@ def speed_up(net, dev, cache_dir):
         setattr(net, name, wrap(getattr(net, name), name))
     log(f"sped up: CUDA graphs{', TensorRT' if tensorrt else ''}{', torch.compile' if compiled else ''}, "
         f"{len(half)} of {len(layers)} layers in fp16, {len(folded)} batch norms folded")
+    return bool(tensorrt or compiled)
 
 
 _area_weights = {}
@@ -513,6 +540,9 @@ def main():
     ap.add_argument("--device", default=None)
     ap.add_argument("--plain", action="store_true",
                     help="run MatAnyone 2's inference code as it is (much slower on CUDA)")
+    ap.add_argument("--prepare", default=None, metavar="WxH",
+                    help="before saying it's ready, build or load what frames this size need "
+                         "(TensorRT engines, compiled code)")
     a = ap.parse_args()
 
     # Results go to a copy of stdout of our own; stdout itself goes to stderr, so whatever
@@ -535,8 +565,43 @@ def main():
     cuda = dev.startswith("cuda")
     log(f"loading model on {dev}")
     net = MatAnyone2.from_pretrained("PeiqingYang/MatAnyone2").to(dev).eval()
+    built = False
     if cuda and not a.plain:
-        speed_up(net, dev, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tensorrt"))
+        built = speed_up(net, dev, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tensorrt"))
+
+    def inference_size(h, w):
+        s = min(h, w)
+        if a.max_size > 0 and s > a.max_size:
+            return int(h / s * a.max_size), int(w / s * a.max_size)
+        return h, w
+
+    autocast = torch.amp.autocast("cuda", enabled=cuda)
+    if built and a.prepare:
+        # TensorRT engines and compiled code are made for each input shape the first time it
+        # comes, which is a minute or two for a frame size not seen before. Here that's
+        # before Cameo starts measuring how fast matting goes, instead of during it: a
+        # dummy run, long enough for the memory to reach its full size, and a short pass
+        # back over its start (which has the same shapes).
+        import time
+        start = time.perf_counter()
+        w, h = (int(x) for x in a.prepare.lower().split("x"))
+        nh, nw = inference_size(h, w)
+        log(f"getting ready for {w}x{h} frames")
+        g = torch.Generator(device=dev).manual_seed(0)
+        with torch.inference_mode(), autocast:
+            img = torch.rand(3, nh, nw, device=dev, generator=g)
+            m = torch.zeros(nh, nw, device=dev)
+            m[nh // 4:nh * 3 // 4, nw // 3:nw * 2 // 3] = 255
+            for n in [80, 10]:
+                c = InferenceCore(net, device=dev)
+                c.step(img, m, objects=[1])
+                for _ in range(a.warmup):
+                    c.step(img, first_frame_pred=True)
+                for _ in range(n):
+                    c.output_prob_to_mask(c.step(img))
+                del c
+        torch.cuda.synchronize()
+        log(f"ready for {w}x{h} frames in {time.perf_counter() - start:.1f} s")
 
     inp = sys.stdin.buffer
     out.write(b"CAMEOMA2" + struct.pack("<I", PROTOCOL))
@@ -608,12 +673,6 @@ def main():
     writing = threading.Thread(target=writer, daemon=True)
     writing.start()
 
-    def inference_size(h, w):
-        s = min(h, w)
-        if a.max_size > 0 and s > a.max_size:
-            return int(h / s * a.max_size), int(w / s * a.max_size)
-        return h, w
-
     def emit(core, prob, w, h, nh, nw):
         """Sends a frame's alpha, at the frame's size."""
         pha = core.output_prob_to_mask(prob).float()
@@ -641,7 +700,6 @@ def main():
     history = collections.deque(maxlen=a.refine_max + 1)
     keep = False
     last_prob = None
-    autocast = torch.amp.autocast("cuda", enabled=cuda)
     cached = {}
     try:
         with torch.inference_mode(), autocast:
