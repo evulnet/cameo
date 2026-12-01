@@ -302,11 +302,31 @@ impl Gpu {
         if let Some(slot) = &frame.gpu {
             self.copy_shared(slot);
         } else if let Some(yuv) = &frame.yuv {
+            // Planes on the GPU already (from NVDEC), in a slot of the shared ring.
+            let shared = match &yuv.gpu {
+                Some(slot) => match self.share.as_ref().filter(|s| Arc::ptr_eq(slot.ring(), &s.ring)) {
+                    Some(share) => Some(&share.buffers[slot.index]),
+                    None => {
+                        log::warn!("dropping a frame from a buffer the overlay doesn't know");
+                        return;
+                    }
+                },
+                None => None,
+            };
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             let (device, texture, (w, h)) = (&self.device, &self.texture, self.size);
-            self.yuv.get_or_insert_with(|| YuvToRgba::new(device, texture, w, h)).run(&self.queue, &mut encoder, yuv);
+            self.yuv.get_or_insert_with(|| YuvToRgba::new(device, texture, w, h)).run(
+                &self.queue,
+                &mut encoder,
+                yuv,
+                shared,
+            );
             let read = self.queue_readback(&mut encoder);
             self.queue.submit([encoder.finish()]);
+            // The decoder can write the slot again once the copy is done.
+            if let Some(slot) = yuv.gpu.clone() {
+                self.queue.on_submitted_work_done(move || drop(slot));
+            }
             if read {
                 self.map_readback();
             }

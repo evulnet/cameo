@@ -185,14 +185,23 @@ buffer the overlay shares with CUDA, and the overlay copies it into place on the
 That takes the 1080p TensorRT time from 6.3 to 5.2 ms per frame, with about a quarter
 less CPU use. The overlay reads a frame back a few times a second, for clicks and placement.
 It needs the video width to be a multiple of 64 pixels; otherwise, or with
-`CAMEO_NO_GPU_SHARE=1`, frames go through the CPU as before. The decoded frame still
-comes back from the GPU's video decoder and goes up to the GPU once.
+`CAMEO_NO_GPU_SHARE=1`, frames go through the CPU as before. When matting live, the
+decoded frame still comes back from the GPU's video decoder for the model to read.
 
 Videos decode on the GPU's video decoder where there is one (NVDEC through CUDA, else
 D3D11VA on Windows, VideoToolbox on macOS, VA-API on Linux), and ffmpeg falls back to the
 CPU for formats the decoder can't do. For a 4K60 video that's about 1.2 CPU cores of
 decoding rather than 3.3. **Decoding on the GPU** in the launcher, or `--hwdec off`, turns
 it off; `--hwdec cuda` (or another ffmpeg `-hwaccel` method) picks one.
+
+On Windows with an NVIDIA GPU, a video whose matte is cached (or that has its own alpha)
+doesn't touch the CPU at all once playing: ffmpeg only takes the H.264 or HEVC stream out
+of its file, NVDEC decodes it, and each frame is copied on the GPU into the overlay's
+memory, where its colours are converted. For 4K that's 0.35 ms of CPU per frame rather
+than 14 (about half the whole app's CPU use while playing), and 0.2 ms rather than 3.6 for
+1080p. Playback starts the usual way and NVDEC takes over within a second, once the
+overlay is up. It doesn't for videos played resized, at a varying frame rate, or not in
+8-bit 4:2:0; `CAMEO_NO_NVDEC=1` turns it off.
 
 ## High-quality matting: MatAnyone 2
 
@@ -278,7 +287,8 @@ On screen (and in screengrabs, but not in saved videos):
 ## How it works
 
 ```
-cameo-decode    ffmpeg CLI (on the GPU's decoder) -> raw RGBA frames (YUV when the overlay converts them)
+cameo-decode    ffmpeg CLI (on the GPU's decoder) -> raw RGBA frames (YUV when the overlay converts them;
+                on Windows, NVDEC straight into the overlay's GPU memory)
      |
 cameo-matte     writes the subject matte into the alpha channel (RVM via ONNX Runtime, or chroma key)
      |
@@ -313,7 +323,8 @@ playback reads them from there.
 - [x] Matte ahead of time; edge touch-ups and a shadow under the subject
 - [x] 4K60 playback (YUV to RGB on the GPU)
 - [x] Hardware decoding (NVDEC, D3D11VA, VideoToolbox, VA-API)
-- [ ] Decoded frames straight into the overlay's GPU memory, for a fully zero-copy pipeline
+- [x] Decoded frames straight into the overlay's GPU memory (NVDEC, for cached mattes)
+- [ ] The same on macOS (VideoToolbox) and Linux (VA-API), and for live matting
 - [x] Multi-monitor placement and per-monitor DPI
 
 ## License

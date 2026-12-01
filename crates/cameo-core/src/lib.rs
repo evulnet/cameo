@@ -34,6 +34,9 @@ pub struct Yuv {
     /// U and V come interleaved, in one plane of pairs (NV12, as GPU decoders give them),
     /// rather than one after the other. The same size either way.
     pub nv12: bool,
+    /// The planes are on the GPU instead, in this slot of the published ring, as NV12 laid
+    /// out by [`gpu_share::nv12_layout`]; `planes` is empty.
+    pub gpu: Option<std::sync::Arc<gpu_share::Slot>>,
 }
 
 impl Yuv {

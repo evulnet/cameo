@@ -68,6 +68,15 @@ impl std::fmt::Debug for Slot {
     }
 }
 
+/// How an NV12 frame `width` x `height` lies in a ring buffer: rows `pitch` bytes apart (a
+/// multiple of 256, as copies into textures need), and the interleaved U and V plane from
+/// `chroma` bytes in (a multiple of 512, as D3D12 needs). Returns (pitch, chroma, total bytes).
+pub fn nv12_layout(width: u32, height: u32) -> (u32, u64, u64) {
+    let pitch = width.next_multiple_of(256);
+    let chroma = pitch as u64 * height.next_multiple_of(2) as u64;
+    (pitch, chroma, chroma + pitch as u64 * height.div_ceil(2) as u64)
+}
+
 /// A GPU's PCI domain, bus, device and function.
 pub type PciBus = [u32; 4];
 
@@ -112,6 +121,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         drop(a);
         assert_eq!(waiter.join().unwrap(), Some(freed));
+    }
+
+    #[test]
+    fn lays_out_nv12_for_copying() {
+        let (pitch, chroma, total) = nv12_layout(1920, 1080);
+        assert_eq!((pitch, chroma, total), (2048, 2048 * 1080, 2048 * 1620));
+        let (pitch, chroma, total) = nv12_layout(3840, 2159);
+        assert_eq!((pitch, chroma % 512, total), (3840, 0, chroma + 3840 * 1080));
+        // At usual sizes it fits in a ring buffer of RGBA frames that size. (NVDEC checks
+        // the buffers' real size.)
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2159), (640, 360)] {
+            assert!(nv12_layout(w, h).2 <= w as u64 * h as u64 * 4, "{w}x{h}");
+        }
     }
 
     #[test]

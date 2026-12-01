@@ -10,6 +10,12 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
+#[cfg(windows)]
+mod nvdec;
+// Only NVDEC needs it (on Windows), but it's tested everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ts;
+
 use cameo_core::{Error, Frame, FrameSource, Result, Stderr, StreamInfo, Yuv, YuvColour, YuvMatrix};
 
 #[derive(Debug, Clone, Default)]
@@ -134,7 +140,41 @@ struct Plan {
     yuv: Option<YuvColour>,
     /// The `-hwaccel` method, decoding on the GPU. Its frames come as NV12 (from YUV).
     hw: Option<String>,
+    /// Where it can, NVDEC decodes straight into the overlay's GPU memory instead.
+    nvdec: Option<NvdecPlan>,
 }
+
+/// A video NVDEC can decode for the overlay, without ffmpeg's help beyond demuxing.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct NvdecPlan {
+    #[cfg(windows)]
+    codec: nvdec::Codec,
+    /// The stream's first time, in seconds: frame 0's.
+    start_time: f64,
+}
+
+#[cfg(windows)]
+fn nvdec_plan(stream: &StreamFacts) -> Option<NvdecPlan> {
+    Some(NvdecPlan { codec: nvdec::Codec::from_ffprobe(&stream.codec)?, start_time: stream.start_time })
+}
+
+#[cfg(not(windows))]
+fn nvdec_plan(_: &StreamFacts) -> Option<NvdecPlan> {
+    None
+}
+
+/// A frame's pixels, as they come from a decoding.
+enum Pixels {
+    Cpu(Vec<u8>),
+    #[cfg(windows)]
+    Gpu(nvdec::Picture),
+}
+
+/// How much `-output_ts_offset` moves the transport stream's times (in seconds), so none
+/// are negative (which ffmpeg would otherwise shift, but only when starting at the start).
+#[cfg(windows)]
+const TS_OFFSET: f64 = 10.0;
 
 pub struct FfmpegSource {
     path: PathBuf,
@@ -154,8 +194,13 @@ pub struct FfmpegSource {
     /// Whether the current ffmpeg has given a frame yet: one decoding on the GPU that
     /// fails before then is started again on the CPU.
     started: bool,
+    /// Whether the current decoding is NVDEC's, straight into GPU memory.
+    on_nvdec: bool,
+    /// Whether it's started again for NVDEC once the overlay's ring was there.
+    switched: bool,
     /// With `loop_ahead`, ffmpeg already started from the first frame, near the end.
-    standby: Option<Decoding>,
+    /// Also NVDEC started ahead, once the overlay's ring is there. (Where it starts, and it.)
+    standby: Option<(u64, Decoding)>,
 }
 
 /// Whether a video has its own alpha channel, and the decoder that keeps it.
@@ -177,7 +222,7 @@ pub struct VideoInfo {
 
 /// Looks at a video (with ffprobe) without starting to decode it.
 pub fn probe_video(path: impl AsRef<Path>, opts: &DecodeOptions) -> Result<VideoInfo> {
-    let (probed, alpha, _, _) = probe(path.as_ref(), opts)?;
+    let (probed, alpha, ..) = probe(path.as_ref(), opts)?;
     Ok(VideoInfo { info: sized(probed, opts), has_alpha: alpha.has })
 }
 
@@ -201,14 +246,23 @@ impl FfmpegSource {
             let hw = s.spawn(|| hw_method(&opts));
             (probe(&path, &opts), hw.join().ok().flatten())
         });
-        let (probed, alpha, retime, colour) = probed?;
+        let (probed, alpha, retime, colour, stream) = probed?;
         let yuv = (opts.yuv && !alpha.has).then_some(colour);
         // Not for videos with their own alpha, which need a decoder that keeps it.
         let hw = hw.filter(|_| !alpha.has);
-        let plan = Plan { alpha, retime, yuv, hw };
         let info = sized(probed, &opts);
+        // NVDEC for frames going to the overlay as they are: not resized or retimed, and
+        // 8-bit 4:2:0, which is what its converter takes.
+        let wanted = hw.as_deref() == Some("cuda")
+            && yuv.is_some()
+            && retime.is_none()
+            && (info.width, info.height) == (probed.width, probed.height)
+            && matches!(stream.pix_fmt.as_str(), "yuv420p" | "yuvj420p")
+            && std::env::var_os("CAMEO_NO_NVDEC").is_none();
+        let nvdec = if wanted { nvdec_plan(&stream) } else { None };
+        let plan = Plan { alpha, retime, yuv, hw, nvdec };
         let start = opts.start_frame;
-        let (child, frames, stderr) = spawn(&path, &opts, &info, start, &plan)?;
+        let Decoding { child, frames, stderr, nvdec: on_nvdec } = spawn(&path, &opts, &info, start, &plan)?;
         log::debug!(
             "decoding {} as {}x{} @ {:.3} fps{}{}{}",
             path.display(),
@@ -230,6 +284,8 @@ impl FfmpegSource {
             loop_offset: Duration::ZERO,
             plan,
             started: false,
+            on_nvdec,
+            switched: false,
             standby: None,
         })
     }
@@ -251,17 +307,17 @@ impl FfmpegSource {
 
     fn respawn(&mut self, index: u64) -> Result<()> {
         let standby = self.standby.take();
-        let (mut child, frames, stderr) = match standby {
-            Some(ready) if index == 0 => ready,
+        let Decoding { mut child, frames, stderr, nvdec } = match standby {
+            Some((at, ready)) if at == index => ready,
             other => {
-                if let Some((mut c, ..)) = other {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                if let Some((_, mut d)) = other {
+                    d.stop();
                 }
                 spawn(&self.path, &self.opts, &self.info, index, &self.plan)?
             }
         };
         self.started = false;
+        self.on_nvdec = nvdec;
         std::mem::swap(&mut self.child, &mut child);
         let _ = child.kill();
         let _ = child.wait();
@@ -269,6 +325,35 @@ impl FfmpegSource {
         self.stderr = stderr;
         self.frame_index = index;
         Ok(())
+    }
+
+    /// Stops decoding with NVDEC (after it failed), for ffmpeg's own decoding.
+    fn give_up_nvdec(&mut self, why: &str) -> Result<()> {
+        log::warn!("couldn't decode {} with NVDEC, so with ffmpeg: {why}", self.path.display());
+        self.plan.nvdec = None;
+        if let Some((_, mut d)) = self.standby.take() {
+            d.stop();
+        }
+        self.respawn(self.frame_index)
+    }
+
+    /// Whether to start again with NVDEC, now that the overlay's ring (which wasn't there
+    /// when the video was opened) is.
+    fn nvdec_now_ready(&mut self) -> bool {
+        #[cfg(windows)]
+        if self.plan.nvdec.is_some()
+            && !self.on_nvdec
+            && self.standby.is_none()
+            && let Some(ring) = nvdec_ring(&self.info)
+        {
+            // Once CUDA is going, which it does alongside.
+            match nvdec::warm_up(&ring) {
+                nvdec::Warm::Going => return false,
+                nvdec::Warm::Ready => return true,
+                nvdec::Warm::Failed => self.switched = true,
+            }
+        }
+        false
     }
 
     /// With `loop_ahead`, starts ffmpeg from the first frame once the end is near.
@@ -282,7 +367,7 @@ impl FfmpegSource {
             return;
         }
         match spawn(&self.path, &self.opts, &self.info, 0, &self.plan) {
-            Ok(ready) => self.standby = Some(ready),
+            Ok(ready) => self.standby = Some((0, ready)),
             Err(e) => log::debug!("couldn't start decoding the beginning ahead: {e}"),
         }
     }
@@ -295,8 +380,34 @@ impl FrameSource for FfmpegSource {
 
     fn next_frame(&mut self) -> Result<Option<Frame>> {
         let pts = self.loop_offset + self.info.pts(self.frame_index);
+        if !self.switched && self.nvdec_now_ready() {
+            // Started a little ahead, so it's going by the time it takes over.
+            self.switched = true;
+            let at = self.frame_index + (self.info.fps * NVDEC_AHEAD_SECS).ceil() as u64;
+            if self.info.frames.is_none_or(|n| at < n) {
+                match spawn(&self.path, &self.opts, &self.info, at, &self.plan) {
+                    Ok(d) if d.nvdec => self.standby = Some((at, d)),
+                    Ok(mut d) => d.stop(),
+                    Err(e) => log::debug!("couldn't start NVDEC: {e}"),
+                }
+            }
+        }
+        if let Some(&(at, _)) = self.standby.as_ref()
+            && at > 0
+            && at == self.frame_index
+        {
+            log::debug!("NVDEC takes over at frame {at}");
+            self.respawn(at)?;
+        }
         // The reader only stops without saying so if it panicked.
-        let next = self.frames.recv().unwrap_or_else(|_| Err(Error::Decode("lost the frame reader".into())))?;
+        let next = self.frames.recv().unwrap_or_else(|_| Err(Error::Decode("lost the frame reader".into())));
+        let next = match next {
+            Err(e) if self.on_nvdec && !self.started => {
+                self.give_up_nvdec(&e.to_string())?;
+                return self.next_frame();
+            }
+            other => other?,
+        };
         match next {
             Some(pixels) => {
                 self.frame_index += 1;
@@ -304,12 +415,17 @@ impl FrameSource for FfmpegSource {
                 self.ready_to_loop();
                 let mut frame = Frame::new(0, 0, pts);
                 (frame.width, frame.height) = (self.info.width, self.info.height);
+                let (planes, gpu) = match pixels {
+                    Pixels::Cpu(p) => (p, None),
+                    #[cfg(windows)]
+                    Pixels::Gpu(picture) => self.take_nvdec(&picture)?,
+                };
                 match self.plan.yuv {
                     Some(colour) => {
                         let nv12 = self.plan.hw.is_some();
-                        frame.yuv = Some(Box::new(Yuv { planes: pixels, alpha: Vec::new(), colour, nv12 }));
+                        frame.yuv = Some(Box::new(Yuv { planes, alpha: Vec::new(), colour, nv12, gpu }));
                     }
-                    None => frame.rgba = pixels,
+                    None => frame.rgba = planes,
                 }
                 Ok(Some(frame))
             }
@@ -324,9 +440,8 @@ impl FrameSource for FfmpegSource {
                     let why = self.stderr.explain(format!("ffmpeg exited with {status}"));
                     log::warn!("couldn't decode {} on the GPU, so on the CPU: {why}", self.path.display());
                     self.plan.hw = None;
-                    if let Some((mut c, ..)) = self.standby.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                    if let Some((_, mut d)) = self.standby.take() {
+                        d.stop();
                     }
                     self.respawn(self.frame_index)?;
                     return self.next_frame();
@@ -349,21 +464,50 @@ impl FrameSource for FfmpegSource {
 
 impl Drop for FfmpegSource {
     fn drop(&mut self) {
-        for child in std::iter::once(&mut self.child).chain(self.standby.as_mut().map(|(c, ..)| c)) {
-            let _ = child.kill();
-            let _ = child.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some((_, mut d)) = self.standby.take() {
+            d.stop();
         }
     }
 }
 
 /// Frames' pixels from the reader thread; `None` at the end.
-type Frames = Receiver<Result<Option<Vec<u8>>>>;
+type Frames = Receiver<Result<Option<Pixels>>>;
 
 /// An ffmpeg decoding, its frames and its messages.
-type Decoding = (Child, Frames, Stderr);
+struct Decoding {
+    child: Child,
+    frames: Frames,
+    stderr: Stderr,
+    /// NVDEC decodes, ffmpeg only demuxes.
+    nvdec: bool,
+}
+
+impl Decoding {
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The overlay's ring, if NVDEC can put frames of this size in it.
+#[cfg(windows)]
+fn nvdec_ring(info: &StreamInfo) -> Option<std::sync::Arc<cameo_core::gpu_share::FrameRing>> {
+    let ring = cameo_core::gpu_share::published()?;
+    let (.., bytes) = cameo_core::gpu_share::nv12_layout(info.width, info.height);
+    ((ring.width, ring.height) == (info.width, info.height) && bytes <= ring.allocation_size).then_some(ring)
+}
+
+/// How long to wait for a slot of the ring before taking a frame through the CPU instead.
+#[cfg(windows)]
+const SLOT_WAIT: Duration = Duration::from_millis(250);
 
 /// Frames read ahead of the caller.
 const AHEAD: usize = 3;
+
+/// How far ahead NVDEC is started, to take over from ffmpeg without a pause.
+const NVDEC_AHEAD_SECS: f64 = 0.5;
 
 /// How long before the end `loop_ahead` starts on the beginning.
 const LOOP_AHEAD_SECS: f64 = 1.0;
@@ -404,7 +548,30 @@ fn tool(opts: &DecodeOptions, name: &str) -> PathBuf {
     }
 }
 
-fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option<String>, YuvColour)> {
+/// What else ffprobe says about the video stream.
+#[derive(Debug, Default, PartialEq)]
+struct StreamFacts {
+    codec: String,
+    pix_fmt: String,
+    start_time: f64,
+}
+
+fn parse_facts(text: &str) -> StreamFacts {
+    let mut facts = StreamFacts::default();
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("codec_name", v)) => facts.codec = v.trim().to_string(),
+            Some(("pix_fmt", v)) => facts.pix_fmt = v.trim().to_string(),
+            Some(("start_time", v)) => facts.start_time = v.trim().parse().unwrap_or(0.0),
+            _ => {}
+        }
+    }
+    facts
+}
+
+type Probed = (StreamInfo, Alpha, Option<String>, YuvColour, StreamFacts);
+
+fn probe(path: &Path, opts: &DecodeOptions) -> Result<Probed> {
     let out = cameo_core::no_console(&mut Command::new(tool(opts, "ffprobe")))
         .args([
             "-v",
@@ -412,7 +579,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt,color_space,color_range:stream_tags=alpha_mode:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt,color_space,color_range,start_time:stream_tags=alpha_mode:format=duration",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -424,7 +591,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<(StreamInfo, Alpha, Option
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (info, retime) = parse_probe(&text)?;
-    Ok((info, parse_alpha(&text), retime, parse_colour(&text)))
+    Ok((info, parse_alpha(&text), retime, parse_colour(&text), parse_facts(&text)))
 }
 
 /// How the video's YUV maps to RGB, as ffmpeg would convert it: BT.601 when it doesn't say.
@@ -505,7 +672,14 @@ fn parse_rate(s: &str) -> Option<f64> {
 }
 
 fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan: &Plan) -> Result<Decoding> {
-    let Plan { alpha, retime, yuv, hw } = plan;
+    #[cfg(windows)]
+    if let Some(nv) = plan.nvdec
+        && let Some(ring) = nvdec_ring(info)
+        && let Some(cuda) = nvdec::Cuda::get(ring.pci_bus)
+    {
+        return spawn_nvdec(path, opts, info, start, nv, cuda);
+    }
+    let Plan { alpha, retime, yuv, hw, .. } = plan;
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -568,7 +742,7 @@ fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan:
     std::thread::Builder::new().name("ffmpeg-frames".into()).spawn(move || {
         loop {
             let mut rgba = vec![0; frame_bytes];
-            let next = read_full(&mut reader, &mut rgba).map(|more| more.then_some(rgba));
+            let next = read_full(&mut reader, &mut rgba).map(|more| more.then_some(Pixels::Cpu(rgba)));
             let last = !matches!(next, Ok(Some(_)));
             // Stops once the source has moved on (a seek), or at the end.
             if tx.send(next).is_err() || last {
@@ -576,7 +750,69 @@ fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan:
             }
         }
     })?;
-    Ok((child, rx, stderr))
+    Ok(Decoding { child, frames: rx, stderr, nvdec: false })
+}
+
+/// Starts ffmpeg demuxing to a transport stream, and NVDEC decoding it.
+#[cfg(windows)]
+fn spawn_nvdec(
+    path: &Path,
+    opts: &DecodeOptions,
+    info: &StreamInfo,
+    start: u64,
+    plan: NvdecPlan,
+    cuda: &'static nvdec::Cuda,
+) -> Result<Decoding> {
+    let mut cmd = Command::new(tool(opts, "ffmpeg"));
+    cameo_core::no_console(&mut cmd);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if start > 0 {
+        // From the keyframe before; NVDEC skips to the frame wanted.
+        cmd.args(["-ss", &format!("{:.6}", plan.start_time + (start as f64 - 0.5) / info.fps)]);
+    }
+    // Keeping the stream's own times, so each frame's says which it is.
+    cmd.arg("-copyts").arg("-i").arg(path);
+    cmd.args(["-map", "0:v:0", "-c:v", "copy", "-f", "mpegts", "-output_ts_offset", &TS_OFFSET.to_string()]);
+    cmd.args(["-muxdelay", "0", "-muxpreload", "0", "-"]);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::Decode(launch_error("ffmpeg", e)))?;
+    let stderr = Stderr::capture(&mut child, "ffmpeg");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let job = nvdec::Job {
+        codec: plan.codec,
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        zero: ((TS_OFFSET + plan.start_time) * 90_000.0).round() as i64,
+        first: start,
+    };
+    let (tx, rx) = sync_channel(AHEAD);
+    std::thread::Builder::new().name("nvdec".into()).spawn(move || nvdec::decode(cuda, stdout, job, tx))?;
+    Ok(Decoding { child, frames: rx, stderr, nvdec: true })
+}
+
+#[cfg(windows)]
+impl FfmpegSource {
+    /// A frame from NVDEC: in a slot of the overlay's ring (or, failing that, on the CPU).
+    fn take_nvdec(
+        &self,
+        picture: &nvdec::Picture,
+    ) -> Result<(Vec<u8>, Option<std::sync::Arc<cameo_core::gpu_share::Slot>>)> {
+        if let Some(ring) = nvdec_ring(&self.info) {
+            match picture.to_slot(&ring, SLOT_WAIT) {
+                Ok(Some(slot)) => return Ok((Vec::new(), Some(std::sync::Arc::new(slot)))),
+                Ok(None) => log::debug!("no free slot for frame {}: through the CPU", self.frame_index),
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| log::warn!("frames go through the CPU: {e}"));
+                }
+            }
+        }
+        Ok((picture.download().map_err(|e| Error::Decode(format!("NVDEC: {e}")))?, None))
+    }
 }
 
 #[cfg(test)]
@@ -625,6 +861,110 @@ mod tests {
             parse_colour("color_space=bt2020nc\ncolor_range=pc\n"),
             YuvColour { matrix: YuvMatrix::Bt2020, full_range: true }
         );
+    }
+
+    /// NVDEC's frames are the same as ffmpeg's, from the start and after a seek. Needs an
+    /// NVIDIA GPU (and ffmpeg with libx264); skipped otherwise.
+    #[cfg(windows)]
+    #[test]
+    fn nvdec_decodes_like_ffmpeg() {
+        let Some(cuda) = nvdec::Cuda::get(None) else {
+            eprintln!("no NVDEC; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("cameo-nvdec-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (encoder, extra) in [("libx264", "-bf"), ("libx265", "-x265-params")] {
+            let clip = dir.join(format!("{encoder}.mp4"));
+            // Rows that aren't a multiple of 256 bytes, B-frames, and a keyframe every 30.
+            let made = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=4"])
+                .args(["-c:v", encoder, "-g", "30", extra, if extra == "-bf" { "2" } else { "log-level=error" }])
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made {
+                eprintln!("ffmpeg (with {encoder}) not found; skipping it");
+                continue;
+            }
+            check_nvdec(cuda, &clip);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    fn check_nvdec(cuda: &'static nvdec::Cuda, clip: &Path) {
+        let opts = DecodeOptions { yuv: true, hwdec: HwDecode::Method("cuda".into()), ..Default::default() };
+        let (info, .., facts) = probe(clip, &opts).unwrap();
+        let plan = nvdec_plan(&facts).unwrap();
+        for start in [0, 47] {
+            let mut ffmpeg = FfmpegSource::open(clip, DecodeOptions { start_frame: start, ..opts.clone() }).unwrap();
+            assert!(!ffmpeg.on_nvdec);
+            let d = spawn_nvdec(clip, &opts, &info, start, plan, cuda).unwrap();
+            let mut n = 0;
+            while let Some(Pixels::Gpu(picture)) = d.frames.recv().unwrap().unwrap() {
+                let want = ffmpeg.next_frame().unwrap().unwrap().yuv.unwrap();
+                assert!(want.nv12);
+                assert!(picture.download().unwrap() == want.planes, "{}: frame {} differs", clip.display(), start + n);
+                n += 1;
+            }
+            assert_eq!(start + n, 120, "{}: frames from {start}", clip.display());
+            assert!(ffmpeg.next_frame().unwrap().is_none());
+        }
+        eprintln!("{}: the same as ffmpeg's", clip.file_name().unwrap().to_string_lossy());
+    }
+
+    /// CPU time decoding the video at CAMEO_DECODE_BENCH: ffmpeg on the GPU (frames back to
+    /// the CPU as NV12) against NVDEC into GPU memory. `cargo test --release -- --ignored
+    /// --nocapture decode_bench`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn decode_bench() {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetProcessTimes(p: *mut std::ffi::c_void, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        }
+        let cpu = |h: *mut std::ffi::c_void| {
+            let (mut c, mut e, mut k, mut u) = (0, 0, 0, 0);
+            // SAFETY: a process handle and out-parameters.
+            unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) };
+            (k + u) as f64 / 1e7
+        };
+        let Some(clip) = std::env::var_os("CAMEO_DECODE_BENCH").map(PathBuf::from) else { return };
+        let cuda = nvdec::Cuda::get(None).expect("NVDEC");
+        let opts = DecodeOptions { yuv: true, hwdec: HwDecode::Method("cuda".into()), ..Default::default() };
+        let (info, .., facts) = probe(&clip, &opts).unwrap();
+        for nv in [false, true] {
+            // SAFETY: the current process's pseudo-handle.
+            let me = unsafe { GetCurrentProcess() };
+            let mine = cpu(me);
+            let t = std::time::Instant::now();
+            let mut d = if nv {
+                spawn_nvdec(&clip, &opts, &info, 0, nvdec_plan(&facts).unwrap(), cuda).unwrap()
+            } else {
+                let plan = Plan { yuv: Some(YuvColour::default()), hw: Some("cuda".into()), ..Default::default() };
+                spawn(&clip, &opts, &info, 0, &plan).unwrap()
+            };
+            let (mut n, mut child_cpu) = (0, 0.0);
+            while let Ok(Ok(Some(_))) = d.frames.recv() {
+                n += 1;
+                child_cpu = cpu(d.child.as_raw_handle().cast());
+            }
+            let wall = t.elapsed().as_secs_f64();
+            let mine = cpu(me) - mine;
+            let _ = d.child.wait();
+            eprintln!(
+                "{}: {n} frames in {wall:.2} s ({:.0} fps); CPU {:.2} s here + {child_cpu:.2} s ffmpeg = {:.1} ms per frame",
+                if nv { "NVDEC into GPU memory" } else { "ffmpeg -hwaccel cuda, NV12 to the CPU" },
+                n as f64 / wall,
+                mine,
+                (mine + child_cpu) * 1000.0 / n as f64
+            );
+        }
     }
 
     #[test]

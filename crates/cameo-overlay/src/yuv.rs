@@ -81,11 +81,22 @@ impl YuvToRgba {
         Self { pipeline, group, planes, params, set_for: None, size: (width, height) }
     }
 
-    /// Uploads `yuv` and converts it into the target, in `encoder`.
-    pub fn run(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, yuv: &Yuv) {
+    /// Uploads `yuv` and converts it into the target, in `encoder`. `shared` is the buffer
+    /// of the ring slot its planes are in, if they're on the GPU.
+    pub fn run(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        yuv: &Yuv,
+        shared: Option<&wgpu::Buffer>,
+    ) {
         let (w, h) = self.size;
         let (cw, ch) = Yuv::chroma_size(w, h);
-        if yuv.planes.len() != Yuv::planes_len(w, h) || yuv.alpha.len() != w as usize * h as usize {
+        let planes_ok = match shared {
+            Some(_) => yuv.nv12,
+            None => yuv.planes.len() == Yuv::planes_len(w, h),
+        };
+        if !planes_ok || yuv.alpha.len() != w as usize * h as usize {
             log::warn!("dropping a YUV frame of the wrong size");
             return;
         }
@@ -98,8 +109,34 @@ impl YuvToRgba {
             queue.write_buffer(&self.params, 0, &bytes);
         }
         let (luma, chroma) = (w as usize * h as usize, cw as usize * ch as usize);
-        // (plane, data, width, height, bytes per pixel)
         let [y, u, v, alpha, uv] = &self.planes;
+        if let Some(buffer) = shared {
+            // Laid out as `nv12_layout` says, rows a copyable pitch apart.
+            let (pitch, chroma, _) = cameo_core::gpu_share::nv12_layout(w, h);
+            for (texture, offset, width, height) in [(y, 0, w, h), (uv, chroma, cw, ch)] {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset,
+                            bytes_per_row: Some(pitch),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    texture.as_image_copy(),
+                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                );
+            }
+            queue.write_texture(
+                alpha.as_image_copy(),
+                &yuv.alpha,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            self.dispatch(encoder);
+            return;
+        }
+        // (plane, data, width, height, bytes per pixel)
         let mut parts = vec![(y, &yuv.planes[..luma], w, h, 1), (alpha, &yuv.alpha[..], w, h, 1)];
         if yuv.nv12 {
             parts.push((uv, &yuv.planes[luma..], cw, ch, 2));
@@ -119,6 +156,11 @@ impl YuvToRgba {
                 wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             );
         }
+        self.dispatch(encoder);
+    }
+
+    fn dispatch(&self, encoder: &mut wgpu::CommandEncoder) {
+        let (w, h) = self.size;
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv"), timestamp_writes: None });
         pass.set_pipeline(&self.pipeline);
@@ -178,7 +220,7 @@ mod tests {
         planes[luma + (cw * ch) as usize..].fill(170);
         let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
         let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
-        let yuv = Yuv { planes, alpha, colour, nv12: false };
+        let yuv = Yuv { planes, alpha, colour, nv12: false, gpu: None };
         // The same as NV12: U and V interleaved.
         let mut nv12 = yuv.clone();
         nv12.nv12 = true;
@@ -207,7 +249,7 @@ mod tests {
         let want = cpu(&yuv, w, h);
         for input in [&yuv, &nv12] {
             let mut encoder = device.create_command_encoder(&Default::default());
-            convert.run(&queue, &mut encoder, input);
+            convert.run(&queue, &mut encoder, input, None);
             encoder.copy_texture_to_buffer(
                 target.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -316,7 +358,7 @@ mod tests {
                 let frame_yuv = got.yuv.as_mut().unwrap();
                 frame_yuv.alpha = vec![255; (w * h) as usize];
                 let mut encoder = device.create_command_encoder(&Default::default());
-                convert.run(&queue, &mut encoder, frame_yuv);
+                convert.run(&queue, &mut encoder, frame_yuv, None);
                 encoder.copy_texture_to_buffer(
                     target.as_image_copy(),
                     wgpu::TexelCopyBufferInfo {
