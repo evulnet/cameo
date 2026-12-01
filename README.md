@@ -71,6 +71,16 @@ About also frees up space: the matte cache, and MatAnyone 2's environment (about
 When it opens, the launcher asks GitHub which release is the newest (one request, with the
 system's `curl`) and says so above the playlist if there's a newer one; turn that off in About.
 
+To play something from YouTube, Vimeo and [many other
+sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md), press **Add link…** in
+the launcher and paste its link (or run `cameo download URL...`). It's downloaded, at most
+1080p, to Videos/Cameo (Movies/Cameo on macOS; change it under Downloads in the launcher's
+advanced settings, or with `-o`), and added to the playlist. This uses
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), with [Deno](https://deno.com) for YouTube. They
+aren't part of Cameo: the first time, Cameo offers to get them from their GitHub releases
+(about 75 MB, checked against the releases' checksums) into a folder of its own, and updates
+them at most once a day, before a download. Only download videos you have the right to.
+
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
 at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
 `right` put the whole video against that edge, so a subject that walks around stays on

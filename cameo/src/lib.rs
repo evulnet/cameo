@@ -25,6 +25,7 @@ mod player;
 pub mod playlist;
 pub mod settings;
 mod update;
+mod ytdlp;
 
 use player::{Outcome, Provider, Readiness, Session};
 use settings::{Settings, find_resource};
@@ -76,6 +77,18 @@ enum Command {
     /// Matte videos with MatAnyone 2 ahead of time, into the matte cache, so they play
     /// without buffering later. Stopped part way, it carries on from there next time.
     Prepare(PrepareArgs),
+    /// Download videos from websites (YouTube and many others) to play, with yt-dlp, which
+    /// it gets the first time if it isn't installed (with Deno, which YouTube needs). Saves
+    /// at most 1080p, and prints where each video went. Only download what you have the
+    /// right to.
+    Download {
+        /// Web addresses of the videos.
+        #[arg(required = true)]
+        urls: Vec<String>,
+        /// Folder to save them in [default: the launcher's setting, Videos/Cameo].
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -593,6 +606,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Bench(args) => bench(args),
         Command::Render(args) => render(args),
         Command::Prepare(args) => prepare(args),
+        Command::Download { urls, output } => ytdlp::download_command(&urls, output),
     }
 }
 

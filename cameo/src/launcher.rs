@@ -13,13 +13,13 @@ use eframe::egui;
 use crate::buffered::Matted;
 use crate::playlist::{self, VIDEO_EXTENSIONS, is_video};
 use crate::settings::{self, Settings, find_resource};
-use crate::{Accel, MatteKind, buffered, install, ma2, update};
+use crate::{Accel, MatteKind, buffered, install, ma2, update, ytdlp};
 
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cameo")
-            .with_inner_size([560.0, 600.0])
+            .with_inner_size([610.0, 600.0])
             .with_min_inner_size([420.0, 400.0])
             .with_drag_and_drop(true)
             .with_icon(std::sync::Arc::new(
@@ -71,7 +71,18 @@ struct Launcher {
     update_check: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// The newest release's version, once known.
     latest: Option<String>,
+    /// "Add link": the address being typed, while that's open.
+    web: Option<String>,
+    /// To put the cursor in the address box, when it's opened.
+    web_focus: bool,
+    /// Getting yt-dlp (and Deno), while that runs: what it's doing, and the thread.
+    fetching: Option<Fetching>,
+    /// Downloading a video from a website, while that runs.
+    download: Option<ytdlp::Download>,
 }
+
+/// Getting yt-dlp: what it's doing, and the thread doing it.
+type Fetching = (Arc<Mutex<String>>, std::thread::JoinHandle<anyhow::Result<()>>);
 
 /// The About window: versions and licenses, diagnostics, and freeing up space.
 #[derive(Default)]
@@ -275,6 +286,10 @@ impl Launcher {
             about: About::default(),
             update_check: settings_check_updates.then(update::check),
             latest: None,
+            web: None,
+            web_focus: false,
+            fetching: None,
+            download: None,
         }
     }
 
@@ -466,6 +481,14 @@ impl Launcher {
             {
                 self.add([dir]);
             }
+            if ui
+                .add_enabled(self.download.is_none(), egui::Button::new("Add link…"))
+                .on_hover_text("Download a video from YouTube or another website, to play")
+                .clicked()
+            {
+                self.web = if self.web.is_some() { None } else { Some(String::new()) };
+                self.web_focus = true;
+            }
             let any = !self.settings.playlist.is_empty();
             if ui.add_enabled(any, egui::Button::new("Clear")).clicked() {
                 self.settings.playlist.clear();
@@ -487,6 +510,7 @@ impl Launcher {
                 self.save_playlist();
             }
         });
+        self.web_ui(ui);
         let ma2 = self.settings.matte == MatteKind::Matanyone2;
         let live = if ma2 { self.live_progress() } else { None };
         let ma2_ready = ma2 && {
@@ -721,6 +745,11 @@ impl Launcher {
             path_field(ui, &mut s.snapshot_dir, &default, true);
             ui.end_row();
 
+            ui.label("Downloads").on_hover_text("Where videos from websites go (Add link)");
+            let default = ytdlp::default_dir().display().to_string();
+            path_field(ui, &mut s.download_dir, &default, true);
+            ui.end_row();
+
         });
     }
 
@@ -923,6 +952,157 @@ impl Launcher {
         }
     }
 
+    /// Typing in an address to download from, getting yt-dlp first, or the download's
+    /// progress.
+    fn web_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(download) = &self.download {
+            ui.horizontal(|ui| {
+                let (fraction, part) = download.progress();
+                let what = match part {
+                    0 | 1 => "Downloading the video…",
+                    2 => "Downloading its sound…",
+                    _ => "Downloading…",
+                };
+                let bar = match fraction {
+                    Some(f) => egui::ProgressBar::new(f).text(format!("{what} {:.0}%", f * 100.0)),
+                    None => egui::ProgressBar::new(0.0).text(what).animate(true),
+                };
+                ui.add(bar.desired_width(ui.available_width() - 70.0));
+                if ui.button("Cancel").clicked() {
+                    download.cancel();
+                }
+            });
+            return;
+        }
+        if self.web.is_none() {
+            return;
+        }
+        if let Some((status, _)) = &self.fetching {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(status.lock().unwrap().as_str());
+            });
+            return;
+        }
+        let missing = ytdlp::missing();
+        let mut close = false;
+        if !missing.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let what = missing.join(" and ");
+                let mb = missing.iter().map(|m| if *m == "Deno" { 40 } else { 35 }).sum::<u32>();
+                ui.add(
+                    egui::Label::new(format!(
+                        "Downloading from websites uses yt-dlp, with Deno for YouTube: free programs that \
+                         aren't part of Cameo. This computer doesn't have {what}. Cameo can get {} from \
+                         {} GitHub releases (about {mb} MB) and keep them up to date.",
+                        if missing.len() > 1 { "them" } else { "it" },
+                        if missing.len() > 1 { "their" } else { "its" },
+                    ))
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    if ytdlp::can_fetch() {
+                        if ui.button(format!("Get {what}")).clicked() {
+                            let status = Arc::new(Mutex::new(String::from("Starting…")));
+                            let s = status.clone();
+                            let ctx = ui.ctx().clone();
+                            let thread = std::thread::spawn(move || {
+                                let result = ytdlp::fetch(&|what| {
+                                    *s.lock().unwrap() = what.to_string();
+                                    ctx.request_repaint();
+                                });
+                                ctx.request_repaint();
+                                result
+                            });
+                            self.fetching = Some((status, thread));
+                        }
+                    } else {
+                        ui.label(format!("Install {what} (there's no build of it for this computer to get)."));
+                    }
+                    close = ui.button("Not now").clicked();
+                });
+            });
+        } else {
+            let url = self.web.as_mut().unwrap();
+            let ok = ytdlp::is_url(url);
+            let mut start = false;
+            let focus = std::mem::take(&mut self.web_focus);
+            // Right to left, so the address gets what room the buttons leave.
+            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.small_button("🗙").on_hover_text("Close").clicked();
+                start = ui.add_enabled(ok, egui::Button::new("Download")).clicked();
+                let edit = ui.add(
+                    egui::TextEdit::singleline(url)
+                        .hint_text("Paste a link: YouTube, Vimeo, and many more")
+                        .desired_width(ui.available_width()),
+                );
+                if focus {
+                    edit.request_focus();
+                }
+                start |= ok && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+            let dir = self.settings.download_dir.clone().unwrap_or_else(ytdlp::default_dir);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "Saved (at most 1080p) in {}. Only download videos you have the right to.",
+                        dir.display()
+                    ))
+                    .weak()
+                    .small(),
+                )
+                .wrap(),
+            );
+            if start {
+                match ytdlp::locate() {
+                    Some(tools) => {
+                        let url = url.clone();
+                        self.download = Some(ytdlp::Download::start(tools, &url, dir, true));
+                        self.message = None;
+                        close = true;
+                    }
+                    None => self.message = Some(("yt-dlp has gone missing; open this again to get it.".into(), true)),
+                }
+            }
+        }
+        if close {
+            self.web = None;
+        }
+    }
+
+    /// Adds what's been downloaded, and notices when downloading (or getting yt-dlp) ends.
+    fn poll_download(&mut self, ctx: &egui::Context) {
+        if let Some((_, thread)) = &self.fetching
+            && thread.is_finished()
+        {
+            let (_, thread) = self.fetching.take().unwrap();
+            match thread.join().unwrap_or_else(|_| Err(anyhow::anyhow!("it stopped unexpectedly"))) {
+                Ok(()) => self.web_focus = true,
+                Err(e) => {
+                    self.message = Some((format!("Couldn't get yt-dlp: {e:#}"), true));
+                    self.web = None;
+                }
+            }
+        }
+        let Some(download) = &mut self.download else { return };
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let files = download.take_files();
+        let finished = download.finished();
+        let result = finished.then(|| (download.cancelled(), download.result()));
+        if !files.is_empty() {
+            self.add(files);
+            self.selected = self.settings.playlist.len().checked_sub(1);
+        }
+        let Some((cancelled, result)) = result else { return };
+        self.download = None;
+        self.message = match result {
+            _ if cancelled => None,
+            Ok(()) => Some(("Downloaded: it's at the end of the list.".into(), false)),
+            Err(e) => Some((format!("Couldn't download it: {e:#}"), true)),
+        };
+    }
+
     /// Notices when the setup ends.
     fn poll_setup(&mut self) {
         let Some(setup) = &mut self.setup else { return };
@@ -938,7 +1118,7 @@ impl Launcher {
         let what = if self.setup_tensorrt { "Adding TensorRT" } else { "Setting up MatAnyone 2" };
         self.message = Some(if status.is_some_and(|s| s.success()) {
             let done = if self.setup_tensorrt {
-                "TensorRT is added: the first video of each size takes a minute or two to get ready, then plays fastest."
+                "TensorRT is added: for each new video size, it builds what it needs in the background for a few minutes, then plays fastest."
             } else {
                 "MatAnyone 2 is set up."
             };
@@ -1699,6 +1879,7 @@ impl eframe::App for Launcher {
         self.poll_child();
         self.poll_setup();
         self.poll_render();
+        self.poll_download(ui.ctx());
         if self.screens_at.elapsed() > SCREENS_EVERY {
             self.screens = cameo_overlay::screens();
             self.screens_at = Instant::now();
@@ -1779,6 +1960,14 @@ impl eframe::App for Launcher {
 
     fn on_exit(&mut self) {
         self.save();
+        if let Some(download) = &self.download {
+            download.cancel();
+            // A moment to tidy up after itself.
+            let until = Instant::now() + Duration::from_secs(3);
+            while !download.finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         // Stopped part way, it carries on from there next time.
         if let Some(mut setup) = self.setup.take() {
             kill_tree(&mut setup.child);

@@ -70,6 +70,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// A newer release the user chose not to hear about again.
     pub skipped_update: Option<String>,
+    /// Where videos downloaded from websites go; the Videos folder's Cameo folder if unset.
+    pub download_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -108,6 +110,7 @@ impl Default for Settings {
             options_open: false,
             check_updates: true,
             skipped_update: None,
+            download_dir: None,
         }
     }
 }
@@ -173,7 +176,6 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
-/// Where cameo keeps large things it downloads (MatAnyone 2's environment).
 /// Where screengrabs go by default: Pictures/Cameo.
 pub fn default_snapshot_dir() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
@@ -185,6 +187,7 @@ pub fn default_snapshot_dir() -> PathBuf {
     pictures.join("Cameo")
 }
 
+/// Where cameo keeps large things it downloads (MatAnyone 2's environment, yt-dlp).
 pub fn data_dir() -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     if cfg!(windows) {

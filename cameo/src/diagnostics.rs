@@ -117,7 +117,23 @@ pub fn mask(text: &str, known: &[PathBuf], home: Option<&Path>) -> String {
             text = text.replace(&h, "~").replace(&h.replace('\\', "/"), "~");
         }
     }
-    text.lines().map(mask_line).collect::<Vec<_>>().join("\n") + if text.ends_with('\n') { "\n" } else { "" }
+    text.lines().map(|l| mask_line(&mask_links(l))).collect::<Vec<_>>().join("\n")
+        + if text.ends_with('\n') { "\n" } else { "" }
+}
+
+/// Web addresses (of videos downloaded, say) as `<link>`, but for Cameo's own.
+fn mask_links(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = [rest.find("http://"), rest.find("https://")].into_iter().flatten().min() {
+        out.push_str(&rest[..at]);
+        let end = rest[at..].find(|c: char| c.is_whitespace() || "\"'<>)]".contains(c)).map_or(rest.len(), |e| at + e);
+        let link = &rest[at..end];
+        out.push_str(if link.contains("github.com/evulnet/cameo") { link } else { "<link>" });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Masks paths in a line that end in a private extension: from where the path starts
@@ -198,6 +214,7 @@ python: /home/someone/.local/share/cameo/matanyone2-env/venv/bin/python
 C:\\Users\\someone\\Videos\\holiday.mkv: no such file
 opening \"D:\\Media\\x y\\z.webm\": failed
 1.5 fps and 0.25 s, version 0.1.3
+yt-dlp: [youtube] Extracting URL: https://www.youtube.com/watch?v=SECRETID (see https://github.com/evulnet/cameo/issues)
 ";
         let out = mask(text, &known, Some(Path::new("/home/someone")));
         for leak in ["Client", "take 3", "secret", "Other Stuff", "holiday", "x y", "someone", "Media"] {
@@ -208,5 +225,9 @@ opening \"D:\\Media\\x y\\z.webm\": failed
         assert!(out.contains("<file>.MOV (2 of 2)"), "{out}");
         assert!(out.contains("<file>.mkv: no such file"), "{out}");
         assert!(out.contains("1.5 fps and 0.25 s, version 0.1.3"), "{out}");
+        assert!(
+            !out.contains("SECRETID") && out.contains("URL: <link> (see https://github.com/evulnet/cameo/issues)"),
+            "{out}"
+        );
     }
 }

@@ -387,6 +387,8 @@ dependencies = [
  "eframe",
  "egui",
  "env_logger",
+ "flate2",
+ "hmac-sha256",
  "log",
  "lz4_flex",
  "rfd",
