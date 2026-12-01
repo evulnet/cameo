@@ -142,6 +142,23 @@ struct Plan {
     hw: Option<String>,
     /// Where it can, NVDEC decodes straight into the overlay's GPU memory instead.
     nvdec: Option<NvdecPlan>,
+    /// How long after the file's start the video starts, in seconds (see [`seek_point`]).
+    video_offset: f64,
+}
+
+/// Where ffmpeg is to seek to for frame `start`, as it numbers frames from the start of
+/// the file; `None` to decode from the beginning and skip to it.
+///
+/// ffmpeg numbers frames from the file's start, repeating the first to fill any gap
+/// before the video starts (as when the sound starts first), so frame `n` is the
+/// video's frame `n - lead`. After a seek, it fills from the seek point the same way:
+/// seeking to a time on the file's grid (`n / fps`) puts an extra frame in when the
+/// video's frames fall less than half a frame after the grid, and every frame after it is
+/// late. So: a little before the video's own frame instead, too close for ffmpeg to fill.
+fn seek_point(start: u64, fps: f64, video_offset: f64) -> Option<f64> {
+    let lead = (video_offset * fps).round() as i64;
+    let own = start as i64 - lead;
+    (own > 0).then(|| video_offset + (own as f64 - 0.25) / fps)
 }
 
 /// A video NVDEC can decode for the overlay, without ffmpeg's help beyond demuxing.
@@ -150,13 +167,20 @@ struct Plan {
 struct NvdecPlan {
     #[cfg(windows)]
     codec: nvdec::Codec,
-    /// The stream's first time, in seconds: frame 0's.
-    start_time: f64,
+    /// The file's first time (its earliest stream's), in seconds: ffmpeg counts frames
+    /// from there, so frame 0's.
+    file_start: f64,
+    /// How long after that the video starts.
+    video_offset: f64,
 }
 
 #[cfg(windows)]
 fn nvdec_plan(stream: &StreamFacts) -> Option<NvdecPlan> {
-    Some(NvdecPlan { codec: nvdec::Codec::from_ffprobe(&stream.codec)?, start_time: stream.start_time })
+    Some(NvdecPlan {
+        codec: nvdec::Codec::from_ffprobe(&stream.codec)?,
+        file_start: stream.file_start,
+        video_offset: stream.video_offset(),
+    })
 }
 
 #[cfg(not(windows))]
@@ -260,7 +284,8 @@ impl FfmpegSource {
             && matches!(stream.pix_fmt.as_str(), "yuv420p" | "yuvj420p")
             && std::env::var_os("CAMEO_NO_NVDEC").is_none();
         let nvdec = if wanted { nvdec_plan(&stream) } else { None };
-        let plan = Plan { alpha, retime, yuv, hw, nvdec };
+        let video_offset = stream.video_offset();
+        let plan = Plan { alpha, retime, yuv, hw, nvdec, video_offset };
         let start = opts.start_frame;
         let Decoding { child, frames, stderr, nvdec: on_nvdec } = spawn(&path, &opts, &info, start, &plan)?;
         log::debug!(
@@ -553,16 +578,34 @@ fn tool(opts: &DecodeOptions, name: &str) -> PathBuf {
 struct StreamFacts {
     codec: String,
     pix_fmt: String,
-    start_time: f64,
+    /// The video's first time, in seconds.
+    video_start: f64,
+    /// The file's (its earliest stream's): ffmpeg counts frames from there.
+    file_start: f64,
+}
+
+impl StreamFacts {
+    fn video_offset(&self) -> f64 {
+        (self.video_start - self.file_start).max(0.0)
+    }
 }
 
 fn parse_facts(text: &str) -> StreamFacts {
     let mut facts = StreamFacts::default();
+    let mut seen_start = false;
     for line in text.lines() {
         match line.split_once('=') {
             Some(("codec_name", v)) => facts.codec = v.trim().to_string(),
             Some(("pix_fmt", v)) => facts.pix_fmt = v.trim().to_string(),
-            Some(("start_time", v)) => facts.start_time = v.trim().parse().unwrap_or(0.0),
+            // The stream's comes first, then the file's.
+            Some(("start_time", v)) => {
+                let t = v.trim().parse().unwrap_or(0.0);
+                match seen_start {
+                    false => facts.video_start = t,
+                    true => facts.file_start = t,
+                }
+                seen_start = true;
+            }
             _ => {}
         }
     }
@@ -579,7 +622,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<Probed> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt,color_space,color_range,start_time:stream_tags=alpha_mode:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt,color_space,color_range,start_time:stream_tags=alpha_mode:format=duration,start_time",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -683,11 +726,23 @@ fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan:
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    // Frames to read and drop before the one wanted.
+    let mut skip = 0;
     if start > 0 {
         // As an input option -ss is frame-accurate: ffmpeg seeks to the keyframe before and
-        // discards frames earlier than the target. Aim half a frame early so rounding in the
-        // container's timestamps can't skip the wanted frame.
-        cmd.args(["-ss", &format!("{:.6}", (start as f64 - 0.5) / info.fps)]);
+        // discards frames earlier than the target.
+        let at = match retime {
+            // Retimed to the average rate: half a frame early, so rounding in the
+            // container's timestamps can't skip the wanted frame.
+            Some(_) => Some((start as f64 - 0.5) / info.fps),
+            None => seek_point(start, info.fps, plan.video_offset),
+        };
+        match at {
+            Some(at) => {
+                cmd.args(["-ss", &format!("{at:.6}")]);
+            }
+            None => skip = start,
+        }
     }
     if let Some(decoder) = alpha.decoder {
         cmd.args(["-c:v", decoder]);
@@ -740,6 +795,12 @@ fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan:
     let mut reader = BufReader::with_capacity(frame_bytes.clamp(1 << 16, 1 << 22), stdout);
     let (tx, rx) = sync_channel(AHEAD);
     std::thread::Builder::new().name("ffmpeg-frames".into()).spawn(move || {
+        let mut rgba = vec![0; frame_bytes];
+        for _ in 0..skip {
+            if !matches!(read_full(&mut reader, &mut rgba), Ok(true)) {
+                break;
+            }
+        }
         loop {
             let mut rgba = vec![0; frame_bytes];
             let next = read_full(&mut reader, &mut rgba).map(|more| more.then_some(Pixels::Cpu(rgba)));
@@ -766,9 +827,10 @@ fn spawn_nvdec(
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if start > 0 {
-        // From the keyframe before; NVDEC skips to the frame wanted.
-        cmd.args(["-ss", &format!("{:.6}", plan.start_time + (start as f64 - 0.5) / info.fps)]);
+    // From the keyframe before; NVDEC skips to the frame wanted. (ffmpeg adds the file's
+    // start time itself.)
+    if let Some(at) = seek_point(start, info.fps, plan.video_offset) {
+        cmd.args(["-ss", &format!("{at:.6}")]);
     }
     // Keeping the stream's own times, so each frame's says which it is.
     cmd.arg("-copyts").arg("-i").arg(path);
@@ -786,7 +848,7 @@ fn spawn_nvdec(
         width: info.width,
         height: info.height,
         fps: info.fps,
-        zero: ((TS_OFFSET + plan.start_time) * 90_000.0).round() as i64,
+        zero: ((TS_OFFSET + plan.file_start) * 90_000.0).round() as i64,
         first: start,
     };
     let (tx, rx) = sync_channel(AHEAD);
@@ -874,11 +936,16 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("cameo-nvdec-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (encoder, extra) in [("libx264", "-bf"), ("libx265", "-x265-params")] {
-            let clip = dir.join(format!("{encoder}.mp4"));
-            // Rows that aren't a multiple of 256 bytes, B-frames, and a keyframe every 30.
+        // Rows that aren't a multiple of 256 bytes; 1080 rows, coded as 1088 and cropped;
+        // an odd number of chroma columns.
+        let runs = ["1280x720", "1920x1080", "854x480"]
+            .into_iter()
+            .flat_map(|size| [("libx264", "-bf", size), ("libx265", "-x265-params", size)]);
+        for (encoder, extra, size) in runs {
+            let clip = dir.join(format!("{encoder}-{size}.mp4"));
+            // B-frames, and a keyframe every 30.
             let made = Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=4"])
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=30:duration=4")])
                 .args(["-c:v", encoder, "-g", "30", extra, if extra == "-bf" { "2" } else { "log-level=error" }])
                 .args(["-pix_fmt", "yuv420p"])
                 .arg(&clip)
@@ -889,6 +956,27 @@ mod tests {
                 continue;
             }
             check_nvdec(cuda, &clip);
+            // With sound, and the video starting a little after it (as it often does):
+            // ffmpeg counts frames from the sound's start, repeating the first to fill
+            // the gap. (Two frames and a bit, here.)
+            let sound = dir.join("sound.m4a");
+            let late = dir.join(format!("{encoder}-{size}-late.mp4"));
+            let made = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=4", "-c:a", "aac"])
+                .arg(&sound)
+                .status()
+                .is_ok_and(|s| s.success())
+                && Command::new("ffmpeg")
+                    .args(["-v", "error", "-y", "-itsoffset", "0.07", "-i"])
+                    .arg(&clip)
+                    .arg("-i")
+                    .arg(&sound)
+                    .args(["-map", "0:v", "-map", "1:a", "-c", "copy"])
+                    .arg(&late)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            assert!(made, "couldn't make {}", late.display());
+            check_nvdec(cuda, &late);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -898,7 +986,7 @@ mod tests {
         let opts = DecodeOptions { yuv: true, hwdec: HwDecode::Method("cuda".into()), ..Default::default() };
         let (info, .., facts) = probe(clip, &opts).unwrap();
         let plan = nvdec_plan(&facts).unwrap();
-        for start in [0, 47] {
+        for start in [0, 1, 47] {
             let mut ffmpeg = FfmpegSource::open(clip, DecodeOptions { start_frame: start, ..opts.clone() }).unwrap();
             assert!(!ffmpeg.on_nvdec);
             let d = spawn_nvdec(clip, &opts, &info, start, plan, cuda).unwrap();
@@ -909,8 +997,8 @@ mod tests {
                 assert!(picture.download().unwrap() == want.planes, "{}: frame {} differs", clip.display(), start + n);
                 n += 1;
             }
-            assert_eq!(start + n, 120, "{}: frames from {start}", clip.display());
-            assert!(ffmpeg.next_frame().unwrap().is_none());
+            assert!(start + n >= 120, "{}: only {n} frames from {start}", clip.display());
+            assert!(ffmpeg.next_frame().unwrap().is_none(), "{}: NVDEC stopped early", clip.display());
         }
         eprintln!("{}: the same as ffmpeg's", clip.file_name().unwrap().to_string_lossy());
     }
@@ -987,6 +1075,85 @@ mod tests {
         assert!(!read_full(&mut &[][..], &mut buf).unwrap());
         assert!(read_full(&mut &[1, 2, 3][..], &mut buf).is_err());
         assert!(read_full(&mut &[1, 2, 3, 4][..], &mut buf).unwrap());
+    }
+
+    /// Starting at frame `k`, or seeking to it, gives what counting from the start gives
+    /// there, whether or not the video starts a little after the sound. (ffmpeg's own
+    /// seeking puts an extra frame in for some of these.) Skipped without ffmpeg.
+    #[test]
+    fn seeks_land_like_counting() {
+        let dir = std::env::temp_dir().join(format!("cameo-seek-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        let sound = dir.join("sound.m4a");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=3"])
+            .args(["-g", "20", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success())
+            && Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=3", "-c:a", "aac"])
+                .arg(&sound)
+                .status()
+                .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        let pixels = |f: Frame| f.yuv.map_or(f.rgba, |y| y.planes);
+        for offset in ["0", "0.03", "0.05", "0.07", "0.12", "0.4"] {
+            let late = dir.join(format!("late-{offset}.mp4"));
+            let made = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-itsoffset", offset, "-i"])
+                .arg(&clip)
+                .arg("-i")
+                .arg(&sound)
+                .args(["-map", "0:v", "-map", "1:a", "-c", "copy"])
+                .arg(&late)
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(made, "couldn't make the clip {offset} s late");
+            for yuv in [false, true] {
+                let opts = DecodeOptions { yuv, ..Default::default() };
+                let mut counted = Vec::new();
+                let mut src = FfmpegSource::open(&late, opts.clone()).unwrap();
+                while let Some(f) = src.next_frame().unwrap() {
+                    counted.push(pixels(f));
+                }
+                assert!(counted.len() >= 90, "{offset} s late: {} frames", counted.len());
+                for k in [1u64, 2, 3, 5, 12, 40, 41, 47, 60] {
+                    let mut started =
+                        FfmpegSource::open(&late, DecodeOptions { start_frame: k, ..opts.clone() }).unwrap();
+                    src.seek(k).unwrap();
+                    for i in 0..3 {
+                        let want = &counted[k as usize + i];
+                        let at = k as usize + i;
+                        assert!(
+                            pixels(started.next_frame().unwrap().unwrap()) == *want,
+                            "{offset} s late: frame {at} started at {k}"
+                        );
+                        assert!(
+                            pixels(src.next_frame().unwrap().unwrap()) == *want,
+                            "{offset} s late: frame {at} after seeking to {k}"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seeks_to_just_before_the_videos_own_frame() {
+        // On time: just before the frame.
+        assert_eq!(seek_point(40, 30.0, 0.0), Some(39.75 / 30.0));
+        // Two frames and a bit late: frame 40 is the video's 38th.
+        let at = seek_point(40, 30.0, 0.07).unwrap();
+        assert!((at - (0.07 + 37.75 / 30.0)).abs() < 1e-9);
+        // Inside the gap, or the video's first frame: from the beginning.
+        assert_eq!(seek_point(2, 30.0, 0.07), None);
+        assert_eq!(seek_point(0, 30.0, 0.0), None);
     }
 
     /// With loop_ahead, going back to the start after the end gives the first frame again,

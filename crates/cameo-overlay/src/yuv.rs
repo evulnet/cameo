@@ -279,6 +279,92 @@ mod tests {
     /// Decodes clips both ways, as ffmpeg's RGBA and as YUV converted here, and compares;
     /// the YUV also decoded on the GPU (as NV12) where there's a GPU decoder.
     /// CAMEO_YUV_TEST_VIDEO adds a video of your own.
+    /// Frames NVDEC leaves in a buffer of the shared ring (rows a copyable pitch apart)
+    /// come out the same as the same frame uploaded from the CPU.
+    #[test]
+    fn reads_the_shared_buffer_like_an_upload() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        for (w, h) in [(37u32, 21u32), (320, 180)] {
+            let (cw, ch) = Yuv::chroma_size(w, h);
+            let luma = (w * h) as usize;
+            // Chroma that varies, so any shift shows.
+            let planes: Vec<u8> = (0..Yuv::planes_len(w, h)).map(|i| (16 + i * 37 % 224) as u8).collect();
+            let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
+            let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
+            let yuv = Yuv { planes, alpha, colour, nv12: true, gpu: None };
+            let (pitch, chroma, total) = cameo_core::gpu_share::nv12_layout(w, h);
+            let mut laid_out = vec![0u8; total as usize];
+            for y in 0..h as usize {
+                laid_out[y * pitch as usize..][..w as usize]
+                    .copy_from_slice(&yuv.planes[y * w as usize..][..w as usize]);
+            }
+            let row = 2 * cw as usize;
+            for y in 0..ch as usize {
+                laid_out[chroma as usize + y * pitch as usize..][..row]
+                    .copy_from_slice(&yuv.planes[luma + y * row..][..row]);
+            }
+            let shared = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: total,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&shared, 0, &laid_out);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let mut convert = YuvToRgba::new(&device, &target, w, h);
+            let out_row = (w * 4).div_ceil(256) * 256;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (out_row * h) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut outputs = Vec::new();
+            for from in [None, Some(&shared)] {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                convert.run(&queue, &mut encoder, &yuv, from);
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(out_row),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    target.size(),
+                );
+                queue.submit([encoder.finish()]);
+                readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let view = readback.slice(..).get_mapped_range().unwrap();
+                outputs.push(
+                    (0..h as usize)
+                        .flat_map(|y| view[y * out_row as usize..][..w as usize * 4].to_vec())
+                        .collect::<Vec<u8>>(),
+                );
+                drop(view);
+                readback.unmap();
+            }
+            assert!(outputs[0] == outputs[1], "{w}x{h}: the shared buffer's frame differs");
+        }
+    }
+
     #[test]
     fn matches_ffmpeg() {
         use cameo_core::FrameSource;

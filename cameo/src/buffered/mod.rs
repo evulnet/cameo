@@ -512,12 +512,12 @@ fn produce(
             // would start from a rough mask again.
             let carry_on = seeded && next.is_some_and(|n| (run_start..=n).contains(&start));
             if !carry_on {
-                // Playback is elsewhere now, so the run's start is left as it is.
-                if std::mem::take(&mut to_refine) {
-                    let mut st = shared.state.lock().unwrap();
-                    if st.refining.as_ref().is_some_and(|r| r.start == run_start) {
-                        st.refining = None;
-                    }
+                // Playback is elsewhere now, but the run's start is gone back over first
+                // anyway: left rough, it would stay that way in the cache.
+                if let Some(n) = next
+                    && let Err(e) = finish(&mut running, &mut to_refine, run_start, n)
+                {
+                    break Err(e);
                 }
                 next = Some(start);
                 seeded = false;
@@ -683,7 +683,9 @@ fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, cfg: &WorkerConfig)
     let meta = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     let text = format!(
-        "{}|{}|{:?}|{}x{}|matanyone2|{}|v1{}",
+        // v2: from v1, runs started by a seek could be a frame out (ffmpeg put an extra
+        // frame in after some seeks), and the matte from them with it.
+        "{}|{}|{:?}|{}x{}|matanyone2|{}|v2{}",
         path.display(),
         meta.len(),
         modified.map(|d| d.as_secs()),

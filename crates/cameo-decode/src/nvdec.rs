@@ -588,7 +588,8 @@ pub(crate) struct Job {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
-    /// The transport stream's time (90 kHz) of frame 0.
+    /// The transport stream's time (90 kHz) of frame 0: the file's start, which ffmpeg
+    /// counts frames from (the video may start a little later).
     pub zero: i64,
     /// Frames before this one are decoded (as they must be) but not given.
     pub first: u64,
@@ -602,7 +603,9 @@ pub(crate) fn decode(cuda: &'static Cuda, mut input: impl Read, job: Job, tx: Fr
     let fail = |e: String| cameo_core::Error::Decode(format!("NVDEC: {e}"));
     let result = (|| -> Result<bool, String> {
         let _current = cuda.enter()?;
-        let mut state = State { cuda, job, decoder: std::ptr::null_mut(), pool: None, tx: tx.clone(), error: None };
+        let next = job.first;
+        let mut state =
+            State { cuda, job, next, decoder: std::ptr::null_mut(), pool: None, tx: tx.clone(), error: None };
         let mut params = ParserParams {
             codec: state.job.codec as i32,
             max_num_decode_surfaces: 1,
@@ -690,6 +693,8 @@ pub(crate) fn decode(cuda: &'static Cuda, mut input: impl Read, job: Job, tx: Fr
 struct State {
     cuda: &'static Cuda,
     job: Job,
+    /// The frame to give next.
+    next: u64,
     decoder: Handle,
     pool: Option<Arc<Pool>>,
     tx: Frames,
@@ -792,13 +797,20 @@ impl State {
         Ok(surfaces)
     }
 
-    /// A picture to show: copies it out (unless it's before the first frame wanted).
+    /// A picture to show: copies it out for each frame it is, as ffmpeg numbers them
+    /// (none if it's before the next frame wanted; more than one where there's a gap
+    /// before it, as at the start of a video that starts after its sound).
     fn display(&mut self, info: &DispInfo) -> Result<(), String> {
         let job = &self.job;
         let index = ((info.timestamp - job.zero) as f64 * job.fps / 90_000.0).round();
-        if index < job.first as f64 {
+        if index < self.next as f64 {
             return Ok(());
         }
+        let count = (index as u64 - self.next + 1) as usize;
+        if count as f64 > job.fps * 10.0 {
+            return Err(format!("the video's times jump by {count} frames"));
+        }
+        self.next = index as u64 + 1;
         let pool = self.pool.clone().ok_or("a picture before the sequence header")?;
         let mut proc: ProcParams = {
             // SAFETY: all-zero is valid for these (integers and null pointers).
@@ -814,12 +826,11 @@ impl State {
             unsafe { (api.map_video_frame)(self.decoder, info.picture_index, &mut frame, &mut pitch, &mut proc) },
             "mapping a frame",
         )?;
-        let picture = pool.acquire();
         let (w, h) = (pool.width, pool.height);
         let (dst_pitch, dst_chroma, _) = gpu_share::nv12_layout(w, h);
-        let copied = [(0, 0, h), (pitch as u64 * h.next_multiple_of(2) as u64, dst_chroma, h.div_ceil(2))]
-            .into_iter()
-            .try_for_each(|(src, dst, rows)| {
+        let planes = [(0, 0, h), (pitch as u64 * h.next_multiple_of(2) as u64, dst_chroma, h.div_ceil(2))];
+        let copy_to = |picture: &Picture| {
+            planes.into_iter().try_for_each(|(src, dst, rows)| {
                 let copy = Memcpy2D {
                     src_memory_type: MEMORY_DEVICE,
                     src_device: frame + src,
@@ -833,15 +844,16 @@ impl State {
                 };
                 // SAFETY: the mapped frame has these rows at `pitch`; the buffer has room.
                 api.check(unsafe { (api.cu_memcpy_2d)(&copy) }, "copying a frame")
-            });
-        // SAFETY: waits for the copies, then unmaps what was mapped above.
-        let synced = api.check(unsafe { (api.cu_ctx_synchronize)() }, "cuCtxSynchronize");
+            })?;
+            api.check(unsafe { (api.cu_ctx_synchronize)() }, "cuCtxSynchronize")
+        };
+        let given = (0..count).try_for_each(|_| {
+            let picture = pool.acquire();
+            copy_to(&picture)?;
+            self.tx.send(Ok(Some(crate::Pixels::Gpu(picture)))).map_err(|_| GONE.to_string())
+        });
+        // SAFETY: the copies are waited for; unmaps what was mapped above.
         unsafe { (api.unmap_video_frame)(self.decoder, frame) };
-        copied?;
-        synced?;
-        if self.tx.send(Ok(Some(crate::Pixels::Gpu(picture)))).is_err() {
-            return Err(GONE.into());
-        }
-        Ok(())
+        given
     }
 }
