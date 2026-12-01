@@ -214,6 +214,12 @@ than 14 (about half the whole app's CPU use while playing), and 0.2 ms rather th
 overlay is up. It doesn't for videos played resized, at a varying frame rate, or not in
 8-bit 4:2:0; `CAMEO_NO_NVDEC=1` turns it off.
 
+On macOS it's the same with VideoToolbox: it decodes into IOSurfaces, which Metal reads
+as they are, rather than ffmpeg copying each frame back for the overlay to upload again.
+On an M4 Pro that's 0.9 ms of CPU per 4K60 frame rather than 5.7, and 0.3 rather than 3.6
+for 1080p (for decoding; the upload saved is on top). It takes over the same way, and
+`CAMEO_NO_NVDEC=1` turns it off too.
+
 ## High-quality matting: MatAnyone 2
 
 RVM is fast but its edges are soft: a pale halo of background shows around the subject,
@@ -302,7 +308,8 @@ On screen (and in screengrabs, but not in saved videos):
 
 ```
 cameo-decode    ffmpeg CLI (on the GPU's decoder) -> raw RGBA frames (YUV when the overlay converts them;
-                on Windows, NVDEC straight into the overlay's GPU memory)
+                on Windows, NVDEC straight into the overlay's GPU memory; on macOS, VideoToolbox
+                into IOSurfaces)
      |
 cameo-matte     writes the subject matte into the alpha channel (RVM via ONNX Runtime, or chroma key)
      |
@@ -337,8 +344,8 @@ playback reads them from there.
 - [x] Matte ahead of time; edge touch-ups and a shadow under the subject
 - [x] 4K60 playback (YUV to RGB on the GPU)
 - [x] Hardware decoding (NVDEC, D3D11VA, VideoToolbox, VA-API)
-- [x] Decoded frames straight into the overlay's GPU memory (NVDEC, for cached mattes)
-- [ ] The same on macOS (VideoToolbox) and Linux (VA-API), and for live matting
+- [x] Decoded frames straight into the overlay's GPU memory (NVDEC, VideoToolbox), and into RVM (NVDEC)
+- [ ] The same on Linux (VA-API)
 - [x] Multi-monitor placement and per-monitor DPI
 
 ## License

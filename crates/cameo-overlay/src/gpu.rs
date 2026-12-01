@@ -224,6 +224,9 @@ impl Gpu {
             last: None,
         });
         cameo_core::gpu_share::publish(share.as_ref().map(|s| s.ring.clone()));
+        // Decoded frames in IOSurfaces Metal can read, as they are.
+        let surfaces = cfg!(target_os = "macos") && adapter_info.backend == wgpu::Backend::Metal;
+        cameo_core::gpu_share::publish_surfaces(surfaces);
 
         let gpu = Self {
             surface,
@@ -302,15 +305,30 @@ impl Gpu {
         if let Some(slot) = &frame.gpu {
             self.copy_shared(slot);
         } else if let Some(yuv) = &frame.yuv {
-            // Planes on the GPU already (from NVDEC), in a slot of the shared ring.
+            // Planes on the GPU already: from NVDEC, in a slot of the shared ring; from
+            // VideoToolbox, in an IOSurface.
+            #[cfg(target_os = "macos")]
+            let decoded = match &yuv.surface {
+                Some(surface) => match crate::surface::planes(&self.device, surface) {
+                    Some(planes) => Some(planes),
+                    None => {
+                        log::warn!("dropping a frame Metal couldn't read");
+                        return;
+                    }
+                },
+                None => None,
+            };
             let shared = match &yuv.gpu {
                 Some(slot) => match self.share.as_ref().filter(|s| Arc::ptr_eq(slot.ring(), &s.ring)) {
-                    Some(share) => Some(&share.buffers[slot.index]),
+                    Some(share) => Some(crate::yuv::GpuPlanes::Buffer(&share.buffers[slot.index])),
                     None => {
                         log::warn!("dropping a frame from a buffer the overlay doesn't know");
                         return;
                     }
                 },
+                #[cfg(target_os = "macos")]
+                None => decoded.as_ref().map(crate::yuv::GpuPlanes::Textures),
+                #[cfg(not(target_os = "macos"))]
                 None => None,
             };
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -326,6 +344,10 @@ impl Gpu {
             // The decoder can write the slot again once the copy is done.
             if let Some(slot) = yuv.gpu.clone() {
                 self.queue.on_submitted_work_done(move || drop(slot));
+            }
+            // And VideoToolbox its pixel buffer.
+            if let Some(surface) = yuv.surface.clone() {
+                self.queue.on_submitted_work_done(move || drop(surface));
             }
             if read {
                 self.map_readback();
@@ -586,6 +608,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        cameo_core::gpu_share::publish_surfaces(false);
         if self.share.is_some() {
             cameo_core::gpu_share::publish(None);
             // Let copies in flight finish (freeing their slots) before the buffers go.

@@ -40,6 +40,9 @@ pub struct Yuv {
     /// The planes are in CUDA memory instead (for a matter that reads them there); `planes`
     /// is empty.
     pub cuda: Option<std::sync::Arc<gpu_share::CudaNv12>>,
+    /// The planes are in an IOSurface instead (for the overlay to read on macOS); `planes`
+    /// is empty.
+    pub surface: Option<std::sync::Arc<gpu_share::SurfaceNv12>>,
 }
 
 impl Yuv {

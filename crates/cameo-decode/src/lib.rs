@@ -12,9 +12,11 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod nvdec;
-// Only NVDEC needs it (on Windows), but it's tested everywhere.
-#[cfg_attr(not(windows), allow(dead_code))]
+// Only NVDEC and VideoToolbox need it (on Windows and macOS), but it's tested everywhere.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod ts;
+#[cfg(target_os = "macos")]
+mod vt;
 
 use cameo_core::{Error, Frame, FrameSource, Result, Stderr, StreamInfo, Yuv, YuvColour, YuvMatrix};
 
@@ -143,7 +145,7 @@ struct Plan {
     yuv: Option<YuvColour>,
     /// The `-hwaccel` method, decoding on the GPU. Its frames come as NV12 (from YUV).
     hw: Option<String>,
-    /// Where it can, NVDEC decodes straight into the overlay's GPU memory instead.
+    /// Where it can, NVDEC (or VideoToolbox) decodes straight into GPU memory instead.
     nvdec: Option<NvdecPlan>,
     /// How long after the file's start the video starts, in seconds (see [`seek_point`]).
     video_offset: f64,
@@ -164,12 +166,15 @@ fn seek_point(start: u64, fps: f64, video_offset: f64) -> Option<f64> {
     (own > 0).then(|| video_offset + (own as f64 - 0.25) / fps)
 }
 
-/// A video NVDEC can decode for the overlay, without ffmpeg's help beyond demuxing.
+/// A video NVDEC (on macOS, VideoToolbox) can decode into GPU memory, without ffmpeg's help
+/// beyond demuxing.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 struct NvdecPlan {
     #[cfg(windows)]
     codec: nvdec::Codec,
+    #[cfg(target_os = "macos")]
+    codec: vt::Codec,
     /// The file's first time (its earliest stream's), in seconds: ffmpeg counts frames
     /// from there, so frame 0's.
     file_start: f64,
@@ -186,21 +191,37 @@ fn nvdec_plan(stream: &StreamFacts) -> Option<NvdecPlan> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn nvdec_plan(stream: &StreamFacts) -> Option<NvdecPlan> {
+    Some(NvdecPlan {
+        codec: vt::Codec::from_ffprobe(&stream.codec)?,
+        file_start: stream.file_start,
+        video_offset: stream.video_offset(),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn nvdec_plan(_: &StreamFacts) -> Option<NvdecPlan> {
     None
 }
+
+/// The decoder that decodes into GPU memory, for messages, and the `-hwaccel` method that
+/// says the GPU's decoder works.
+const DIRECT: (&str, &str) =
+    if cfg!(target_os = "macos") { ("VideoToolbox", "videotoolbox") } else { ("NVDEC", "cuda") };
 
 /// A frame's pixels, as they come from a decoding.
 enum Pixels {
     Cpu(Vec<u8>),
     #[cfg(windows)]
     Gpu(nvdec::Picture),
+    #[cfg(target_os = "macos")]
+    Surface(std::sync::Arc<vt::PixelBuffer>),
 }
 
 /// How much `-output_ts_offset` moves the transport stream's times (in seconds), so none
 /// are negative (which ffmpeg would otherwise shift, but only when starting at the start).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const TS_OFFSET: f64 = 10.0;
 
 pub struct FfmpegSource {
@@ -280,7 +301,7 @@ impl FfmpegSource {
         let info = sized(probed, &opts);
         // NVDEC for frames going to the overlay as they are: not resized or retimed, and
         // 8-bit 4:2:0, which is what its converter takes.
-        let wanted = hw.as_deref() == Some("cuda")
+        let wanted = hw.as_deref() == Some(DIRECT.1)
             && yuv.is_some()
             && retime.is_none()
             && (info.width, info.height) == (probed.width, probed.height)
@@ -357,7 +378,7 @@ impl FfmpegSource {
 
     /// Stops decoding with NVDEC (after it failed), for ffmpeg's own decoding.
     fn give_up_nvdec(&mut self, why: &str) -> Result<()> {
-        log::warn!("couldn't decode {} with NVDEC, so with ffmpeg: {why}", self.path.display());
+        log::warn!("couldn't decode {} with {}, so with ffmpeg: {why}", self.path.display(), DIRECT.0);
         self.plan.nvdec = None;
         if let Some((_, mut d)) = self.standby.take() {
             d.stop();
@@ -381,6 +402,13 @@ impl FfmpegSource {
                 nvdec::Warm::Failed => self.switched = true,
             }
         }
+        // VideoToolbox needs no warming up.
+        #[cfg(target_os = "macos")]
+        return self.plan.nvdec.is_some()
+            && !self.on_nvdec
+            && self.standby.is_none()
+            && cameo_core::gpu_share::surfaces_wanted();
+        #[cfg(not(target_os = "macos"))]
         false
     }
 
@@ -416,7 +444,7 @@ impl FrameSource for FfmpegSource {
                 match spawn(&self.path, &self.opts, &self.info, at, &self.plan) {
                     Ok(d) if d.nvdec => self.standby = Some((at, d)),
                     Ok(mut d) => d.stop(),
-                    Err(e) => log::debug!("couldn't start NVDEC: {e}"),
+                    Err(e) => log::debug!("couldn't start {}: {e}", DIRECT.0),
                 }
             }
         }
@@ -424,7 +452,7 @@ impl FrameSource for FfmpegSource {
             && at > 0
             && at == self.frame_index
         {
-            log::debug!("NVDEC takes over at frame {at}");
+            log::debug!("{} takes over at frame {at}", DIRECT.0);
             self.respawn(at)?;
         }
         // The reader only stops without saying so if it panicked.
@@ -443,15 +471,20 @@ impl FrameSource for FfmpegSource {
                 self.ready_to_loop();
                 let mut frame = Frame::new(0, 0, pts);
                 (frame.width, frame.height) = (self.info.width, self.info.height);
-                let (planes, gpu, cuda) = match pixels {
-                    Pixels::Cpu(p) => (p, None, None),
+                let (planes, gpu, cuda, surface) = match pixels {
+                    Pixels::Cpu(p) => (p, None, None, None),
                     #[cfg(windows)]
-                    Pixels::Gpu(picture) => self.take_nvdec(picture)?,
+                    Pixels::Gpu(picture) => {
+                        let (planes, gpu, cuda) = self.take_nvdec(picture)?;
+                        (planes, gpu, cuda, None)
+                    }
+                    #[cfg(target_os = "macos")]
+                    Pixels::Surface(picture) => (Vec::new(), None, None, Some(std::sync::Arc::new(picture.surface()))),
                 };
                 match self.plan.yuv {
                     Some(colour) => {
                         let nv12 = self.plan.hw.is_some();
-                        frame.yuv = Some(Box::new(Yuv { planes, alpha: Vec::new(), colour, nv12, gpu, cuda }));
+                        frame.yuv = Some(Box::new(Yuv { planes, alpha: Vec::new(), colour, nv12, gpu, cuda, surface }));
                     }
                     None => frame.rgba = planes,
                 }
@@ -508,7 +541,7 @@ struct Decoding {
     child: Child,
     frames: Frames,
     stderr: Stderr,
-    /// NVDEC decodes, ffmpeg only demuxes.
+    /// NVDEC (or VideoToolbox) decodes, ffmpeg only demuxes.
     nvdec: bool,
 }
 
@@ -735,6 +768,12 @@ fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan:
     {
         return spawn_nvdec(path, opts, info, start, nv, cuda);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(nv) = plan.nvdec
+        && cameo_core::gpu_share::surfaces_wanted()
+    {
+        return spawn_vt(path, opts, info, start, nv, plan.yuv.is_some_and(|c| c.full_range));
+    }
     let Plan { alpha, retime, yuv, hw, .. } = plan;
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
@@ -837,11 +876,58 @@ fn spawn_nvdec(
     plan: NvdecPlan,
     cuda: &'static nvdec::Cuda,
 ) -> Result<Decoding> {
+    let (child, stderr, stdout) = demux(path, opts, info, start, plan)?;
+    let job = nvdec::Job {
+        codec: plan.codec,
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        zero: ((TS_OFFSET + plan.file_start) * 90_000.0).round() as i64,
+        first: start,
+    };
+    let (tx, rx) = sync_channel(AHEAD);
+    std::thread::Builder::new().name("nvdec".into()).spawn(move || nvdec::decode(cuda, stdout, job, tx))?;
+    Ok(Decoding { child, frames: rx, stderr, nvdec: true })
+}
+
+/// Starts ffmpeg demuxing to a transport stream, and VideoToolbox decoding it.
+#[cfg(target_os = "macos")]
+fn spawn_vt(
+    path: &Path,
+    opts: &DecodeOptions,
+    info: &StreamInfo,
+    start: u64,
+    plan: NvdecPlan,
+    full_range: bool,
+) -> Result<Decoding> {
+    let (child, stderr, stdout) = demux(path, opts, info, start, plan)?;
+    let job = vt::Job {
+        codec: plan.codec,
+        fps: info.fps,
+        full_range,
+        zero: ((TS_OFFSET + plan.file_start) * 90_000.0).round() as i64,
+        first: start,
+    };
+    let (tx, rx) = sync_channel(AHEAD);
+    std::thread::Builder::new().name("videotoolbox".into()).spawn(move || vt::decode(stdout, job, tx))?;
+    Ok(Decoding { child, frames: rx, stderr, nvdec: true })
+}
+
+/// Starts ffmpeg writing the video stream, as it is, to a transport stream, from the
+/// keyframe before frame `start`.
+#[cfg(any(windows, target_os = "macos"))]
+fn demux(
+    path: &Path,
+    opts: &DecodeOptions,
+    info: &StreamInfo,
+    start: u64,
+    plan: NvdecPlan,
+) -> Result<(Child, Stderr, std::process::ChildStdout)> {
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    // From the keyframe before; NVDEC skips to the frame wanted. (ffmpeg adds the file's
-    // start time itself.)
+    // From the keyframe before; the decoder skips to the frame wanted. (ffmpeg adds the
+    // file's start time itself.)
     if let Some(at) = seek_point(start, info.fps, plan.video_offset) {
         cmd.args(["-ss", &format!("{at:.6}")]);
     }
@@ -856,17 +942,7 @@ fn spawn_nvdec(
         .map_err(|e| Error::Decode(launch_error("ffmpeg", e)))?;
     let stderr = Stderr::capture(&mut child, "ffmpeg");
     let stdout = child.stdout.take().expect("piped stdout");
-    let job = nvdec::Job {
-        codec: plan.codec,
-        width: info.width,
-        height: info.height,
-        fps: info.fps,
-        zero: ((TS_OFFSET + plan.file_start) * 90_000.0).round() as i64,
-        first: start,
-    };
-    let (tx, rx) = sync_channel(AHEAD);
-    std::thread::Builder::new().name("nvdec".into()).spawn(move || nvdec::decode(cuda, stdout, job, tx))?;
-    Ok(Decoding { child, frames: rx, stderr, nvdec: true })
+    Ok((child, stderr, stdout))
 }
 
 #[cfg(windows)]
@@ -956,7 +1032,129 @@ mod tests {
             eprintln!("no NVDEC; skipping");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("cameo-nvdec-test-{}", std::process::id()));
+        each_test_clip("nvdec", |clip| check_nvdec(cuda, clip));
+    }
+
+    /// VideoToolbox's frames are the same as ffmpeg's, from the start and after a seek.
+    /// Needs ffmpeg with libx264 and libx265; skipped otherwise.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_decodes_like_ffmpeg() {
+        let _lock = SURFACES.lock().unwrap_or_else(|e| e.into_inner());
+        each_test_clip("vt", |clip| {
+            let opts =
+                DecodeOptions { yuv: true, hwdec: HwDecode::Method("videotoolbox".into()), ..Default::default() };
+            let (info, .., facts) = probe(clip, &opts).unwrap();
+            let plan = nvdec_plan(&facts).unwrap();
+            for start in [0, 1, 47] {
+                let mut ffmpeg =
+                    FfmpegSource::open(clip, DecodeOptions { start_frame: start, ..opts.clone() }).unwrap();
+                assert!(!ffmpeg.on_nvdec);
+                let d = spawn_vt(clip, &opts, &info, start, plan, false).unwrap();
+                let mut n = 0;
+                while let Some(Pixels::Surface(picture)) = d.frames.recv().unwrap().unwrap() {
+                    let want = ffmpeg.next_frame().unwrap().unwrap().yuv.unwrap();
+                    assert!(want.nv12);
+                    let got = picture.download(info.width, info.height).unwrap();
+                    assert!(got == want.planes, "{}: frame {} differs", clip.display(), start + n);
+                    n += 1;
+                }
+                assert!(start + n >= 120, "{}: only {n} frames from {start}", clip.display());
+                assert!(ffmpeg.next_frame().unwrap().is_none(), "{}: VideoToolbox stopped early", clip.display());
+            }
+            eprintln!("{}: the same as ffmpeg's", clip.file_name().unwrap().to_string_lossy());
+        });
+    }
+
+    /// Held by tests that open videos with VideoToolbox, as whether it hands over IOSurfaces
+    /// is global.
+    #[cfg(target_os = "macos")]
+    static SURFACES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Once the overlay wants IOSurfaces, VideoToolbox takes over from ffmpeg mid-play
+    /// without losing or repeating a frame.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_takes_over() {
+        #[link(name = "IOSurface", kind = "framework")]
+        unsafe extern "C" {
+            fn IOSurfaceLock(s: *mut std::ffi::c_void, options: u32, seed: *mut u32) -> i32;
+            fn IOSurfaceUnlock(s: *mut std::ffi::c_void, options: u32, seed: *mut u32) -> i32;
+            fn IOSurfaceGetBaseAddressOfPlane(s: *mut std::ffi::c_void, plane: usize) -> *const u8;
+            fn IOSurfaceGetBytesPerRowOfPlane(s: *mut std::ffi::c_void, plane: usize) -> usize;
+        }
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                cameo_core::gpu_share::publish_surfaces(false);
+            }
+        }
+        let _lock = SURFACES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cameo-vt-takeover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=322x180:rate=30:duration=4"])
+            .args(["-c:v", "libx264", "-g", "30", "-bf", "2", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("ffmpeg (with libx264) not found; skipping");
+            return;
+        }
+        let opts = DecodeOptions { yuv: true, hwdec: HwDecode::Method("videotoolbox".into()), ..Default::default() };
+        // All of them first, before VideoToolbox would take over here too.
+        let mut want = Vec::new();
+        let mut reference = FfmpegSource::open(&clip, opts.clone()).unwrap();
+        while let Some(frame) = reference.next_frame().unwrap() {
+            want.push(frame.yuv.unwrap().planes);
+        }
+        let mut got = FfmpegSource::open(&clip, opts).unwrap();
+        let _off = Off;
+        let (w, h) = (322, 180);
+        let (cw, ch) = Yuv::chroma_size(w, h);
+        let (mut n, mut on_surfaces) = (0, 0);
+        while let Some(frame) = got.next_frame().unwrap() {
+            if n == 3 {
+                cameo_core::gpu_share::publish_surfaces(true);
+            }
+            let yuv = frame.yuv.unwrap();
+            let planes = match &yuv.surface {
+                None => yuv.planes.clone(),
+                Some(surface) => {
+                    on_surfaces += 1;
+                    let s = surface.surface;
+                    let mut out = Vec::new();
+                    // SAFETY: the frame holds the surface; read while locked.
+                    unsafe {
+                        assert_eq!(IOSurfaceLock(s, 1, std::ptr::null_mut()), 0);
+                        for (plane, row, rows) in [(0, w as usize, h as usize), (1, 2 * cw as usize, ch as usize)] {
+                            let base = IOSurfaceGetBaseAddressOfPlane(s, plane);
+                            let pitch = IOSurfaceGetBytesPerRowOfPlane(s, plane);
+                            for y in 0..rows {
+                                out.extend_from_slice(std::slice::from_raw_parts(base.add(y * pitch), row));
+                            }
+                        }
+                        IOSurfaceUnlock(s, 1, std::ptr::null_mut());
+                    }
+                    out
+                }
+            };
+            assert!(Some(&planes) == want.get(n), "frame {n} differs");
+            n += 1;
+        }
+        assert_eq!((n, want.len()), (120, 120));
+        assert!(on_surfaces > 60, "only {on_surfaces} frames from VideoToolbox");
+        eprintln!("{} frames from ffmpeg, then {on_surfaces} from VideoToolbox", n - on_surfaces);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Makes clips of a few sizes in H.264 and HEVC, each also with sound and the video
+    /// starting a little late, for `check`.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn each_test_clip(name: &str, mut check: impl FnMut(&Path)) {
+        let dir = std::env::temp_dir().join(format!("cameo-{name}-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Rows that aren't a multiple of 256 bytes; 1080 rows, coded as 1088 and cropped;
         // an odd number of chroma columns.
@@ -977,7 +1175,7 @@ mod tests {
                 eprintln!("ffmpeg (with {encoder}) not found; skipping it");
                 continue;
             }
-            check_nvdec(cuda, &clip);
+            check(&clip);
             // With sound, and the video starting a little after it (as it often does):
             // ffmpeg counts frames from the sound's start, repeating the first to fill
             // the gap. (Two frames and a bit, here.)
@@ -998,7 +1196,7 @@ mod tests {
                     .status()
                     .is_ok_and(|s| s.success());
             assert!(made, "couldn't make {}", late.display());
-            check_nvdec(cuda, &late);
+            check(&late);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1073,6 +1271,52 @@ mod tests {
                 n as f64 / wall,
                 mine,
                 (mine + child_cpu) * 1000.0 / n as f64
+            );
+        }
+    }
+
+    /// CPU time decoding the video at CAMEO_DECODE_BENCH: ffmpeg with VideoToolbox (frames
+    /// back to the CPU as NV12) against VideoToolbox into IOSurfaces. `cargo test --release
+    /// -- --ignored --nocapture decode_bench`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn decode_bench() {
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
+        }
+        // (RUSAGE_SELF, RUSAGE_CHILDREN): user and system time, the first four words.
+        let cpu = |who: i32| {
+            let mut u = [0i64; 18];
+            // SAFETY: an out-parameter as large as `struct rusage`.
+            unsafe { getrusage(who, &mut u) };
+            (u[0] + u[2]) as f64 + (u[1] + u[3]) as f64 / 1e6
+        };
+        let Some(clip) = std::env::var_os("CAMEO_DECODE_BENCH").map(PathBuf::from) else { return };
+        let opts = DecodeOptions { yuv: true, hwdec: HwDecode::Method("videotoolbox".into()), ..Default::default() };
+        let (info, .., facts) = probe(&clip, &opts).unwrap();
+        for vt in [false, true] {
+            let (mine, theirs) = (cpu(0), cpu(-1));
+            let t = std::time::Instant::now();
+            let mut d = if vt {
+                spawn_vt(&clip, &opts, &info, 0, nvdec_plan(&facts).unwrap(), false).unwrap()
+            } else {
+                let plan =
+                    Plan { yuv: Some(YuvColour::default()), hw: Some("videotoolbox".into()), ..Default::default() };
+                spawn(&clip, &opts, &info, 0, &plan).unwrap()
+            };
+            let mut n = 0;
+            while let Ok(Ok(Some(_))) = d.frames.recv() {
+                n += 1;
+            }
+            let wall = t.elapsed().as_secs_f64();
+            let _ = d.child.wait();
+            let (mine, theirs) = (cpu(0) - mine, cpu(-1) - theirs);
+            eprintln!(
+                "{}: {n} frames in {wall:.2} s ({:.0} fps); CPU {mine:.2} s here + {theirs:.2} s ffmpeg = {:.1} ms per frame",
+                if vt { "VideoToolbox into IOSurfaces" } else { "ffmpeg -hwaccel videotoolbox, NV12 to the CPU" },
+                n as f64 / wall,
+                (mine + theirs) * 1000.0 / n as f64
             );
         }
     }

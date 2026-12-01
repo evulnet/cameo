@@ -93,6 +93,38 @@ impl CudaNv12 {
     }
 }
 
+/// A decoded frame in an IOSurface (on macOS), as bi-planar 4:2:0 (luma, then interleaved
+/// chroma), which Metal can read without copying. The decoder has it back once dropped.
+pub struct SurfaceNv12 {
+    /// The `IOSurfaceRef`.
+    pub surface: *mut std::ffi::c_void,
+    _keep: Box<dyn Send + Sync>,
+}
+
+// SAFETY: an IOSurface may be used from any thread; `_keep` holds it.
+unsafe impl Send for SurfaceNv12 {}
+unsafe impl Sync for SurfaceNv12 {}
+
+impl SurfaceNv12 {
+    /// `keep` holds `surface` until dropped.
+    pub fn new(surface: *mut std::ffi::c_void, keep: Box<dyn Send + Sync>) -> Self {
+        Self { surface, _keep: keep }
+    }
+}
+
+static SURFACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the overlay reads frames from IOSurfaces (it does once its Metal GPU is set
+/// up), so decoders may hand it those.
+pub fn publish_surfaces(wanted: bool) {
+    SURFACES.store(wanted, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether decoders may hand over frames as IOSurfaces.
+pub fn surfaces_wanted() -> bool {
+    SURFACES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A GPU's PCI domain, bus, device and function.
 pub type PciBus = [u32; 4];
 

@@ -19,6 +19,11 @@ png = "0.18"
 # The version wgpu-hal uses, so its D3D12 types are ours (for sharing frame buffers).
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The versions wgpu-hal uses, so its Metal types are ours (for reading decoded frames).
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes", "objc2-io-surface"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2"] }
+
 [dev-dependencies]
 cameo-matte = { workspace = true, default-features = false }
 cameo-decode.workspace = true

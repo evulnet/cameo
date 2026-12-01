@@ -3,6 +3,15 @@
 
 use cameo_core::{Yuv, YuvColour};
 
+/// Where a frame's NV12 planes are, when they're on the GPU already.
+pub enum GpuPlanes<'a> {
+    /// A ring slot's buffer, laid out as `nv12_layout` says.
+    Buffer(&'a wgpu::Buffer),
+    /// Luma (R8) and chroma (RG8) textures, at least the frame's size.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Textures(&'a [wgpu::Texture; 2]),
+}
+
 pub struct YuvToRgba {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
@@ -81,19 +90,17 @@ impl YuvToRgba {
         Self { pipeline, group, planes, params, set_for: None, size: (width, height) }
     }
 
-    /// Uploads `yuv` and converts it into the target, in `encoder`. `shared` is the buffer
-    /// of the ring slot its planes are in, if they're on the GPU.
-    pub fn run(
-        &mut self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        yuv: &Yuv,
-        shared: Option<&wgpu::Buffer>,
-    ) {
+    /// Uploads `yuv` and converts it into the target, in `encoder`. `gpu` is where its
+    /// planes are, if they're on the GPU.
+    pub fn run(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, yuv: &Yuv, gpu: Option<GpuPlanes>) {
         let (w, h) = self.size;
         let (cw, ch) = Yuv::chroma_size(w, h);
-        let planes_ok = match shared {
-            Some(_) => yuv.nv12,
+        let planes_ok = match &gpu {
+            Some(GpuPlanes::Buffer(_)) => yuv.nv12,
+            Some(GpuPlanes::Textures([luma, chroma])) => {
+                let fits = |t: &wgpu::Texture, width, height| t.width() >= width && t.height() >= height;
+                yuv.nv12 && fits(luma, w, h) && fits(chroma, cw, ch)
+            }
             None => yuv.planes.len() == Yuv::planes_len(w, h),
         };
         if !planes_ok || yuv.alpha.len() != w as usize * h as usize {
@@ -110,22 +117,35 @@ impl YuvToRgba {
         }
         let (luma, chroma) = (w as usize * h as usize, cw as usize * ch as usize);
         let [y, u, v, alpha, uv] = &self.planes;
-        if let Some(buffer) = shared {
-            // Laid out as `nv12_layout` says, rows a copyable pitch apart.
-            let (pitch, chroma, _) = cameo_core::gpu_share::nv12_layout(w, h);
-            for (texture, offset, width, height) in [(y, 0, w, h), (uv, chroma, cw, ch)] {
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset,
-                            bytes_per_row: Some(pitch),
-                            rows_per_image: Some(height),
-                        },
-                    },
-                    texture.as_image_copy(),
-                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                );
+        if let Some(gpu) = gpu {
+            match gpu {
+                GpuPlanes::Buffer(buffer) => {
+                    // Rows a copyable pitch apart.
+                    let (pitch, chroma, _) = cameo_core::gpu_share::nv12_layout(w, h);
+                    for (texture, offset, width, height) in [(y, 0, w, h), (uv, chroma, cw, ch)] {
+                        encoder.copy_buffer_to_texture(
+                            wgpu::TexelCopyBufferInfo {
+                                buffer,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset,
+                                    bytes_per_row: Some(pitch),
+                                    rows_per_image: Some(height),
+                                },
+                            },
+                            texture.as_image_copy(),
+                            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                        );
+                    }
+                }
+                GpuPlanes::Textures([luma, chroma]) => {
+                    for (from, to, width, height) in [(luma, y, w, h), (chroma, uv, cw, ch)] {
+                        encoder.copy_texture_to_texture(
+                            from.as_image_copy(),
+                            to.as_image_copy(),
+                            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                        );
+                    }
+                }
             }
             queue.write_texture(
                 alpha.as_image_copy(),
@@ -220,7 +240,7 @@ mod tests {
         planes[luma + (cw * ch) as usize..].fill(170);
         let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
         let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
-        let yuv = Yuv { planes, alpha, colour, nv12: false, gpu: None, cuda: None };
+        let yuv = Yuv { planes, alpha, colour, nv12: false, gpu: None, cuda: None, surface: None };
         // The same as NV12: U and V interleaved.
         let mut nv12 = yuv.clone();
         nv12.nv12 = true;
@@ -296,7 +316,7 @@ mod tests {
             let planes: Vec<u8> = (0..Yuv::planes_len(w, h)).map(|i| (16 + i * 37 % 224) as u8).collect();
             let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
             let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
-            let yuv = Yuv { planes, alpha, colour, nv12: true, gpu: None, cuda: None };
+            let yuv = Yuv { planes, alpha, colour, nv12: true, gpu: None, cuda: None, surface: None };
             let (pitch, chroma, total) = cameo_core::gpu_share::nv12_layout(w, h);
             let mut laid_out = vec![0u8; total as usize];
             for y in 0..h as usize {
@@ -334,7 +354,7 @@ mod tests {
                 mapped_at_creation: false,
             });
             let mut outputs = Vec::new();
-            for from in [None, Some(&shared)] {
+            for from in [None, Some(GpuPlanes::Buffer(&shared))] {
                 let mut encoder = device.create_command_encoder(&Default::default());
                 convert.run(&queue, &mut encoder, &yuv, from);
                 encoder.copy_texture_to_buffer(
@@ -365,9 +385,112 @@ mod tests {
         }
     }
 
+    /// Held by tests that open videos, as whether decoders hand over IOSurfaces is global.
+    static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Frames VideoToolbox leaves in IOSurfaces come out the same as the same frames
+    /// copied back to the CPU and uploaded. Needs ffmpeg with libx264 and libx265.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_iosurfaces_like_an_upload() {
+        use cameo_core::FrameSource;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let dir = std::env::temp_dir().join(format!("cameo-surface-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (encoder, size) in [("libx264", "322x180"), ("libx265", "854x480"), ("libx264", "1920x1080")] {
+            let clip = dir.join(format!("{encoder}-{size}.mp4"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=30:duration=1")])
+                .args(["-c:v", encoder, "-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made {
+                eprintln!("ffmpeg (with {encoder}) not found; skipping it");
+                continue;
+            }
+            let hwdec = cameo_decode::HwDecode::Method("videotoolbox".into());
+            let opts = cameo_decode::DecodeOptions { yuv: true, hwdec, ..Default::default() };
+            let (mut surfaces, mut uploads) = {
+                let _lock = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+                cameo_core::gpu_share::publish_surfaces(true);
+                let surfaces = cameo_decode::FfmpegSource::open(&clip, opts.clone());
+                cameo_core::gpu_share::publish_surfaces(false);
+                (surfaces.unwrap(), cameo_decode::FfmpegSource::open(&clip, opts).unwrap())
+            };
+            let info = uploads.info();
+            let (w, h) = (info.width, info.height);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let mut convert = YuvToRgba::new(&device, &target, w, h);
+            let row = (w * 4).div_ceil(256) * 256;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (row * h) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut frames = 0;
+            while let Some(a) = surfaces.next_frame().unwrap() {
+                let b = uploads.next_frame().unwrap().expect("as many frames");
+                let mut outputs = Vec::new();
+                for frame in [a, b] {
+                    let mut yuv = *frame.yuv.expect("YUV");
+                    yuv.alpha = vec![255; (w * h) as usize];
+                    let planes = yuv.surface.as_ref().map(|s| crate::surface::planes(&device, s).unwrap());
+                    assert_eq!(planes.is_some(), outputs.is_empty(), "{size}: surfaces from one only");
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    convert.run(&queue, &mut encoder, &yuv, planes.as_ref().map(GpuPlanes::Textures));
+                    encoder.copy_texture_to_buffer(
+                        target.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(row),
+                                rows_per_image: Some(h),
+                            },
+                        },
+                        target.size(),
+                    );
+                    queue.submit([encoder.finish()]);
+                    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    let view = readback.slice(..).get_mapped_range().unwrap();
+                    outputs.push(
+                        (0..h as usize)
+                            .flat_map(|y| view[y * row as usize..][..w as usize * 4].to_vec())
+                            .collect::<Vec<u8>>(),
+                    );
+                    drop(view);
+                    readback.unmap();
+                }
+                assert!(outputs[0] == outputs[1], "{size}: frame {frames} differs");
+                frames += 1;
+            }
+            assert_eq!(frames, 30, "{size}");
+            eprintln!("{encoder} {size}: the same");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn matches_ffmpeg() {
         use cameo_core::FrameSource;
+        let _lock = DECODING.lock().unwrap_or_else(|e| e.into_inner());
         let Some((device, queue)) = pollster::block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
             let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.ok()?;

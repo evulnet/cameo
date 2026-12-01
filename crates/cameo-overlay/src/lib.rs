@@ -18,6 +18,8 @@ mod edges;
 pub use edges::EdgeOptions;
 mod gpu;
 mod shadow;
+#[cfg(target_os = "macos")]
+mod surface;
 mod yuv;
 pub use shadow::{ShadowOptions, ShadowStyle};
 mod share;
