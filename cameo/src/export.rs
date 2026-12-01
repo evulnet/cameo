@@ -2,9 +2,10 @@
 //! the source's sound: copied as it is where the container takes its codec, else
 //! re-encoded.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use cameo_core::{Frame, StreamInfo};
@@ -14,6 +15,8 @@ pub struct Sink {
     stdin: Option<ChildStdin>,
     /// The frame being written, with its see-through parts cleared.
     buf: Vec<u8>,
+    /// The last thing ffmpeg said (its errors), to say why it stopped.
+    said: Arc<Mutex<Option<String>>>,
 }
 
 /// Alpha below this is taken as none: the matte's faint noise over the background.
@@ -57,9 +60,39 @@ impl Sink {
             cmd.arg("-i").arg(source).args(["-map", "0:v", "-map", "1:a:0", "-shortest"]);
         }
         cmd.args(codec).args(audio.unwrap_or_default()).arg(&target);
-        let mut child = cmd.stdin(Stdio::piped()).spawn().context("failed to run ffmpeg (is it installed?)")?;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to run ffmpeg (is it installed?)")?;
         let stdin = child.stdin.take();
-        Ok(Self { child, stdin, buf: Vec::new() })
+        // Passed on as it was, and the last line kept.
+        let said = Arc::new(Mutex::new(None));
+        if let Some(stderr) = child.stderr.take() {
+            let said = said.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    eprintln!("{line}");
+                    if !line.trim().is_empty() {
+                        *said.lock().unwrap() = Some(line.trim().to_string());
+                    }
+                }
+            });
+        }
+        Ok(Self { child, stdin, buf: Vec::new(), said })
+    }
+
+    /// Why ffmpeg stopped, after it has.
+    fn why(&mut self) -> String {
+        let _ = self.child.wait();
+        // Its last words may still be on their way.
+        for _ in 0..20 {
+            if let Some(said) = self.said.lock().unwrap().clone() {
+                return said;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        "it didn't say why".into()
     }
 
     pub fn write(&mut self, frame: &Frame) -> anyhow::Result<()> {
@@ -67,14 +100,17 @@ impl Sink {
         self.buf.clear();
         self.buf.extend_from_slice(&frame.rgba);
         clear_background(&mut self.buf);
-        stdin.write_all(&self.buf).context("ffmpeg stopped accepting frames")
+        if stdin.write_all(&self.buf).is_err() {
+            bail!("ffmpeg couldn't write the video: {}", self.why());
+        }
+        Ok(())
     }
 
     pub fn finish(mut self) -> anyhow::Result<()> {
         drop(self.stdin.take());
         let status = self.child.wait()?;
         if !status.success() {
-            bail!("ffmpeg exited with {status}");
+            bail!("ffmpeg couldn't finish the video ({status}): {}", self.why());
         }
         Ok(())
     }

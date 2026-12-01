@@ -305,8 +305,11 @@ impl Provider for Buffered {
             Some(_) => vec![0; self.alpha.len()],
             None => std::mem::take(&mut self.alpha),
         };
-        // Readiness said it's there; if it isn't (a race with a seek), wait for it.
+        // Readiness said it's there; if it isn't (a race with a seek, or it was damaged
+        // on disk), have it matted and wait for it.
         if !self.shared.cache.get(index, &mut alpha)? {
+            self.shared.state.lock().unwrap().request = Some(index);
+            self.shared.wake.notify_all();
             if !self.shared.cache.wait_for(index, Duration::from_secs(30)) {
                 anyhow::bail!("frame {index} never got matted");
             }

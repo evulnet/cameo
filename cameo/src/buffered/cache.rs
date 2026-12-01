@@ -111,19 +111,22 @@ impl AlphaCache {
         self.inner.lock().unwrap().has(frame)
     }
 
-    /// Reads frame `frame`'s alpha into `out`; `false` if it isn't cached.
+    /// Reads frame `frame`'s alpha into `out`; `false` if it isn't cached. A damaged
+    /// record is forgotten (so the frame is matted again), and `false` too.
     pub fn get(&self, frame: u64, out: &mut [u8]) -> anyhow::Result<bool> {
         let mut inner = self.inner.lock().unwrap();
         let Some((offset, len)) = inner.index.get(frame as usize).copied().flatten() else { return Ok(false) };
         let mut data = vec![0; len as usize];
         inner.file.seek(SeekFrom::Start(offset))?;
         inner.file.read_exact(&mut data)?;
-        drop(inner);
-        let n = lz4_flex::block::decompress_into(&data, out).context("corrupt matte cache record")?;
-        if n != self.plane() {
-            bail!("matte cache record has {n} bytes, expected {}", self.plane());
+        match lz4_flex::block::decompress_into(&data, out) {
+            Ok(n) if n == self.plane() => Ok(true),
+            outcome => {
+                log::warn!("matte cache: frame {frame} is damaged ({outcome:?}); matting it again");
+                inner.forget(frame);
+                Ok(false)
+            }
         }
-        Ok(true)
     }
 
     /// Waits up to `timeout` for frame `frame` to be added.
@@ -160,6 +163,14 @@ impl AlphaCache {
 impl Inner {
     fn has(&self, frame: u64) -> bool {
         matches!(self.index.get(frame as usize), Some(Some(_)))
+    }
+
+    fn forget(&mut self, frame: u64) {
+        if let Some(slot) = self.index.get_mut(frame as usize)
+            && slot.take().is_some()
+        {
+            self.count -= 1;
+        }
     }
 
     fn set(&mut self, frame: u64, offset: u64, len: u32) {
@@ -298,6 +309,34 @@ mod tests {
         // Another size starts over.
         let cache = AlphaCache::open(&path, 32, 32).unwrap();
         assert_eq!(cache.len(), 0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn forgets_a_damaged_frame() {
+        let path = temp("damaged");
+        let cache = AlphaCache::open(&path, 64, 32).unwrap();
+        for f in 0..3u64 {
+            cache.insert(f, &plane(f as u8)).unwrap();
+        }
+        drop(cache);
+        // Scribble over the middle record's data.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let second = HEADER as usize + RECORD_HEADER + lz4_flex::block::compress(&plane(0)).len();
+        for b in &mut bytes[second + RECORD_HEADER..second + RECORD_HEADER + 8] {
+            *b = 0xff;
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let cache = AlphaCache::open(&path, 64, 32).unwrap();
+        let mut out = vec![0; 64 * 32];
+        assert!(cache.get(0, &mut out).unwrap() && cache.get(2, &mut out).unwrap());
+        assert!(!cache.get(1, &mut out).unwrap(), "damaged frame read");
+        assert!(!cache.contains(1));
+        assert_eq!((cache.len(), cache.first_missing(0)), (2, 1));
+        cache.insert(1, &plane(1)).unwrap();
+        assert!(cache.get(1, &mut out).unwrap());
+        assert_eq!(out, plane(1));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
