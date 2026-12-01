@@ -29,10 +29,16 @@ pub fn run() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("couldn't open the launcher: {e}"))
 }
 
+/// How often to list the screens again.
+const SCREENS_EVERY: Duration = Duration::from_secs(2);
+
 struct Launcher {
     settings: Settings,
     /// The screens, numbered from 1 (where they can be listed: Windows).
     screens: Vec<cameo_overlay::Screen>,
+    /// When `screens` was listed: it's listed again now and then, for screens plugged in
+    /// or out while the launcher is open.
+    screens_at: Instant,
     /// What's on disk, as of the last load or save: to tell what changed.
     saved: Settings,
     /// The playback process, while it runs.
@@ -95,6 +101,7 @@ impl Launcher {
             saved: settings.clone(),
             settings,
             screens: cameo_overlay::screens(),
+            screens_at: Instant::now(),
             child: None,
             message: None,
             installed: install::is_installed(),
@@ -996,6 +1003,10 @@ impl eframe::App for Launcher {
         self.poll_child();
         self.poll_setup();
         self.poll_render();
+        if self.screens_at.elapsed() > SCREENS_EVERY {
+            self.screens = cameo_overlay::screens();
+            self.screens_at = Instant::now();
+        }
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });

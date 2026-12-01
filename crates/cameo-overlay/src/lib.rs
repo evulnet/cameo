@@ -857,6 +857,19 @@ impl App {
         self.volume_visible() && near(self.volume_rect(), p)
     }
 
+    /// Whether the mouse needs watching: to let clicks through all but the subject, or
+    /// through the shadow's room around the video (which needs its position).
+    fn polls_cursor(&self) -> bool {
+        self.opts.click_through || (cursor::AVAILABLE && self.pad != [0; 4])
+    }
+
+    /// Whether window pixel `p` is on the video (not the room around it for the shadow).
+    fn on_video(&self, p: PhysicalPosition<f64>) -> bool {
+        let Some(w) = &self.window else { return false };
+        let [x0, y0, x1, y1] = video_rect(w.inner_size(), self.pad).map(|v| v as f64);
+        (x0..x1).contains(&p.x) && (y0..y1).contains(&p.y)
+    }
+
     /// Whether window pixel `p` shows the subject.
     fn on_subject(&self, p: PhysicalPosition<f64>) -> bool {
         let (Some(frame), Some(w)) = (&self.shown, &self.window) else { return false };
@@ -873,9 +886,10 @@ impl App {
     }
 
     /// While clicks pass through, take the mouse only over the subject (and the seek bar
-    /// when it's shown), so clicks anywhere else reach the windows underneath.
+    /// when it's shown), so clicks anywhere else reach the windows underneath. Without
+    /// click-through, over the whole video but not the room around it for the shadow.
     fn poll_cursor(&mut self) {
-        if !self.opts.click_through || self.drag.is_some() {
+        if !self.polls_cursor() || self.drag.is_some() {
             return;
         }
         let Some(w) = &self.window else { return };
@@ -891,6 +905,9 @@ impl App {
             (p.x >= 0.0 && p.y >= 0.0 && p.x < size.width as f64 && p.y < size.height as f64).then_some(p)
         });
         let take = match inside {
+            Some(p) if !self.opts.click_through => {
+                self.on_video(p) || self.on_bar(p) || self.on_volume(p) || self.on_nobody_sign(p)
+            }
             Some(p) => self.on_subject(p) || self.on_bar(p) || self.on_volume(p) || self.on_nobody_sign(p),
             // Mouse position unknown on this platform: take input only while focused.
             None if !cursor::AVAILABLE => self.focused,
@@ -1126,7 +1143,7 @@ impl ApplicationHandler<OverlayEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let poll = (self.opts.click_through && cursor::AVAILABLE).then(|| Instant::now() + CURSOR_POLL);
+        let poll = (self.polls_cursor() && cursor::AVAILABLE).then(|| Instant::now() + CURSOR_POLL);
         let now = Instant::now();
         let hide = [self.seek_until, self.volume_until, self.flash_until].into_iter().flatten().filter(|t| *t > now);
         // While buffering, also wake when the spinner is due to appear.
