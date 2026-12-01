@@ -1,12 +1,12 @@
-//! Video decoding by piping raw RGBA frames out of the `ffmpeg` CLI.
+//! Video decoding by piping raw frames (RGBA, or YUV for the overlay to convert) out of
+//! the `ffmpeg` CLI, which can decode on the GPU's video decoder (see [`HwDecode`]).
 //!
-//! This keeps the build free of libav linking on every platform. A native
-//! hardware-decode backend (NVDEC / D3D11VA / VideoToolbox) can implement
-//! the same `FrameSource` trait later.
+//! This keeps the build free of libav linking on every platform.
 
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
@@ -32,6 +32,108 @@ pub struct DecodeOptions {
     /// Near the end, start decoding the beginning again, so going back to it (as playing
     /// on a loop does) is instant rather than waiting for ffmpeg to start.
     pub loop_ahead: bool,
+    /// Decode on the GPU's video decoder, sparing the CPU.
+    pub hwdec: HwDecode,
+}
+
+/// Whether ffmpeg decodes on the GPU's video decoder (NVDEC, D3D11VA, VideoToolbox,
+/// VA-API), which takes most of the work off the CPU. Where the decoder can't do a
+/// video's format, ffmpeg decodes it on the CPU instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum HwDecode {
+    #[default]
+    Off,
+    /// The first of this platform's usual methods that works here.
+    Auto,
+    /// An ffmpeg `-hwaccel` method, such as `cuda` or `d3d11va`.
+    Method(String),
+}
+
+impl std::str::FromStr for HwDecode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "no" | "none" => Self::Off,
+            "auto" | "on" | "yes" => Self::Auto,
+            "" => return Err("expected auto, off or an ffmpeg -hwaccel method".into()),
+            m => Self::Method(m.to_string()),
+        })
+    }
+}
+
+impl std::fmt::Display for HwDecode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Auto => f.write_str("auto"),
+            Self::Method(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The `-hwaccel` methods `HwDecode::Auto` tries, best first. Not ffmpeg's own `auto`,
+/// which can crash trying DXVA2 where there's no desktop.
+const HW_METHODS: &[&str] = if cfg!(windows) {
+    &["cuda", "d3d11va"]
+} else if cfg!(target_os = "macos") {
+    &["videotoolbox"]
+} else {
+    &["cuda", "vaapi"]
+};
+
+/// The `-hwaccel` method to decode with, if any. For `Auto`, found once per run.
+fn hw_method(opts: &DecodeOptions) -> Option<String> {
+    static FOUND: OnceLock<Option<&'static str>> = OnceLock::new();
+    match &opts.hwdec {
+        HwDecode::Off => None,
+        HwDecode::Method(m) => Some(m.clone()),
+        HwDecode::Auto => FOUND
+            .get_or_init(|| {
+                let found = HW_METHODS.iter().copied().find(|m| hw_works(opts, m));
+                match found {
+                    Some(m) => log::info!("decoding video on the GPU ({m})"),
+                    None => log::info!("no GPU video decoder found ({}): decoding on the CPU", HW_METHODS.join(", ")),
+                }
+                found
+            })
+            .map(str::to_string),
+    }
+}
+
+/// Whether ffmpeg can open the `method` device here.
+fn hw_works(opts: &DecodeOptions, method: &str) -> bool {
+    let mut cmd = Command::new(tool(opts, "ffmpeg"));
+    cameo_core::no_console(&mut cmd)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-init_hw_device", method])
+        .args(["-f", "lavfi", "-i", "nullsrc=s=64x64", "-frames:v", "1", "-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match cmd.output() {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            log::debug!("no {method} decoder: {}", String::from_utf8_lossy(&out.stderr).trim());
+            false
+        }
+        Err(e) => {
+            log::debug!("couldn't try {method}: {e}");
+            false
+        }
+    }
+}
+
+/// How ffmpeg is to decode a video, as worked out when it's opened.
+#[derive(Debug, Clone, Default)]
+struct Plan {
+    alpha: Alpha,
+    /// For a video with a variable frame rate, its average rate (as ffprobe gives it):
+    /// frames are retimed to it, so frame `n` is at `n / fps` and stays in step with the
+    /// sound. Left alone, ffmpeg would repeat frames up to the stream's highest rate.
+    retime: Option<String>,
+    /// How the frames' YUV maps to RGB, when they come as YUV.
+    yuv: Option<YuvColour>,
+    /// The `-hwaccel` method, decoding on the GPU. Its frames come as NV12 (from YUV).
+    hw: Option<String>,
 }
 
 pub struct FfmpegSource {
@@ -48,13 +150,10 @@ pub struct FfmpegSource {
     frame_index: u64,
     /// PTS offset accumulated across loops.
     loop_offset: Duration,
-    alpha: Alpha,
-    /// For a video with a variable frame rate, its average rate (as ffprobe gives it):
-    /// frames are retimed to it, so frame `n` is at `n / fps` and stays in step with the
-    /// sound. Left alone, ffmpeg would repeat frames up to the stream's highest rate.
-    retime: Option<String>,
-    /// How the frames' YUV maps to RGB, when they come as YUV.
-    yuv: Option<YuvColour>,
+    plan: Plan,
+    /// Whether the current ffmpeg has given a frame yet: one decoding on the GPU that
+    /// fails before then is started again on the CPU.
+    started: bool,
     /// With `loop_ahead`, ffmpeg already started from the first frame, near the end.
     standby: Option<Decoding>,
 }
@@ -97,19 +196,28 @@ fn sized(probed: StreamInfo, opts: &DecodeOptions) -> StreamInfo {
 impl FfmpegSource {
     pub fn open(path: impl AsRef<Path>, opts: DecodeOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let (probed, alpha, retime, colour) = probe(&path, &opts)?;
+        // Finding a GPU decoder the first time takes a moment: meanwhile, probe.
+        let (probed, hw) = std::thread::scope(|s| {
+            let hw = s.spawn(|| hw_method(&opts));
+            (probe(&path, &opts), hw.join().ok().flatten())
+        });
+        let (probed, alpha, retime, colour) = probed?;
         let yuv = (opts.yuv && !alpha.has).then_some(colour);
+        // Not for videos with their own alpha, which need a decoder that keeps it.
+        let hw = hw.filter(|_| !alpha.has);
+        let plan = Plan { alpha, retime, yuv, hw };
         let info = sized(probed, &opts);
         let start = opts.start_frame;
-        let (child, frames, stderr) = spawn(&path, &opts, &info, start, alpha, retime.as_deref(), yuv)?;
+        let (child, frames, stderr) = spawn(&path, &opts, &info, start, &plan)?;
         log::debug!(
-            "decoding {} as {}x{} @ {:.3} fps{}{}",
+            "decoding {} as {}x{} @ {:.3} fps{}{}{}",
             path.display(),
             info.width,
             info.height,
             info.fps,
-            if retime.is_some() { " (variable frame rate, retimed)" } else { "" },
-            if alpha.has { ", with its alpha" } else { "" }
+            if plan.retime.is_some() { " (variable frame rate, retimed)" } else { "" },
+            if alpha.has { ", with its alpha" } else { "" },
+            plan.hw.as_deref().map(|m| format!(", on the GPU ({m})")).unwrap_or_default(),
         );
         Ok(Self {
             path,
@@ -120,21 +228,20 @@ impl FfmpegSource {
             frames,
             frame_index: start,
             loop_offset: Duration::ZERO,
-            alpha,
-            retime,
-            yuv,
+            plan,
+            started: false,
             standby: None,
         })
     }
 
     /// Whether the video has its own transparency (an alpha channel), so needs no matting.
     pub fn has_alpha(&self) -> bool {
-        self.alpha.has
+        self.plan.alpha.has
     }
 
     /// Whether the video has a variable frame rate, decoded at its average rate.
     pub fn retimed(&self) -> bool {
-        self.retime.is_some()
+        self.plan.retime.is_some()
     }
 
     /// Index of the frame the next `next_frame` call returns.
@@ -151,9 +258,10 @@ impl FfmpegSource {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                spawn(&self.path, &self.opts, &self.info, index, self.alpha, self.retime.as_deref(), self.yuv)?
+                spawn(&self.path, &self.opts, &self.info, index, &self.plan)?
             }
         };
+        self.started = false;
         std::mem::swap(&mut self.child, &mut child);
         let _ = child.kill();
         let _ = child.wait();
@@ -173,7 +281,7 @@ impl FfmpegSource {
         {
             return;
         }
-        match spawn(&self.path, &self.opts, &self.info, 0, self.alpha, self.retime.as_deref(), self.yuv) {
+        match spawn(&self.path, &self.opts, &self.info, 0, &self.plan) {
             Ok(ready) => self.standby = Some(ready),
             Err(e) => log::debug!("couldn't start decoding the beginning ahead: {e}"),
         }
@@ -192,11 +300,15 @@ impl FrameSource for FfmpegSource {
         match next {
             Some(pixels) => {
                 self.frame_index += 1;
+                self.started = true;
                 self.ready_to_loop();
                 let mut frame = Frame::new(0, 0, pts);
                 (frame.width, frame.height) = (self.info.width, self.info.height);
-                match self.yuv {
-                    Some(colour) => frame.yuv = Some(Box::new(Yuv { planes: pixels, alpha: Vec::new(), colour })),
+                match self.plan.yuv {
+                    Some(colour) => {
+                        let nv12 = self.plan.hw.is_some();
+                        frame.yuv = Some(Box::new(Yuv { planes: pixels, alpha: Vec::new(), colour, nv12 }));
+                    }
                     None => frame.rgba = pixels,
                 }
                 Ok(Some(frame))
@@ -208,6 +320,17 @@ impl FrameSource for FfmpegSource {
             }
             None => {
                 let status = self.child.wait()?;
+                if !status.success() && !self.started && self.plan.hw.is_some() {
+                    let why = self.stderr.explain(format!("ffmpeg exited with {status}"));
+                    log::warn!("couldn't decode {} on the GPU, so on the CPU: {why}", self.path.display());
+                    self.plan.hw = None;
+                    if let Some((mut c, ..)) = self.standby.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    self.respawn(self.frame_index)?;
+                    return self.next_frame();
+                }
                 if !status.success() {
                     return Err(Error::Decode(self.stderr.explain(format!("ffmpeg exited with {status}"))));
                 }
@@ -381,15 +504,8 @@ fn parse_rate(s: &str) -> Option<f64> {
     (n > 0.0 && d > 0.0).then(|| n / d)
 }
 
-fn spawn(
-    path: &Path,
-    opts: &DecodeOptions,
-    info: &StreamInfo,
-    start: u64,
-    alpha: Alpha,
-    retime: Option<&str>,
-    yuv: Option<YuvColour>,
-) -> Result<Decoding> {
+fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan: &Plan) -> Result<Decoding> {
+    let Plan { alpha, retime, yuv, hw } = plan;
     let mut cmd = Command::new(tool(opts, "ffmpeg"));
     cameo_core::no_console(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -402,6 +518,10 @@ fn spawn(
     if let Some(decoder) = alpha.decoder {
         cmd.args(["-c:v", decoder]);
     }
+    if let Some(method) = hw {
+        // Its frames come back to the CPU in the decoder's own format (NV12, for 8 bits).
+        cmd.args(["-hwaccel", method]);
+    }
     cmd.arg("-i").arg(path);
     let (w, h) = (info.width, info.height);
     let scale = match opts.size {
@@ -412,13 +532,21 @@ fn spawn(
         ),
         None => format!("scale={w}:{h}:flags=bicubic"),
     };
+    // Keep full range as it is: plain yuv420p or NV12 would have ffmpeg squeeze it to TV
+    // range. (yuvj420p says so itself; NV12 has no such variant.)
+    let scale = match yuv {
+        Some(c) if c.full_range && hw.is_some() => format!("{scale}:out_range=full"),
+        _ => scale,
+    };
     let filter = match retime {
         Some(rate) => format!("fps={rate},{scale}"),
         None => scale,
     };
     cmd.args(["-an", "-sn", "-vf", &filter]);
-    // Keep full range as it is: plain yuv420p would have ffmpeg squeeze it to TV range.
     let pix_fmt = match yuv {
+        // As the GPU decoder gives them: NV12's planes are as big, but converting to them
+        // takes ffmpeg longer.
+        Some(_) if hw.is_some() => "nv12",
         Some(c) if c.full_range => "yuvj420p",
         Some(_) => "yuv420p",
         None => "rgba",
@@ -497,6 +625,15 @@ mod tests {
             parse_colour("color_space=bt2020nc\ncolor_range=pc\n"),
             YuvColour { matrix: YuvMatrix::Bt2020, full_range: true }
         );
+    }
+
+    #[test]
+    fn parses_hardware_decoding() {
+        assert_eq!("auto".parse(), Ok(HwDecode::Auto));
+        assert_eq!(" Off ".parse(), Ok(HwDecode::Off));
+        assert_eq!("cuda".parse(), Ok(HwDecode::Method("cuda".into())));
+        assert!("".parse::<HwDecode>().is_err());
+        assert_eq!(HwDecode::Method("d3d11va".into()).to_string(), "d3d11va");
     }
 
     #[test]

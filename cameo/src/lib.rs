@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use cameo_core::{Frame, FrameSource, Matter, StreamInfo};
-use cameo_decode::{DecodeOptions, FfmpegSource};
+use cameo_decode::{DecodeOptions, FfmpegSource, HwDecode};
 use cameo_overlay::{OnScreen, Overlay, OverlayOptions, Stand};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,10 @@ struct Input {
     /// Resize the video to this width before matting (keeps aspect ratio).
     #[arg(long)]
     width: Option<u32>,
+    /// Decode on the GPU's video decoder: auto, off, or an ffmpeg -hwaccel method
+    /// [default: the launcher's setting, auto].
+    #[arg(long)]
+    hwdec: Option<HwDecode>,
     #[command(flatten)]
     matte: MatteArgs,
 }
@@ -195,6 +199,10 @@ struct PlayArgs {
     /// Window size relative to the video [default: 1].
     #[arg(long)]
     scale: Option<f64>,
+    /// Decode on the GPU's video decoder, sparing the CPU: auto, off, or an ffmpeg
+    /// -hwaccel method such as cuda or d3d11va [default: auto].
+    #[arg(long)]
+    hwdec: Option<HwDecode>,
     /// Where along the taskbar the subject stands: "start" (over the Start button),
     /// "left" or "right" (the whole video against that edge of the screen, so a subject
     /// that walks around stays on screen), "center", or a percentage across the screen
@@ -439,11 +447,20 @@ struct OpenOptions<'a> {
     matter: Option<Box<dyn Matter>>,
     /// The overlay estimates edge colours on the GPU, so the frames needn't come with them.
     gpu_edges: bool,
+    hwdec: HwDecode,
+}
+
+/// The settings' choice of hardware decoding.
+fn hwdec(settings: &Settings) -> HwDecode {
+    settings.hwdec.parse().unwrap_or_else(|e| {
+        log::warn!("ignoring hwdec = {:?} in the settings: {e}", settings.hwdec);
+        HwDecode::Auto
+    })
 }
 
 /// Opens the video with the configured matting.
 fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
-    let mut decode = DecodeOptions { width: o.width, size: o.size, ..Default::default() };
+    let mut decode = DecodeOptions { width: o.width, size: o.size, hwdec: o.hwdec, ..Default::default() };
     let probe = cameo_decode::probe_video(video, &decode).with_context(|| format!("opening {}", video.display()))?;
     let info = probe.info;
     decode.start_frame = (o.start * info.fps).round() as u64;
@@ -650,6 +667,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
     let mut items = playlist::expand(&videos)?;
     let matte = args.matte.resolve(&settings);
     let start = args.start.unwrap_or(0.0);
+    let hwdec = args.hwdec.clone().unwrap_or_else(|| hwdec(&settings));
 
     // Open the first video that works: its size is the window's.
     let mut failures = 0;
@@ -657,7 +675,15 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         let Some(video) = items.get(failures) else {
             bail!("couldn't play any of the {} videos", items.len());
         };
-        let opts = OpenOptions { matte: &matte, width: args.width, size: None, start, matter: None, gpu_edges: true };
+        let opts = OpenOptions {
+            matte: &matte,
+            width: args.width,
+            size: None,
+            start,
+            matter: None,
+            gpu_edges: true,
+            hwdec: hwdec.clone(),
+        };
         match open(video, opts) {
             Ok(p) => break (failures, p),
             Err(e) if items.len() > 1 => {
@@ -727,6 +753,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
                         start,
                         matter: matter.take(),
                         gpu_edges: true,
+                        hwdec: hwdec.clone(),
                     };
                     open(video, opts)
                 }
@@ -897,7 +924,11 @@ impl Input {
         if matte.kind == MatteKind::Matanyone2 && buffer_options(matte).is_none() {
             bail!("MatAnyone 2 isn't set up: run `cameo setup-matanyone2` (or give --ma2-python)");
         }
-        open(&self.video, OpenOptions { matte, width: self.width, size: None, start: 0.0, matter: None, gpu_edges })
+        let hwdec = self.hwdec.clone().unwrap_or_else(|| hwdec(&Settings::load()));
+        open(
+            &self.video,
+            OpenOptions { matte, width: self.width, size: None, start: 0.0, matter: None, gpu_edges, hwdec },
+        )
     }
 }
 
@@ -907,8 +938,13 @@ fn bench(args: BenchArgs) -> anyhow::Result<()> {
         return bench_buffered(args, &matte);
     }
     let matter = build_matter(&matte)?;
-    let decode =
-        DecodeOptions { width: args.input.width, size: matter.fixed_size(), looping: true, ..Default::default() };
+    let decode = DecodeOptions {
+        width: args.input.width,
+        size: matter.fixed_size(),
+        looping: true,
+        hwdec: args.input.hwdec.clone().unwrap_or_else(|| hwdec(&Settings::load())),
+        ..Default::default()
+    };
     let mut source = FfmpegSource::open(&args.input.video, decode)?;
     let mut matter = matter;
     let StreamInfo { width, height, fps, .. } = source.info();
@@ -1010,8 +1046,15 @@ fn prepare(args: PrepareArgs) -> anyhow::Result<()> {
         let start = Instant::now();
         let result = (|| -> anyhow::Result<()> {
             // As playing would, so it's the same matte.
-            let opts =
-                OpenOptions { matte: &matte, width: args.width, size: None, start: 0.0, matter: None, gpu_edges: true };
+            let opts = OpenOptions {
+                matte: &matte,
+                width: args.width,
+                size: None,
+                start: 0.0,
+                matter: None,
+                gpu_edges: true,
+                hwdec: hwdec(&Settings::load()),
+            };
             let provider = open(video, opts)?;
             let mut last = None;
             loop {

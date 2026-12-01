@@ -404,6 +404,17 @@ impl Launcher {
                 .on_hover_text("While nobody's in the picture (before they come on, say), show a warning sign where they'd be, so you can tell the video is playing.");
             ui.end_row();
 
+            ui.label("Decoding");
+            let mut on = s.hwdec != "off";
+            if ui
+                .checkbox(&mut on, "On the GPU")
+                .on_hover_text("Decode videos on the graphics card's video decoder, which leaves the processor free. Turn it off if videos look wrong or won't play.")
+                .changed()
+            {
+                s.hwdec = if on { "auto" } else { "off" }.into();
+            }
+            ui.end_row();
+
             ui.label("Log");
             ui.checkbox(&mut s.debug_log, "In detail, for bug reports")
                 .on_hover_text("Logs much more to cameo.log (next to the settings), including ffmpeg's own messages. The same as --debug.");

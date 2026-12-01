@@ -185,8 +185,14 @@ buffer the overlay shares with CUDA, and the overlay copies it into place on the
 That takes the 1080p TensorRT time from 6.3 to 5.2 ms per frame, with about a quarter
 less CPU use. The overlay reads a frame back a few times a second, for clicks and placement.
 It needs the video width to be a multiple of 64 pixels; otherwise, or with
-`CAMEO_NO_GPU_SHARE=1`, frames go through the CPU as before. Decoding still happens
-on the CPU, so the frame still goes up to the GPU once.
+`CAMEO_NO_GPU_SHARE=1`, frames go through the CPU as before. The decoded frame still
+comes back from the GPU's video decoder and goes up to the GPU once.
+
+Videos decode on the GPU's video decoder where there is one (NVDEC through CUDA, else
+D3D11VA on Windows, VideoToolbox on macOS, VA-API on Linux), and ffmpeg falls back to the
+CPU for formats the decoder can't do. For a 4K60 video that's about 1.2 CPU cores of
+decoding rather than 3.3. **Decoding on the GPU** in the launcher, or `--hwdec off`, turns
+it off; `--hwdec cuda` (or another ffmpeg `-hwaccel` method) picks one.
 
 ## High-quality matting: MatAnyone 2
 
@@ -272,7 +278,7 @@ On screen (and in screengrabs, but not in saved videos):
 ## How it works
 
 ```
-cameo-decode    ffmpeg CLI -> raw RGBA frames (YUV when the overlay converts them)
+cameo-decode    ffmpeg CLI (on the GPU's decoder) -> raw RGBA frames (YUV when the overlay converts them)
      |
 cameo-matte     writes the subject matte into the alpha channel (RVM via ONNX Runtime, or chroma key)
      |
@@ -306,7 +312,8 @@ playback reads them from there.
 - [x] Matted frames stay on the GPU (CUDA -> D3D12) on Windows
 - [x] Matte ahead of time; edge touch-ups and a shadow under the subject
 - [x] 4K60 playback (YUV to RGB on the GPU)
-- [ ] Hardware decoding straight into GPU memory (NVDEC), for a fully zero-copy pipeline
+- [x] Hardware decoding (NVDEC, D3D11VA, VideoToolbox, VA-API)
+- [ ] Decoded frames straight into the overlay's GPU memory, for a fully zero-copy pipeline
 - [x] Multi-monitor placement and per-monitor DPI
 
 ## License

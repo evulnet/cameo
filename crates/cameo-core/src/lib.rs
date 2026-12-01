@@ -31,6 +31,9 @@ pub struct Yuv {
     pub planes: Vec<u8>,
     pub alpha: Vec<u8>,
     pub colour: YuvColour,
+    /// U and V come interleaved, in one plane of pairs (NV12, as GPU decoders give them),
+    /// rather than one after the other. The same size either way.
+    pub nv12: bool,
 }
 
 impl Yuv {

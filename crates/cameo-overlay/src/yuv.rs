@@ -6,10 +6,11 @@ use cameo_core::{Yuv, YuvColour};
 pub struct YuvToRgba {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
-    /// Y, U, V and alpha.
-    planes: [wgpu::Texture; 4],
+    /// Y, U, V, alpha, and U and V interleaved (NV12's second plane).
+    planes: [wgpu::Texture; 5],
     params: wgpu::Buffer,
-    colour: Option<YuvColour>,
+    /// What `params` is set for: the colours, and whether NV12.
+    set_for: Option<(YuvColour, bool)>,
     size: (u32, u32),
 }
 
@@ -26,22 +27,29 @@ impl YuvToRgba {
             cache: None,
         });
         let (cw, ch) = Yuv::chroma_size(width, height);
-        let plane = |label, width, height| {
+        let plane = |label, width, height, format| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
         };
-        let planes = [plane("y", width, height), plane("u", cw, ch), plane("v", cw, ch), plane("alpha", width, height)];
+        let r8 = wgpu::TextureFormat::R8Unorm;
+        let planes = [
+            plane("y", width, height, r8),
+            plane("u", cw, ch, r8),
+            plane("v", cw, ch, r8),
+            plane("alpha", width, height, r8),
+            plane("uv", cw, ch, wgpu::TextureFormat::Rg8Unorm),
+        ];
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("yuv params"),
-            size: 48,
+            size: 64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -56,7 +64,11 @@ impl YuvToRgba {
         let mut entries: Vec<wgpu::BindGroupEntry> = views
             .iter()
             .enumerate()
-            .map(|(i, v)| wgpu::BindGroupEntry { binding: i as u32, resource: wgpu::BindingResource::TextureView(v) })
+            // The interleaved plane after the sampler, params and output.
+            .map(|(i, v)| wgpu::BindGroupEntry {
+                binding: if i == 4 { 7 } else { i as u32 },
+                resource: wgpu::BindingResource::TextureView(v),
+            })
             .collect();
         entries.push(wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler) });
         entries.push(wgpu::BindGroupEntry { binding: 5, resource: params.as_entire_binding() });
@@ -66,7 +78,7 @@ impl YuvToRgba {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        Self { pipeline, group, planes, params, colour: None, size: (width, height) }
+        Self { pipeline, group, planes, params, set_for: None, size: (width, height) }
     }
 
     /// Uploads `yuv` and converts it into the target, in `encoder`.
@@ -77,25 +89,33 @@ impl YuvToRgba {
             log::warn!("dropping a YUV frame of the wrong size");
             return;
         }
-        if self.colour != Some(yuv.colour) {
-            self.colour = Some(yuv.colour);
+        if self.set_for != Some((yuv.colour, yuv.nv12)) {
+            self.set_for = Some((yuv.colour, yuv.nv12));
             let (m, o) = yuv.colour.to_rgb();
-            let values: Vec<f32> = (0..3).flat_map(|i| [m[i][0], m[i][1], m[i][2], o[i]]).collect();
+            let mut values: Vec<f32> = (0..3).flat_map(|i| [m[i][0], m[i][1], m[i][2], o[i]]).collect();
+            values.extend([if yuv.nv12 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
             queue.write_buffer(&self.params, 0, &bytes);
         }
         let (luma, chroma) = (w as usize * h as usize, cw as usize * ch as usize);
-        let parts = [
-            (&yuv.planes[..luma], w, h),
-            (&yuv.planes[luma..luma + chroma], cw, ch),
-            (&yuv.planes[luma + chroma..], cw, ch),
-            (&yuv.alpha[..], w, h),
-        ];
-        for (texture, (data, width, height)) in self.planes.iter().zip(parts) {
+        // (plane, data, width, height, bytes per pixel)
+        let [y, u, v, alpha, uv] = &self.planes;
+        let mut parts = vec![(y, &yuv.planes[..luma], w, h, 1), (alpha, &yuv.alpha[..], w, h, 1)];
+        if yuv.nv12 {
+            parts.push((uv, &yuv.planes[luma..], cw, ch, 2));
+        } else {
+            parts.push((u, &yuv.planes[luma..luma + chroma], cw, ch, 1));
+            parts.push((v, &yuv.planes[luma + chroma..], cw, ch, 1));
+        }
+        for (texture, data, width, height, bytes) in parts {
             queue.write_texture(
                 texture.as_image_copy(),
                 data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width), rows_per_image: Some(height) },
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * bytes),
+                    rows_per_image: Some(height),
+                },
                 wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             );
         }
@@ -157,7 +177,14 @@ mod tests {
         planes[luma..luma + (cw * ch) as usize].fill(90);
         planes[luma + (cw * ch) as usize..].fill(170);
         let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
-        let yuv = Yuv { planes, alpha, colour: YuvColour { matrix: YuvMatrix::Bt709, full_range: false } };
+        let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
+        let yuv = Yuv { planes, alpha, colour, nv12: false };
+        // The same as NV12: U and V interleaved.
+        let mut nv12 = yuv.clone();
+        nv12.nv12 = true;
+        let chroma = (cw * ch) as usize;
+        let (u, v) = yuv.planes[luma..].split_at(chroma);
+        nv12.planes[luma..].copy_from_slice(&u.iter().zip(v).flat_map(|(u, v)| [*u, *v]).collect::<Vec<_>>());
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -177,27 +204,38 @@ mod tests {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        convert.run(&queue, &mut encoder, &yuv);
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
-            },
-            target.size(),
-        );
-        queue.submit([encoder.finish()]);
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let view = buffer.slice(..).get_mapped_range().unwrap();
-        let gpu: Vec<u8> = (0..h as usize).flat_map(|y| view[y * row as usize..][..w as usize * 4].to_vec()).collect();
         let want = cpu(&yuv, w, h);
-        let worst = gpu.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        assert!(worst <= 1, "differs by up to {worst}");
+        for input in [&yuv, &nv12] {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            convert.run(&queue, &mut encoder, input);
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                target.size(),
+            );
+            queue.submit([encoder.finish()]);
+            buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            {
+                let view = buffer.slice(..).get_mapped_range().unwrap();
+                let gpu: Vec<u8> =
+                    (0..h as usize).flat_map(|y| view[y * row as usize..][..w as usize * 4].to_vec()).collect();
+                let worst = gpu.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(worst <= 1, "nv12 {}: differs by up to {worst}", input.nv12);
+            }
+            buffer.unmap();
+        }
     }
 
-    /// Decodes clips both ways, as ffmpeg's RGBA and as YUV converted here, and compares.
+    /// Decodes clips both ways, as ffmpeg's RGBA and as YUV converted here, and compares;
+    /// the YUV also decoded on the GPU (as NV12) where there's a GPU decoder.
     /// CAMEO_YUV_TEST_VIDEO adds a video of your own.
     #[test]
     fn matches_ffmpeg() {
@@ -243,12 +281,13 @@ mod tests {
             clips.push(path);
         }
         clips.extend(std::env::var_os("CAMEO_YUV_TEST_VIDEO").map(std::path::PathBuf::from));
-        for clip in &clips {
-            let open = |yuv| {
-                cameo_decode::FfmpegSource::open(clip, cameo_decode::DecodeOptions { yuv, ..Default::default() })
-                    .unwrap()
+        let runs = clips.iter().flat_map(|c| [(c, cameo_decode::HwDecode::Off), (c, cameo_decode::HwDecode::Auto)]);
+        for (clip, hwdec) in runs {
+            let open = |yuv, hwdec| {
+                let opts = cameo_decode::DecodeOptions { yuv, hwdec, ..Default::default() };
+                cameo_decode::FfmpegSource::open(clip, opts).unwrap()
             };
-            let (mut rgba, mut yuv) = (open(false), open(true));
+            let (mut rgba, mut yuv) = (open(false, cameo_decode::HwDecode::Off), open(true, hwdec.clone()));
             let info = rgba.info();
             let (w, h) = (info.width, info.height);
             let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -311,7 +350,7 @@ mod tests {
             let mean = sum as f64 / n.max(1) as f64;
             let share_big = big as f64 / n.max(1) as f64;
             eprintln!(
-                "{}: mean difference {mean:.2}, {:.2}% over 12",
+                "{} ({hwdec} decoding): mean difference {mean:.2}, {:.2}% over 12",
                 clip.file_name().unwrap().to_string_lossy(),
                 share_big * 100.0
             );
