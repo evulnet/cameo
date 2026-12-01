@@ -51,6 +51,8 @@ pub struct Buffered {
     gpu_edges: bool,
     /// Last time a buffering message was logged.
     logged: Option<Instant>,
+    /// Playing on from a lead buffered earlier (see `keeps_playing`).
+    flowing: bool,
     /// Time spent reading frames, their alpha and estimating edge colours, and how many.
     timing: [Duration; 3],
     timed: u64,
@@ -143,6 +145,7 @@ impl Buffered {
             max_wait: opts.max_wait,
             alpha: vec![0; info.width as usize * info.height as usize],
             logged: None,
+            flowing: false,
             timing: Default::default(),
             timed: 0,
             foreground: (std::env::var_os("CAMEO_NO_FOREGROUND").is_none() && !opts.gpu_edges)
@@ -170,6 +173,7 @@ impl Provider for Buffered {
 
     fn seek(&mut self, index: u64) -> anyhow::Result<()> {
         self.source.seek(index)?;
+        self.flowing = false;
         self.shared.state.lock().unwrap().request = Some(index);
         self.shared.wake.notify_all();
         Ok(())
@@ -206,7 +210,8 @@ impl Provider for Buffered {
             return Ok(if have > 0 { Readiness::Ready } else { Readiness::Buffering(0.0) });
         }
         let need = needed_lead(remaining, rate, self.info.fps, self.max_wait);
-        let ready = need.is_some_and(|n| have >= n);
+        let ready = keeps_playing(self.flowing, have, self.info.fps) || need.is_some_and(|n| have >= n);
+        self.flowing = ready;
         if !ready && self.logged.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
             self.logged = Some(Instant::now());
             match (rate, need) {
@@ -333,6 +338,17 @@ fn needed_lead(remaining: Option<u64>, rate: Option<f64>, fps: f64, max_wait: Op
     }
     Some(need.ceil() as u64)
 }
+
+/// Once playing, playback carries on until the lead is nearly gone (`LOW_WATER`) rather
+/// than stopping as soon as it's short of `needed_lead`. Matting slows while the video
+/// plays (they share the GPU), so a lead that was just enough when buffering is short a
+/// frame later: without this, playback stops and starts many times a second.
+fn keeps_playing(flowing: bool, have: u64, fps: f64) -> bool {
+    flowing && have as f64 >= LOW_WATER * fps
+}
+
+/// Seconds of matte left ahead when playback stops to buffer again.
+const LOW_WATER: f64 = 1.0;
 
 /// Throughput over the last few seconds.
 #[derive(Default)]
@@ -925,6 +941,10 @@ mod tests {
         assert_eq!(needed_lead(Some(1000), Some(20.0), 25.0, None), Some(270));
         // Faster than real time: just the margin.
         assert_eq!(needed_lead(Some(1000), Some(30.0), 25.0, None), Some(50));
+        // Playing on below the lead it started with, down to a second's worth.
+        assert!(keeps_playing(true, 30, 30.0));
+        assert!(!keeps_playing(true, 29, 30.0));
+        assert!(!keeps_playing(false, 3000, 30.0));
         // Never more than what's left.
         assert_eq!(needed_lead(Some(30), Some(5.0), 25.0, None), Some(30));
         // Unknown speed: wait.
