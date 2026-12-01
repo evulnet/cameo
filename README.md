@@ -1,7 +1,8 @@
 # Cameo
 
 Play a video with the background removed, so the subject floats on your desktop
-in a transparent, always-on-top, click-through window.
+in a transparent, always-on-top, click-through window. Think a hi-res Clippy or Bonzi
+Buddy, but it's the host of your favorite podcast or YouTube video.
 
 Cameo separates the subject with [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting)
 (fast, real time), [MatAnyone 2](https://github.com/pq-yang/MatAnyone2) (much cleaner

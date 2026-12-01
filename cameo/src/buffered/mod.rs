@@ -78,6 +78,8 @@ struct State {
     loading: bool,
     /// Since when `loading` has been set.
     loading_since: Option<Instant>,
+    /// The thread reading the worker's results has ended (it stopped, or failed).
+    reader_done: bool,
     error: Option<String>,
     /// Where the video really ends, once the producer has decoded that far. The frame
     /// count from the container is only an estimate.
@@ -486,6 +488,9 @@ const REFINE_SECONDS: f64 = 3.0;
 pub(crate) const REFINE_MAX: u64 = 150;
 const REFINE_MIN: u64 = 12;
 
+/// MatAnyone 2 fails on frames smaller than this each way (64 x 64 does; 128 x 72 works).
+const MA2_MIN_SIDE: u32 = 72;
+
 /// What the worker's next result is for.
 enum Sent {
     /// A frame of the run.
@@ -508,6 +513,12 @@ fn produce(
     let mut source = FfmpegSource::open(video, decode)?;
     let info = source.info();
     let (w, h) = (info.width, info.height);
+    if w.min(h) < MA2_MIN_SIDE {
+        anyhow::bail!(
+            "the video is too small for MatAnyone 2 ({w}x{h}; it needs at least {MA2_MIN_SIDE} pixels each way): \
+             play it with RVM instead"
+        );
+    }
     // CAMEO_MA2_NO_REFINE=1 leaves runs' starts as they are, to compare.
     let refine_len = match std::env::var_os("CAMEO_MA2_NO_REFINE") {
         Some(_) => 0,
@@ -528,8 +539,9 @@ fn produce(
         // What's been sent to the worker, in order, so results can be matched up.
         let (sent_tx, sent_rx) = std::sync::mpsc::channel::<Sent>();
         let shared = shared.clone();
-        let reader =
-            std::thread::Builder::new().name("matanyone2-out".into()).spawn(move || -> anyhow::Result<()> {
+        shared.state.lock().unwrap().reader_done = false;
+        let reader = std::thread::Builder::new().name("matanyone2-out".into()).spawn(move || {
+            let read = || -> anyhow::Result<()> {
                 let mut alpha = vec![0; w as usize * h as usize];
                 for sent in sent_rx {
                     if !output.read(&mut alpha) {
@@ -566,7 +578,13 @@ fn produce(
                     }
                 }
                 Ok(())
-            })?;
+            };
+            let result = read();
+            // The producer may be waiting for a request, with everything sent.
+            shared.state.lock().unwrap().reader_done = true;
+            shared.wake.notify_all();
+            result
+        })?;
         Ok(Running { input, sent_tx, reader })
     };
     let mut running: Option<Running> = None;
@@ -624,13 +642,22 @@ fn produce(
                 if let Some(r) = st.request.take() {
                     break Some(Some(r));
                 }
-                if next.is_some() {
+                if next.is_some() || st.reader_done && running.is_some() {
                     break Some(None);
                 }
                 st = shared.wake.wait(st).unwrap();
             }
         };
         let Some(request) = request else { break Ok(()) };
+        // The worker stopped (it only does when told to, or when something went wrong).
+        if running.as_ref().is_some_and(|r| r.reader.is_finished()) {
+            let Running { reader, .. } = running.take().unwrap();
+            break match reader.join() {
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(())) => Err(lost()),
+                Err(_) => Err(anyhow::anyhow!("MatAnyone 2 reader panicked")),
+            };
+        }
         if let Some(from) = request {
             let start = shared.cache.first_missing(from);
             // Frames from the run's start up to `next` are matted or on their way back
@@ -1010,7 +1037,7 @@ mod tests {
         let clip = root.join("clip.mp4");
         assert!(
             Command::new("ffmpeg")
-                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=96x64:rate=25:duration=4"])
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=128x72:rate=25:duration=4"])
                 .args(["-g", "10", "-pix_fmt", "yuv420p"])
                 .arg(&clip)
                 .status()

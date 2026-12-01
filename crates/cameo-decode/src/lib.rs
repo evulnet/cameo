@@ -312,6 +312,8 @@ impl FfmpegSource {
             && (info.width, info.height) == (probed.width, probed.height)
             && matches!(stream.pix_fmt.as_str(), "yuv420p" | "yuvj420p")
             && !opts.host_memory
+            // NVDEC's and VideoToolbox's frames come as stored: ffmpeg turns them.
+            && stream.rotation.rem_euclid(360) == 0
             && std::env::var_os("CAMEO_NO_NVDEC").is_none();
         let nvdec = if wanted { nvdec_plan(&stream) } else { None };
         let video_offset = stream.video_offset();
@@ -635,9 +637,17 @@ struct StreamFacts {
     video_start: f64,
     /// The file's (its earliest stream's): ffmpeg counts frames from there.
     file_start: f64,
+    /// How far the picture is to be turned to show it (phones record that way), in
+    /// degrees, as ffprobe says it. ffmpeg turns it as it decodes.
+    rotation: i32,
 }
 
 impl StreamFacts {
+    /// Turned on its side: shown with its width and height swapped.
+    fn sideways(&self) -> bool {
+        self.rotation.rem_euclid(180) == 90
+    }
+
     fn video_offset(&self) -> f64 {
         (self.video_start - self.file_start).max(0.0)
     }
@@ -650,6 +660,7 @@ fn parse_facts(text: &str) -> StreamFacts {
         match line.split_once('=') {
             Some(("codec_name", v)) => facts.codec = v.trim().to_string(),
             Some(("pix_fmt", v)) => facts.pix_fmt = v.trim().to_string(),
+            Some(("rotation", v)) => facts.rotation = v.trim().parse::<f64>().map_or(0, |r| r.round() as i32),
             // The stream's comes first, then the file's.
             Some(("start_time", v)) => {
                 let t = v.trim().parse().unwrap_or(0.0);
@@ -675,7 +686,7 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<Probed> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt,color_space,color_range,start_time:stream_tags=alpha_mode:format=duration,start_time",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,codec_name,pix_fmt,color_space,color_range,start_time:stream_tags=alpha_mode:stream_side_data=rotation:format=duration,start_time",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -683,11 +694,37 @@ fn probe(path: &Path, opts: &DecodeOptions) -> Result<Probed> {
         .output()
         .map_err(|e| Error::Decode(launch_error("ffprobe", e)))?;
     if !out.status.success() {
-        return Err(Error::Decode(format!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        let said = String::from_utf8_lossy(&out.stderr);
+        log::debug!("ffprobe on {}: {}", path.display(), said.trim());
+        return Err(Error::Decode(unreadable(path, &said)));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let (info, retime) = parse_probe(&text)?;
-    Ok((info, parse_alpha(&text), retime, parse_colour(&text), parse_facts(&text)))
+    let (mut info, retime) = parse_probe(&text)?;
+    let facts = parse_facts(&text);
+    // The size it's shown at, which ffmpeg turns it to.
+    if facts.sideways() {
+        (info.width, info.height) = (info.height, info.width);
+    }
+    Ok((info, parse_alpha(&text), retime, parse_colour(&text), facts))
+}
+
+/// Why ffprobe couldn't read `path`, for people: from what it said (`said`).
+fn unreadable(path: &Path, said: &str) -> String {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "there's no such file".into(),
+        Err(e) => return format!("can't read the file: {e}"),
+        Ok(m) if m.is_dir() => return "it's a folder, not a video".into(),
+        Ok(m) if m.len() == 0 => return "the file is empty".into(),
+        Ok(_) => {}
+    }
+    let damaged = ["Invalid data found", "moov atom not found", "could not find codec parameters", "End of file"];
+    if damaged.iter().any(|d| said.contains(d)) {
+        return "it isn't a video that can be read: it may be damaged, or not completely downloaded or copied".into();
+    }
+    // Its last line says it best; the path in it is the caller's to show.
+    let last = said.trim().lines().last().unwrap_or("").to_string();
+    let last = last.replace(&path.display().to_string(), "").trim_start_matches([':', ' ']).to_string();
+    format!("ffprobe couldn't read it: {last}")
 }
 
 /// How the video's YUV maps to RGB, as ffmpeg would convert it: BT.601 when it doesn't say.
@@ -757,7 +794,7 @@ fn parse_probe(text: &str) -> Result<(StreamInfo, Option<String>)> {
     };
     match (width, height) {
         (Some(width), Some(height)) => Ok((StreamInfo { width, height, fps, frames }, retime)),
-        _ => Err(Error::Decode("no video stream found".into())),
+        _ => Err(Error::Decode("there's no video in it (only sound?)".into())),
     }
 }
 
@@ -1484,6 +1521,66 @@ mod tests {
         // Inside the gap, or the video's first frame: from the beginning.
         assert_eq!(seek_point(2, 30.0, 0.07), None);
         assert_eq!(seek_point(0, 30.0, 0.0), None);
+    }
+
+    #[test]
+    fn says_why_a_file_cant_be_read() {
+        let dir = std::env::temp_dir().join(format!("cameo-unreadable-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (empty, junk) = (dir.join("empty.mp4"), dir.join("junk.mp4"));
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&junk, b"not a video").unwrap();
+        assert_eq!(unreadable(&dir.join("gone.mp4"), ""), "there's no such file");
+        assert_eq!(unreadable(&empty, ""), "the file is empty");
+        assert_eq!(unreadable(&dir, ""), "it's a folder, not a video");
+        let said = format!(
+            "[mov,mp4 @ 0x1] moov atom not found\n{}: Invalid data found when processing input",
+            junk.display()
+        );
+        assert!(unreadable(&junk, &said).contains("may be damaged"));
+        let said = format!("{}: Something else", junk.display());
+        assert_eq!(unreadable(&junk, &said), "ffprobe couldn't read it: Something else");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A video recorded on its side (a phone's) comes out turned the way it's shown.
+    /// Skipped without ffmpeg.
+    #[test]
+    fn turns_rotated_videos() {
+        let dir = std::env::temp_dir().join(format!("cameo-rotation-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (flat, turned) = (dir.join("flat.mp4"), dir.join("turned.mp4"));
+        let made = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x36:rate=10:duration=1"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&flat)
+            .status()
+            .is_ok_and(|s| s.success())
+            && Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-display_rotation", "90", "-i"])
+                .arg(&flat)
+                .args(["-c", "copy"])
+                .arg(&turned)
+                .status()
+                .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("ffmpeg (with -display_rotation) not found; skipping");
+            return;
+        }
+        for yuv in [false, true] {
+            let opts = DecodeOptions { yuv, ..Default::default() };
+            let info = probe_video(&turned, &opts).unwrap().info;
+            assert_eq!((info.width, info.height), (36, 64));
+            let mut src = FfmpegSource::open(&turned, opts).unwrap();
+            let frame = src.next_frame().unwrap().unwrap();
+            assert_eq!((frame.width, frame.height), (36, 64));
+            let mut n = 1;
+            while src.next_frame().unwrap().is_some() {
+                n += 1;
+            }
+            assert_eq!(n, 10);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With loop_ahead, going back to the start after the end gives the first frame again,
