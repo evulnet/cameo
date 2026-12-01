@@ -53,7 +53,21 @@ if (-not (Test-Path $uv)) {
 $py = "$Dest\venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
     Step "Installing Python 3.12"
-    Run $uv venv --quiet --python 3.12 "$Dest\venv"
+    # Its output is shown only if Python didn't install, as the junction error below is expected.
+    $ErrorActionPreference = "Continue"
+    $out = & $uv python install --quiet 3.12 2>&1
+    $ErrorActionPreference = "Stop"
+    # uv links cpython-3.12-* to the full version with a junction, and the venv would go
+    # through it. Windows refuses to traverse a junction a standard user made when the
+    # process is under RedirectionGuard (seen over SSH: "untrusted mount point (os error
+    # 448)", astral-sh/uv#19616). We don't need uv's patch upgrades, so remove the junction
+    # and point the venv at the real folder.
+    $dirs = Get-ChildItem "$Dest\python" -Directory -Filter "cpython-3.12*"
+    $dirs | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | ForEach-Object { $_.Delete() }
+    $real = $dirs | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        Sort-Object { [version]($_.Name -replace '^cpython-([\d.]+)-.*$', '$1') } | Select-Object -Last 1
+    if (-not $real) { $out | Write-Host; throw "uv didn't install Python 3.12 in $Dest\python" }
+    Run $uv venv --quiet --python "$($real.FullName)\python.exe" "$Dest\venv"
 }
 
 if (-not $Torch) { $Torch = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { "cu128" } else { "cpu" } }
@@ -99,7 +113,9 @@ if (-not ((Test-Path $stamp) -and ((Get-Content $stamp) -eq $Commit))) {
 
 Step "Downloading MatAnyone 2's weights (about 500 MB)"
 $env:PYTHONPATH = $src
-Run $py -c "from huggingface_hub import snapshot_download; snapshot_download('PeiqingYang/MatAnyone2')"
+# As real files, not symlinks into the cache's blobs: like uv's junction above, a symlink a
+# standard user made can't be followed under RedirectionGuard ("Invalid argument").
+Run $py -c "import huggingface_hub.file_download as f; f.are_symlinks_supported = lambda *a, **k: False; from huggingface_hub import snapshot_download; snapshot_download('PeiqingYang/MatAnyone2')"
 Run $py -c "import importlib.util as u, torch, matanyone2; print('PyTorch', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| Triton:', bool(u.find_spec('triton')), '| TensorRT:', bool(u.find_spec('torch_tensorrt')))"
 
 # The venv's files are copies or hard links of what's in the cache, so it can go.
