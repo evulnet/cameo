@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "cameo"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cameo-audio",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cameo-core",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "log",
  "thiserror 2.0.21",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-decode"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cameo-core",
  "log",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-matte"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cameo-core",
  "log",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-overlay"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cameo-core",
