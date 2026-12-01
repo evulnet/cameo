@@ -23,6 +23,10 @@ pub struct Settings {
     pub ma2_python: Option<PathBuf>,
     pub ma2_source: Option<PathBuf>,
     pub ma2_size: u32,
+    /// Matte 50 and 60 fps videos at half their frame rate (see `cameo play --help`).
+    pub ma2_half_rate: bool,
+    /// Start playing after matting ahead this many seconds at most (see `--buffer-max`).
+    pub buffer_max: Option<f64>,
     pub cache_dir: Option<PathBuf>,
     /// Keep MatAnyone 2's matte cache under this size, deleting what was played longest ago.
     pub cache_limit_gb: f64,
@@ -86,6 +90,8 @@ impl Default for Settings {
             ma2_python: None,
             ma2_source: None,
             ma2_size: 720,
+            ma2_half_rate: false,
+            buffer_max: None,
             cache_dir: None,
             cache_limit_gb: 10.0,
             stand: "start".into(),

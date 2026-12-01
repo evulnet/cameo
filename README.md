@@ -68,6 +68,10 @@ the launcher's detailed log (or pass `--debug`): it adds what Cameo and ffmpeg w
 Then **About → Copy diagnostics** in the launcher copies the versions, GPU, settings and the
 end of the log, with your videos' names and folders masked, to paste into the report.
 About also frees up space: the matte cache, and MatAnyone 2's environment (about 6 GB).
+The right-click menu, the Start menu entry and the launcher's Play button all run the same
+`cameow.exe play`, so they all use the launcher's current settings: a change there applies
+to the next video you open any of those ways. Options given on a command line win over the
+settings for that run, but aren't saved.
 When it opens, the launcher asks GitHub which release is the newest (one request, with the
 system's `curl`) and says so above the playlist if there's a newer one; turn that off in About.
 
@@ -277,8 +281,10 @@ the launcher).
   starting from its own matte by then (`CAMEO_MA2_NO_REFINE=1` turns this off).
 - When matting is slower than the video, how long the first wait is depends on the
   video's length: with matting at 70% of real time, playing to the end needs about a third
-  of the remaining video matted first. `--buffer-max 60` starts after at most a minute,
-  buffering again later if needed.
+  of the remaining video matted first. Even a little slower than real time adds up on a
+  long video: 90% of real time, on a 100-minute 60 fps video, is about a 9-minute wait. Two
+  advanced options, both off by default, help (see [Speed and quality](#speed-and-quality-what-to-adjust)):
+  matting 50 and 60 fps videos at half their frame rate, and a limit on the wait.
 - `--ma2-size` sets the resolution MatAnyone 2 works at (the shorter side, default 720).
 - **Matte ahead** in a video's or folder's menu in the launcher (or `cameo prepare VIDEOS...`,
   with files, folders or playlists) mattes it now, so it plays without buffering later.
@@ -336,6 +342,47 @@ level). `CAMEO_MA2_RGB=1` sends RGB, to compare.
 
 MatAnyone 2 is under the [NTU S-Lab License 1.0](https://github.com/pq-yang/MatAnyone2/blob/main/LICENSE.txt):
 **non-commercial use only**. It isn't bundled with Cameo; the setup script downloads it.
+
+## Speed and quality: what to adjust
+
+Everything that trades speed for quality, in one place. Most are launcher settings (in
+its Advanced section unless the table says Playback or Matting) as well as command-line
+options (see `cameo play --help`); options you don't give on the command line come from
+the launcher's settings.
+The defaults suit an NVIDIA RTX card; on a slower GPU, or a Mac, the first few are the
+ones that matter.
+
+**Either kind of matting**
+
+| Lever | Faster or lighter when | What it costs |
+|---|---|---|
+| **Matting** (Matting; `--matte`) | `rvm` is real time almost anywhere; `matanyone2` is far sharper but needs a strong GPU and mattes ahead; `chroma` (green screen) costs nothing | RVM leaves a soft halo of background around the subject |
+| **Decoding: On the GPU** (Playback; `--hwdec auto`, the default) | On: the GPU's video decoder decodes, leaving the CPU free | Nothing, normally. Turn it off (`--hwdec off`) if a video shows glitches, or if a GPU's decoder doesn't handle the codec |
+| **Width** (`--width W`) | A smaller width decodes and mattes fewer pixels | The video itself plays at that resolution, so the subject is softer on screen |
+
+**RVM**
+
+| Lever | Faster or lighter when | What it costs |
+|---|---|---|
+| **Accelerator** (`--accel`) | `auto` picks the first that works of TensorRT, CUDA, DirectML (Windows) and Core ML (macOS), then the CPU | TensorRT needs a specialized model (below), and builds an engine the first time for each (a minute or two). See [GPU acceleration](#gpu-acceleration) |
+| **Model** (`--model`) | A [specialized model](#specialized-models-much-faster-on-gpus) for one resolution is several times faster on GPUs, and fp16 slightly faster again | Other video sizes are scaled to fit it. fp16 differs a little at about 0.1% of soft-edge pixels |
+| **Downsample ratio** (`--ratio`) | Lower finds the subject at a coarser resolution, then refines the edges at full size | Too low misses thin things (fingers, hair); picked from the frame size by default |
+
+**MatAnyone 2**
+
+| Lever | Faster or lighter when | What it costs |
+|---|---|---|
+| **Detail** (Matting; `--ma2-size`) | Lower: 720 (the default) is more than twice as fast as 1080, and 540 about 1.7× faster again | Below 720, edges get slightly softer. It's the shorter side of the frames MatAnyone 2 sees; the video still plays at its own resolution |
+| **TensorRT** (**Add TensorRT** under Matting; `cameo setup-matanyone2 --tensorrt`) | Installed: about 40% faster on NVIDIA, and it uses the least CPU | About 3 GB to download, 300 MB of engines per frame size (built in the background the first time), and a little more GPU memory |
+| **50/60 fps videos: Matte at half the frame rate** (`--ma2-half-rate`) | On: MatAnyone 2 mattes every other frame of videos over 40 fps, and the frames between get the average of the mattes either side. About 1.6× faster (40 s of 1080p60 on an RTX 5070 Ti: 30 s instead of 49 s), which is often the difference between starting at once and waiting minutes | In fast movement (a hand waved quickly), an edge can look slightly doubled for a frame. Videos of 30 fps or less aren't affected. The matte is cached apart from the full-rate one, so switching mattes the video again |
+| **Matting ahead: Wait at most** (`--buffer-max SECONDS`) | On: playback starts after at most that long instead of waiting until it can play to the end without stopping | When the lead runs out, playback stops to matte ahead again: on a video matted at 90% of real time with a 30 s limit, a pause of about 30 s every five minutes or so |
+| **Matte ahead** (a video's menu in the playlist; `cameo prepare`) | Matting before you watch: it then plays with no wait at all | The time to matte it, and disk space: about 40 KB per 1080p frame (over 8 GB for an hour at 60 fps) |
+| **Matte cache: Keep up to** (`cache_limit_gb` in `settings.toml`) | Bigger keeps more videos matted for next time | Disk space |
+| **Going back over a run's start** (`CAMEO_MA2_NO_REFINE=1` turns it off) | Off saves matting about 3 seconds of frames again after each seek | The first frames after a seek keep RVM's rougher first guess |
+| **Edge clean-up** (Matting; `--edge-cleanup`) | Free when playing (it runs on the GPU as frames are drawn) | Slower to save a transparent video, where it runs on the CPU |
+
+Other settings (the size on screen, the shadow, the edge softness) are drawn by the
+overlay on the GPU and cost next to nothing.
 
 ## Touch-ups
 

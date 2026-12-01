@@ -139,13 +139,20 @@ struct Ma2Args {
     #[arg(long, env = "CAMEO_MA2_SOURCE")]
     ma2_source: Option<PathBuf>,
     /// Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at
-    /// three times the speed [default: 720].
+    /// more than twice the speed [default: 720].
     #[arg(long)]
     ma2_size: Option<u32>,
-    /// Start playing after buffering this many seconds at most, even if playback will
-    /// have to stop and buffer again later. By default it waits until it can play to the
-    /// end without stopping.
-    #[arg(long)]
+    /// Matte videos of more than 40 fps (50 and 60) at half their frame rate: MatAnyone 2
+    /// sees every other frame, and the frames between get the average of the mattes either
+    /// side. About 1.6 times as fast; edges can look a little doubled in fast movement. The
+    /// matte is cached apart from the full-rate one [default: the launcher's setting, off].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    ma2_half_rate: Option<bool>,
+    /// Start playing after matting ahead for this many seconds at most, even if playback
+    /// will have to stop and matte ahead again later. Without it, playback waits until it
+    /// can play to the end without stopping, which for a long video matting a little
+    /// slower than real time can be many minutes [default: the launcher's setting, none].
+    #[arg(long, value_name = "SECONDS")]
     buffer_max: Option<f64>,
     /// Where to keep matted frames (default: the user cache directory, or $CAMEO_CACHE).
     #[arg(long)]
@@ -329,6 +336,7 @@ struct Matte {
     ma2_python: Option<PathBuf>,
     ma2_source: Option<PathBuf>,
     ma2_size: u32,
+    ma2_half_rate: bool,
     buffer_max: Option<f64>,
     cache_dir: Option<PathBuf>,
     cache_limit_gb: f64,
@@ -346,7 +354,8 @@ impl MatteArgs {
             ma2_python: self.ma2.ma2_python.clone().or_else(|| s.ma2_python.clone()),
             ma2_source: self.ma2.ma2_source.clone().or_else(|| s.ma2_source.clone()),
             ma2_size: self.ma2.ma2_size.unwrap_or(s.ma2_size),
-            buffer_max: self.ma2.buffer_max,
+            ma2_half_rate: self.ma2.ma2_half_rate.unwrap_or(s.ma2_half_rate),
+            buffer_max: self.ma2.buffer_max.or(s.buffer_max).filter(|b| *b > 0.0),
             cache_dir: self.ma2.cache_dir.clone().or_else(|| s.cache_dir.clone()),
             cache_limit_gb: s.cache_limit_gb,
         }
@@ -549,6 +558,7 @@ fn buffer_options(args: &Matte) -> Option<buffered::BufferOptions> {
         cache_root,
         cache_limit: (args.cache_limit_gb > 0.0).then_some((args.cache_limit_gb * 1e9) as u64),
         max_wait: args.buffer_max.map(Duration::from_secs_f64),
+        half_rate: args.ma2_half_rate,
         gpu_edges: false,
     })
 }

@@ -110,7 +110,7 @@ struct MatteStatus {
 #[derive(Default)]
 struct StatusShared {
     /// For which cache and size `matted` is.
-    of: Option<(PathBuf, u32)>,
+    of: Option<(PathBuf, u32, bool)>,
     /// Each playlist entry's videos (a folder's, a playlist's).
     videos: HashMap<PathBuf, Vec<PathBuf>>,
     /// `None`: nothing matted. Videos whose cache was in use, or that couldn't be read,
@@ -123,6 +123,7 @@ struct StatusJob {
     entries: Vec<PathBuf>,
     cache_root: PathBuf,
     max_size: u32,
+    half_rate: bool,
 }
 
 /// How much of a playlist entry is matted.
@@ -150,7 +151,7 @@ impl MatteStatus {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
-                    let of = Some((job.cache_root.clone(), job.max_size));
+                    let of = Some((job.cache_root.clone(), job.max_size, job.half_rate));
                     {
                         let mut st = s.lock().unwrap();
                         if st.of != of {
@@ -162,7 +163,7 @@ impl MatteStatus {
                         let videos = playlist::expand(std::slice::from_ref(entry)).unwrap_or_default();
                         s.lock().unwrap().videos.insert(entry.clone(), videos.clone());
                         for v in videos {
-                            if let Ok(m) = buffered::matted(&v, &job.cache_root, job.max_size) {
+                            if let Ok(m) = buffered::matted(&v, &job.cache_root, job.max_size, job.half_rate) {
                                 s.lock().unwrap().matted.insert(v, m);
                             }
                         }
@@ -421,6 +422,7 @@ impl Launcher {
             entries: self.settings.playlist.clone(),
             cache_root: cache_root(&self.settings),
             max_size: self.settings.ma2_size,
+            half_rate: self.settings.ma2_half_rate,
         };
         // While matting ahead, the video it's on is followed live; the rest now and then.
         let again = self.render.as_ref().is_some_and(|r| r.output.is_none())
@@ -1249,7 +1251,7 @@ impl Launcher {
             if s.matte == MatteKind::Matanyone2 {
                 ui.label("Detail");
                 ui.add(egui::Slider::new(&mut s.ma2_size, 360..=1080).step_by(60.0).suffix(" px")).on_hover_text(
-                    "Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at twice the speed.",
+                    "Shorter side of the frames MatAnyone 2 sees. 720 is nearly as sharp as 1080 at more than twice the speed. See the README's \"Speed and quality\" for everything that trades one for the other.",
                 );
                 ui.end_row();
             }
@@ -1343,6 +1345,28 @@ impl Launcher {
             ui.end_row();
             ui.label("MA2 source");
             path_field(ui, &mut s.ma2_source, "the one set up (automatic)", true);
+            ui.end_row();
+            ui.label("50/60 fps videos");
+            ui.checkbox(&mut s.ma2_half_rate, "Matte at half the frame rate").on_hover_text(
+                "MatAnyone 2 mattes every other frame, and the frames between get the average of the mattes either side. \
+                 About 1.6 times as fast, so long 60 fps videos start much sooner; edges can look a little doubled in fast \
+                 movement. Videos of 30 fps or less aren't affected. Matted again if they were matted the other way.",
+            );
+            ui.end_row();
+            ui.label("Matting ahead");
+            ui.horizontal(|ui| {
+                let mut capped = s.buffer_max.is_some();
+                let tip = "By default, when matting is slower than the video, Cameo mattes far enough ahead to play to \
+                           the end without stopping, which for a long video can take minutes. With a limit, it starts \
+                           after at most that long, and stops to matte ahead again when it runs out.";
+                if ui.checkbox(&mut capped, "Wait at most").on_hover_text(tip).changed() {
+                    s.buffer_max = capped.then_some(30.0);
+                }
+                if let Some(b) = &mut s.buffer_max {
+                    ui.add(egui::Slider::new(b, 5.0..=300.0).logarithmic(true).suffix(" s").fixed_decimals(0))
+                        .on_hover_text(tip);
+                }
+            });
             ui.end_row();
 
             ui.label("Matte cache");

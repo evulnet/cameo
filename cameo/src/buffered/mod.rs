@@ -34,6 +34,10 @@ pub struct BufferOptions {
     /// Start playing after at most this long, even if playback will have to stop and
     /// buffer again later. `None` waits until it can play to the end without stopping.
     pub max_wait: Option<Duration>,
+    /// Matte videos above `HALF_RATE_ABOVE` fps at half their frame rate (every other
+    /// frame), the frames between getting the average of the mattes either side: about
+    /// 1.6 times as fast (decoding is still every frame), at the cost of edges that can look a little doubled in fast movement.
+    pub half_rate: bool,
     /// Leave estimating the subject's colour at soft edges to the overlay (on the GPU):
     /// frames are marked `edges` instead.
     pub gpu_edges: bool,
@@ -117,7 +121,11 @@ impl Buffered {
         let yuv = std::env::var_os("CAMEO_MA2_RGB").is_none();
         let decode = DecodeOptions { yuv, cuda: false, host_memory: true, loop_ahead: false, ..decode };
         let info = source.info();
-        let key = cache_key(video, &info, source.retimed(), opts.worker.max_size)?;
+        let half = opts.half_rate && info.fps > HALF_RATE_ABOVE;
+        if half {
+            log::info!("matting at half the frame rate ({:.0} fps)", info.fps / 2.0);
+        }
+        let key = cache_key(video, &info, source.retimed(), opts.worker.max_size, half)?;
         let path = opts.cache_root.join(key).join("alpha.cache");
         let cache = AlphaCache::open(&path, info.width, info.height)?;
         housekeeping::touch(&path);
@@ -154,7 +162,7 @@ impl Buffered {
             let video = video.to_path_buf();
             let worker = opts.worker.clone();
             std::thread::Builder::new().name("matanyone2".into()).spawn(move || {
-                let result = produce(&shared, &video, decode, seed, &worker);
+                let result = produce(&shared, &video, decode, seed, &worker, half);
                 let mut st = shared.state.lock().unwrap();
                 st.loading = false;
                 if let Err(e) = result {
@@ -496,12 +504,31 @@ const MA2_MIN_SIDE: u32 = 72;
 
 /// What the worker's next result is for.
 enum Sent {
-    /// A frame of the run.
-    Frame(u64),
+    /// A frame of the run; with `fill`, the one before it was skipped (half rate), and gets
+    /// the average of this one's matte and the one before that.
+    Frame { index: u64, fill: bool },
     /// A frame before the gap a run is for, sent only to settle the model (see `warm_until`).
     LeadIn,
     /// A frame of the start of the run from `run`, gone back over; `run` itself comes last.
-    Refined { index: u64, run: u64 },
+    /// With `fill`, the one after it was skipped (half rate), and gets the average of this
+    /// one's matte and the one after that.
+    Refined { index: u64, run: u64, fill: bool },
+}
+
+/// `half_rate` applies to videos faster than this (50 and 60 fps, not 30).
+pub(crate) const HALF_RATE_ABOVE: f64 = 40.0;
+
+/// Puts the average of `alpha` and frame `other`'s matte in as frame `index` (between
+/// them), or `alpha` itself if `other` isn't there.
+fn fill_between(cache: &AlphaCache, index: u64, other: u64, alpha: &[u8], scratch: &mut [u8]) -> anyhow::Result<()> {
+    if cache.get(other, scratch)? {
+        for (s, a) in scratch.iter_mut().zip(alpha) {
+            *s = (*s as u16 + *a as u16).div_ceil(2) as u8;
+        }
+        cache.insert(index, scratch)
+    } else {
+        cache.insert(index, alpha)
+    }
 }
 
 /// The producer: keeps the worker busy matting frames from the last requested position
@@ -512,6 +539,7 @@ fn produce(
     decode: DecodeOptions,
     mut seed: Box<dyn Matter>,
     cfg: &WorkerConfig,
+    half: bool,
 ) -> anyhow::Result<()> {
     let mut source = FfmpegSource::open(video, decode)?;
     let info = source.info();
@@ -546,15 +574,23 @@ fn produce(
         let reader = std::thread::Builder::new().name("matanyone2-out".into()).spawn(move || {
             let read = || -> anyhow::Result<()> {
                 let mut alpha = vec![0; w as usize * h as usize];
+                let mut scratch = alpha.clone();
                 for sent in sent_rx {
                     if !output.read(&mut alpha) {
                         anyhow::bail!("the MatAnyone 2 worker stopped; see its messages above");
                     }
                     match sent {
-                        Sent::Frame(index) => {
+                        Sent::Frame { index, fill } => {
+                            if fill {
+                                fill_between(&shared.cache, index - 1, index - 2, &alpha, &mut scratch)?;
+                            }
                             shared.cache.insert(index, &alpha)?;
                             let mut st = shared.state.lock().unwrap();
+                            // In frames of the video, so it compares with its frame rate.
                             st.matted(Instant::now());
+                            if fill {
+                                st.matted(Instant::now());
+                            }
                             if index.is_multiple_of(100)
                                 && let Some(fps) = st.rate.fps()
                             {
@@ -570,8 +606,11 @@ fn produce(
                             st.led_in += 1;
                             st.matted(Instant::now());
                         }
-                        Sent::Refined { index, run } => {
+                        Sent::Refined { index, run, fill } => {
                             shared.cache.insert(index, &alpha)?;
+                            if fill {
+                                fill_between(&shared.cache, index + 1, index + 2, &alpha, &mut scratch)?;
+                            }
                             let mut st = shared.state.lock().unwrap();
                             st.refined += 1;
                             if index == run && st.refining.as_ref().is_some_and(|r| r.start == run) {
@@ -604,36 +643,76 @@ fn produce(
     // aren't gone back over). A run going back over its start needs more frames than a
     // short gap has.
     let mut warm_until = 0;
+    // The frames of the run sent so far, while its start is still to be gone back over.
+    let mut run_sent: Vec<u64> = Vec::new();
+    // At half rate, a frame of the run skipped, until the next one's sent; sent itself if
+    // the run ends first (so it doesn't end in a gap).
+    let mut skipped: Option<(u64, Frame)> = None;
     let mut rgb = vec![0u8; w as usize * h as usize * 3];
     let lost = || anyhow::anyhow!("lost the MatAnyone 2 reader");
-    // Ends the run from `run_start`, which got to `next - 1`: goes back over its start if it's still to be.
-    let finish =
-        |running: &mut Option<Running>, to_refine: &mut bool, run_start: u64, next: u64| -> anyhow::Result<()> {
-            if !std::mem::take(to_refine) {
-                return Ok(());
+    // Ends the run from `run_start`, which sent `sent`: goes back over its start if it's still to be.
+    let finish = |running: &mut Option<Running>,
+                  to_refine: &mut bool,
+                  run_start: u64,
+                  sent: &mut Vec<u64>|
+     -> anyhow::Result<()> {
+        let sent = std::mem::take(sent);
+        if !std::mem::take(to_refine) {
+            return Ok(());
+        }
+        let Some(Running { input, sent_tx, .. }) = running else { return Ok(()) };
+        let last = sent.last().copied().unwrap_or(run_start);
+        // All but the last, which the worker goes back from.
+        let n = sent.len().saturating_sub(1) as u64;
+        if n < REFINE_MIN {
+            let mut st = shared.state.lock().unwrap();
+            if st.refining.as_ref().is_some_and(|r| r.start == run_start) {
+                st.refining = None;
             }
-            let Some(Running { input, sent_tx, .. }) = running else { return Ok(()) };
-            let last = next.saturating_sub(1);
-            let n = last.saturating_sub(run_start);
-            if n < REFINE_MIN {
-                let mut st = shared.state.lock().unwrap();
-                if st.refining.as_ref().is_some_and(|r| r.start == run_start) {
-                    st.refining = None;
+            return Ok(());
+        }
+        log::debug!(
+            "going back over {} to {}",
+            format_time(run_start as f64 / info.fps),
+            format_time(last as f64 / info.fps)
+        );
+        shared.state.lock().unwrap().refining = Some(run_start..last);
+        input.refine(w, h, n as u32)?;
+        for pair in sent.windows(2).rev() {
+            let (index, after) = (pair[0], pair[1]);
+            sent_tx.send(Sent::Refined { index, run: run_start, fill: after == index + 2 }).map_err(|_| lost())?;
+        }
+        Ok(())
+    };
+    // Sends `frame` (number `index`) to the worker.
+    let send = |input: &mut worker::WorkerInput, rgb: &mut Vec<u8>, frame: &Frame| -> anyhow::Result<()> {
+        match &frame.yuv {
+            Some(yuv) => input.yuv_frame(w, h, yuv),
+            // (A video with its own alpha comes as RGBA.)
+            None => {
+                for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
+                    dst.copy_from_slice(&src[..3]);
                 }
-                return Ok(());
+                input.frame(w, h, rgb)
             }
-            log::debug!(
-                "going back over {} to {}",
-                format_time(run_start as f64 / info.fps),
-                format_time(last as f64 / info.fps)
-            );
-            shared.state.lock().unwrap().refining = Some(run_start..last);
-            input.refine(w, h, n as u32)?;
-            for index in (run_start..last).rev() {
-                sent_tx.send(Sent::Refined { index, run: run_start }).map_err(|_| lost())?;
-            }
-            Ok(())
-        };
+        }
+    };
+    // Sends the skipped frame, if there is one: the run ends before the frame after it.
+    let flush = |running: &mut Option<Running>,
+                 skipped: &mut Option<(u64, Frame)>,
+                 rgb: &mut Vec<u8>,
+                 run_sent: &mut Vec<u64>,
+                 to_refine: bool|
+     -> anyhow::Result<()> {
+        let Some((index, frame)) = skipped.take() else { return Ok(()) };
+        let Some(Running { input, sent_tx, .. }) = running else { return Ok(()) };
+        send(input, rgb, &frame)?;
+        sent_tx.send(Sent::Frame { index, fill: false }).map_err(|_| lost())?;
+        if to_refine {
+            run_sent.push(index);
+        }
+        Ok(())
+    };
     let result = loop {
         // Follow the player's latest seek.
         let request = {
@@ -672,11 +751,13 @@ fn produce(
             if !carry_on {
                 // Playback is elsewhere now, but the run's start is gone back over first
                 // anyway: left rough, it would stay that way in the cache.
-                if let Some(n) = next
-                    && let Err(e) = finish(&mut running, &mut to_refine, run_start, n)
+                if next.is_some()
+                    && let Err(e) = flush(&mut running, &mut skipped, &mut rgb, &mut run_sent, to_refine)
+                        .and_then(|_| finish(&mut running, &mut to_refine, run_start, &mut run_sent))
                 {
                     break Err(e);
                 }
+                skipped = None;
                 next = Some(start);
                 seeded = false;
                 warm_until = 0;
@@ -685,7 +766,9 @@ fn produce(
         let Some(index) = next else { continue };
         let lead_in = index < warm_until;
         if shared.state.lock().unwrap().end.is_some_and(|e| index >= e) {
-            if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
+            if let Err(e) = flush(&mut running, &mut skipped, &mut rgb, &mut run_sent, to_refine)
+                .and_then(|_| finish(&mut running, &mut to_refine, run_start, &mut run_sent))
+            {
                 break Err(e);
             }
             next = None;
@@ -693,7 +776,9 @@ fn produce(
         }
         if !lead_in && shared.cache.contains(index) {
             // Ran into frames matted earlier: carry on after them.
-            if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
+            if let Err(e) = flush(&mut running, &mut skipped, &mut rgb, &mut run_sent, to_refine)
+                .and_then(|_| finish(&mut running, &mut to_refine, run_start, &mut run_sent))
+            {
                 break Err(e);
             }
             next = Some(shared.cache.first_missing(index));
@@ -717,7 +802,9 @@ fn produce(
         }
         let Some(frame) = source.next_frame()? else {
             // The end of the video (possibly earlier than its estimated length).
-            if let Err(e) = finish(&mut running, &mut to_refine, run_start, index) {
+            if let Err(e) = flush(&mut running, &mut skipped, &mut rgb, &mut run_sent, to_refine)
+                .and_then(|_| finish(&mut running, &mut to_refine, run_start, &mut run_sent))
+            {
                 break Err(e);
             }
             let mut st = shared.state.lock().unwrap();
@@ -755,28 +842,32 @@ fn produce(
             drop(st);
             seeded = true;
             run_start = index;
+            run_sent.clear();
+            skipped = None;
+        }
+        // At half rate, every other frame of the run is skipped (by number, so the same
+        // ones whichever run they're in), but not its first, nor lead-ins.
+        let first = index == run_start || index == warm_until;
+        if half && !lead_in && !first && index % 2 == 1 {
+            skipped = Some((index, frame));
+            next = Some(index + 1);
+            continue;
         }
         let Some(Running { input, sent_tx, .. }) = running.as_mut() else { unreachable!("seeded without a worker") };
-        let sent = match &frame.yuv {
-            Some(yuv) => input.yuv_frame(w, h, yuv),
-            // (A video with its own alpha comes as RGBA.)
-            None => {
-                for (dst, src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(frame.rgba.as_chunks::<4>().0) {
-                    dst.copy_from_slice(&src[..3]);
-                }
-                input.frame(w, h, &rgb)
-            }
-        };
-        if let Err(e) = sent {
+        if let Err(e) = send(input, &mut rgb, &frame) {
             break Err(e);
         }
-        if sent_tx.send(if lead_in { Sent::LeadIn } else { Sent::Frame(index) }).is_err() {
+        let fill = skipped.take().is_some_and(|(s, _)| s + 1 == index);
+        if sent_tx.send(if lead_in { Sent::LeadIn } else { Sent::Frame { index, fill } }).is_err() {
             break Err(lost());
+        }
+        if to_refine && !lead_in {
+            run_sent.push(index);
         }
         next = Some(index + 1);
         if to_refine
             && index - run_start >= refine_len
-            && let Err(e) = finish(&mut running, &mut to_refine, run_start, index + 1)
+            && let Err(e) = finish(&mut running, &mut to_refine, run_start, &mut run_sent)
         {
             break Err(e);
         }
@@ -863,14 +954,14 @@ fn scale_plane(plane: &[u8], w: u32, h: u32, to_w: u32, to_h: u32) -> Vec<u8> {
 
 /// Identifies a video and the settings its matte depends on, so the cache is reused only
 /// when it would give the same result.
-fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, max_size: u32) -> anyhow::Result<String> {
+fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, max_size: u32, half: bool) -> anyhow::Result<String> {
     let path = std::path::absolute(video)?;
     let meta = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     let text = format!(
         // v2: from v1, runs started by a seek could be a frame out (ffmpeg put an extra
         // frame in after some seeks), and the matte from them with it.
-        "{}|{}|{:?}|{}x{}|matanyone2|{}|v2{}",
+        "{}|{}|{:?}|{}x{}|matanyone2|{}|v2{}{}",
         path.display(),
         meta.len(),
         modified.map(|d| d.as_secs()),
@@ -879,7 +970,8 @@ fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, max_size: u32) -> a
         max_size,
         // Variable frame rate videos used to be decoded with repeated frames, so the
         // frame numbers of a cache from then don't match.
-        if retimed { "|retimed" } else { "" }
+        if retimed { "|retimed" } else { "" },
+        if half { "|half" } else { "" }
     );
     // FNV-1a: stable across Rust versions, unlike DefaultHasher.
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -904,8 +996,8 @@ fn read_end(cache_file: &Path) -> Option<u64> {
     std::fs::read_to_string(cache_file.with_file_name(END_FILE)).ok().and_then(|t| t.trim().parse().ok())
 }
 
-/// How much of a video is matted already, for MatAnyone 2 at `max_size` with its cache in
-/// `cache_root`.
+/// How much of a video is matted already, for MatAnyone 2 at `max_size` (and `half_rate`,
+/// see [`BufferOptions::half_rate`]) with its cache in `cache_root`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Matted {
     pub frames: u64,
@@ -924,10 +1016,10 @@ impl Matted {
 /// How much of `video` is matted, as it would be played on its own (frames of its own
 /// size). `Ok(None)` for none; an error if the cache is in use (by playback, or matting
 /// ahead) or the video can't be read.
-pub fn matted(video: &Path, cache_root: &Path, max_size: u32) -> anyhow::Result<Option<Matted>> {
+pub fn matted(video: &Path, cache_root: &Path, max_size: u32, half_rate: bool) -> anyhow::Result<Option<Matted>> {
     let probe = cameo_decode::probe_video(video, &DecodeOptions::default())?;
     let info = probe.info;
-    let key = cache_key(video, &info, probe.retimed, max_size)?;
+    let key = cache_key(video, &info, probe.retimed, max_size, half_rate && info.fps > HALF_RATE_ABOVE)?;
     let file = cache_root.join(key).join("alpha.cache");
     let Some(frames) = cache::count(&file, info.width, info.height)? else { return Ok(None) };
     Ok(Some(Matted { frames, total: read_end(&file).or(info.frames) }))
@@ -1060,6 +1152,7 @@ mod tests {
             cache_root: root.join(cache),
             cache_limit: None,
             max_wait: None,
+            half_rate: false,
             // Played as YUV, as the worker is sent it, for `check`.
             gpu_edges: true,
         };
@@ -1174,6 +1267,92 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(format!("{err:#}").contains("MatAnyone 2"), "{err:#}");
+        drop(b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// At half rate, every other frame goes to the worker and the ones between get the
+    /// average of the mattes either side; a run's first and last frames are matted.
+    #[test]
+    fn mattes_at_half_rate() {
+        let Some(python) = python() else { return };
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("cameo-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=128x72:rate=50:duration=6"])
+                .args(["-g", "10", "-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let opts = BufferOptions {
+            worker: WorkerConfig {
+                python: python.into(),
+                source: None,
+                hf_home: None,
+                max_size: 720,
+                script_dir: root.join("worker"),
+                script: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ma2_worker.py")),
+            },
+            cache_root: root.join("cache"),
+            cache_limit: None,
+            max_wait: None,
+            half_rate: true,
+            gpu_edges: true,
+        };
+        // From an odd frame, to the end.
+        let start = 41;
+        let decode = DecodeOptions { start_frame: start, ..Default::default() };
+        let mut b = Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), opts).unwrap();
+        b.foreground = None;
+        let t0 = Instant::now();
+        let end = loop {
+            let (end, refining) = {
+                let st = b.shared.state.lock().unwrap();
+                (st.end, st.refining.is_some())
+            };
+            if let Some(e) = end
+                && !refining
+                && b.shared.cache.first_missing(start) >= e
+            {
+                break e;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(30), "only {} frames matted", b.shared.cache.len());
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(end >= 290, "{end}");
+        assert!(b.shared.state.lock().unwrap().refined > 0, "the run's start wasn't gone back over");
+        let (mut lumas, mut alphas) = (Vec::new(), Vec::new());
+        for _ in start..end {
+            let f = b.next().unwrap().unwrap();
+            let yuv = f.yuv.unwrap();
+            lumas.push(yuv.planes[..yuv.alpha.len()].to_vec());
+            alphas.push(yuv.alpha);
+        }
+        let n = alphas.len();
+        let mut blended = 0;
+        for (i, (alpha, luma)) in alphas.iter().zip(&lumas).enumerate() {
+            let index = start + i as u64;
+            if index == start || index.is_multiple_of(2) || i == n - 1 {
+                assert!(alpha == luma, "frame {index} should be matted itself");
+            } else {
+                let avg: Vec<u8> = alphas[i - 1]
+                    .iter()
+                    .zip(&alphas[i + 1])
+                    .map(|(a, b)| (*a as u16 + *b as u16).div_ceil(2) as u8)
+                    .collect();
+                assert!(*alpha == avg, "frame {index} should be the average of the ones either side");
+                blended += (alpha != luma) as usize;
+            }
+        }
+        assert!(blended > 10, "only {blended} frames differ from their own matte");
         drop(b);
         let _ = std::fs::remove_dir_all(&root);
     }
