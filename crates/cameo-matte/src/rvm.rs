@@ -23,6 +23,8 @@ use ort::value::{Tensor, TensorRef};
 mod cuda_io;
 #[cfg(all(windows, feature = "cuda"))]
 mod d3d_share;
+#[cfg(all(windows, feature = "cuda"))]
+mod yuv_to_rgba;
 
 const STATE_INPUTS: [&str; 4] = ["r1i", "r2i", "r3i", "r4i"];
 const STATE_OUTPUTS: [&str; 4] = ["r1o", "r2o", "r3o", "r4o"];
@@ -106,6 +108,9 @@ pub struct Rvm {
     /// Importing them failed; don't try again.
     #[cfg(all(windows, feature = "cuda"))]
     share_failed: bool,
+    /// Turns YUV frames into the model's input on the GPU, with `cuda_io`.
+    #[cfg(all(windows, feature = "cuda"))]
+    yuv: Option<yuv_to_rgba::Converter>,
     gpu_output: bool,
     // Sessions must not outlive their environment.
     session: Session,
@@ -181,6 +186,17 @@ impl Rvm {
             }
             _ => None,
         };
+        #[cfg(all(windows, feature = "cuda"))]
+        let yuv = match &cuda_io {
+            Some(_) if std::env::var_os("CAMEO_RGBA_INPUT").is_none() => match yuv_to_rgba::Converter::new() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::info!("frames come as RGBA: couldn't convert YUV on the GPU: {e}");
+                    None
+                }
+            },
+            _ => None,
+        };
         Ok(Self {
             timings: RvmTimings::default(),
             #[cfg(feature = "cuda")]
@@ -189,6 +205,8 @@ impl Rvm {
             shared: None,
             #[cfg(all(windows, feature = "cuda"))]
             share_failed: false,
+            #[cfg(all(windows, feature = "cuda"))]
+            yuv,
             gpu_output: false,
             session,
             _env: env,
@@ -231,6 +249,42 @@ impl Rvm {
         let slot = ring.acquire(Duration::from_millis(250))?;
         let pointer = self.shared.as_ref()?.pointers[slot.index];
         Some((slot, pointer))
+    }
+
+    /// `process` for a frame that came as YUV (see `takes_yuv`).
+    #[cfg(all(windows, feature = "cuda"))]
+    fn process_yuv(&mut self, frame: &mut Frame, yuv: cameo_core::Yuv, t0: Instant) -> Result<()> {
+        let err = |e: String| Error::Matte(e);
+        let slot = self.shared_slot(frame.width, frame.height);
+        let (Some(cuda_io), Some(converter)) = (self.cuda_io.as_mut(), self.yuv.as_mut()) else {
+            return Err(err("a YUV frame, which only RVM on CUDA takes".into()));
+        };
+        let source = match (&yuv.cuda, &yuv.gpu) {
+            (Some(cuda), _) => yuv_to_rgba::Source::Cuda(cuda.pointer),
+            (None, None) => yuv_to_rgba::Source::Host { planes: &yuv.planes, nv12: yuv.nv12 },
+            (None, Some(_)) => return Err(err("a YUV frame in the overlay's ring, which RVM can't read".into())),
+        };
+        let input = cuda_io.gpu_input().map_err(|e| err(e.to_string()))?;
+        converter.convert(source, frame.width, frame.height, yuv.colour, input).map_err(err)?;
+        // Frees the decoder's buffer.
+        drop(yuv);
+        cuda_io.prepare_gpu().map_err(|e| err(e.to_string()))?;
+        let t1 = Instant::now();
+        match slot {
+            Some((slot, pointer)) => {
+                // SAFETY: `pointer` is the slot's buffer, frame-sized, which we hold until the
+                // overlay has drawn it.
+                unsafe { cuda_io.run_into(&mut self.session, pointer) }.map_err(|e| err(e.to_string()))?;
+                frame.rgba = Vec::new();
+                frame.gpu = Some(std::sync::Arc::new(slot));
+            }
+            None => {
+                cuda_io.run(&mut self.session).map_err(|e| err(e.to_string()))?;
+                frame.rgba = cuda_io.output().to_vec();
+            }
+        }
+        self.record(t0, t1, Instant::now());
+        Ok(())
     }
 
     fn ratio(&self, w: u32, h: u32) -> f32 {
@@ -365,6 +419,13 @@ impl Matter for Rvm {
         self.fixed_size
     }
 
+    fn takes_yuv(&self) -> bool {
+        #[cfg(all(windows, feature = "cuda"))]
+        return self.yuv.is_some();
+        #[cfg(not(all(windows, feature = "cuda")))]
+        false
+    }
+
     fn allow_gpu_output(&mut self, allow: bool) {
         self.gpu_output = allow;
     }
@@ -403,6 +464,10 @@ impl Matter for Rvm {
         let err = |e: ort::Error| Error::Matte(e.to_string());
 
         let t0 = Instant::now();
+        #[cfg(all(windows, feature = "cuda"))]
+        if let Some(yuv) = frame.yuv.take() {
+            return self.process_yuv(frame, *yuv, t0);
+        }
         #[cfg(all(windows, feature = "cuda"))]
         if let Some((slot, pointer)) = self.shared_slot(frame.width, frame.height)
             && let Some(cuda_io) = &mut self.cuda_io

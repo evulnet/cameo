@@ -54,7 +54,7 @@ unsafe extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
 }
 
-fn load(names: &[&str]) -> Option<*mut c_void> {
+pub(super) fn load(names: &[&str]) -> Option<*mut c_void> {
     names.iter().find_map(|n| {
         let wide: Vec<u16> = n.encode_utf16().chain([0]).collect();
         // SAFETY: a NUL-terminated name; returns null if it can't be loaded.
@@ -65,7 +65,7 @@ fn load(names: &[&str]) -> Option<*mut c_void> {
 
 /// # Safety
 /// `F` must be the function's real type.
-unsafe fn symbol<F: Copy>(module: *mut c_void, name: &str) -> Option<F> {
+pub(super) unsafe fn symbol<F: Copy>(module: *mut c_void, name: &str) -> Option<F> {
     let name: Vec<u8> = name.bytes().chain([0]).collect();
     // SAFETY: NUL-terminated name; null if missing.
     let p = unsafe { GetProcAddress(module, name.as_ptr()) };

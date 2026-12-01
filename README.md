@@ -190,8 +190,14 @@ buffer the overlay shares with CUDA, and the overlay copies it into place on the
 That takes the 1080p TensorRT time from 6.3 to 5.2 ms per frame, with about a quarter
 less CPU use. The overlay reads a frame back a few times a second, for clicks and placement.
 It needs the video width to be a multiple of 64 pixels; otherwise, or with
-`CAMEO_NO_GPU_SHARE=1`, frames go through the CPU as before. When matting live, the
-decoded frame still comes back from the GPU's video decoder for the model to read.
+`CAMEO_NO_GPU_SHARE=1`, frames go through the CPU as before.
+
+The decoded frame doesn't come to the CPU either: with CUDA or TensorRT and a specialized
+model, NVDEC decodes into GPU memory and a CUDA kernel turns it into the model's RGBA
+input there. Where ffmpeg decodes instead (resizing for the model, say), frames come as
+YUV, a third the size of RGBA, for the same kernel. At 1080p with TensorRT that takes the
+CPU use of `cameo bench` down by 70%, and matting from 6.8 to 4.2 ms a frame.
+`CAMEO_RGBA_INPUT=1` goes back to RGBA from ffmpeg, to compare.
 
 Videos decode on the GPU's video decoder where there is one (NVDEC through CUDA, else
 D3D11VA on Windows, VideoToolbox on macOS, VA-API on Linux), and ffmpeg falls back to the

@@ -395,6 +395,10 @@ impl Matter for LazyMatter {
     fn fixed_size(&self) -> Option<(u32, u32)> {
         self.loaded.as_ref().and_then(|m| m.fixed_size())
     }
+
+    fn takes_yuv(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|m| m.takes_yuv())
+    }
 }
 
 /// The matter for live matting, or for `matanyone2` the one that seeds each run.
@@ -497,6 +501,11 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
     };
     // Models specialized to one resolution get frames of exactly that size (letterboxed).
     decode.size = matter.fixed_size().or(o.size);
+    // RVM on CUDA takes NVDEC's frames where they are, and others as YUV, a third the size.
+    if matter.takes_yuv() {
+        decode.yuv = true;
+        decode.cuda = true;
+    }
     if o.matte.kind == MatteKind::Matanyone2 {
         // RVM still plays it, without the wait: better than nothing on screen.
         log::warn!("MatAnyone 2 isn't set up (run `cameo setup-matanyone2`, or Set up in the launcher); using RVM");
@@ -947,6 +956,9 @@ fn bench(args: BenchArgs) -> anyhow::Result<()> {
         size: matter.fixed_size(),
         looping: true,
         hwdec: args.input.hwdec.clone().unwrap_or_else(|| hwdec(&Settings::load())),
+        // As when playing (see `open`).
+        yuv: matter.takes_yuv(),
+        cuda: matter.takes_yuv(),
         ..Default::default()
     };
     let mut source = FfmpegSource::open(&args.input.video, decode)?;
@@ -1119,6 +1131,79 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RVM on CUDA mattes the same whether frames come from NVDEC in CUDA memory (as YUV),
+    /// or as RGBA from ffmpeg. Needs CAMEO_TEST_RGBA_MODEL, an RGBA-I/O model for 1920x1080.
+    #[test]
+    #[ignore]
+    #[cfg(all(windows, feature = "cuda"))]
+    fn yuv_and_rgba_frames_matte_alike() {
+        use cameo_matte::{Accelerator, Rvm, RvmOptions};
+        let model = std::env::var("CAMEO_TEST_RGBA_MODEL").expect("CAMEO_TEST_RGBA_MODEL");
+        let dir = std::env::temp_dir().join(format!("cameo-yuv-rgba-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=2"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let opts = RvmOptions { accelerator: Accelerator::Cuda, ..Default::default() };
+        let mut runs = Vec::new();
+        for yuv in [true, false] {
+            // SAFETY: nothing else in this test process reads it meanwhile.
+            unsafe {
+                if yuv {
+                    std::env::remove_var("CAMEO_RGBA_INPUT");
+                } else {
+                    std::env::set_var("CAMEO_RGBA_INPUT", "1");
+                }
+            }
+            let mut rvm = Rvm::load(&model, opts.clone()).unwrap();
+            assert_eq!(rvm.takes_yuv(), yuv);
+            let hwdec = cameo_decode::HwDecode::Method("cuda".into());
+            let decode = DecodeOptions { yuv, cuda: yuv, hwdec, ..Default::default() };
+            let mut source = FfmpegSource::open(&clip, decode).unwrap();
+            let mut frames = Vec::new();
+            while let Some(mut frame) = source.next_frame().unwrap() {
+                if yuv {
+                    assert!(frame.yuv.as_ref().unwrap().cuda.is_some(), "not from NVDEC");
+                }
+                rvm.process(&mut frame).unwrap();
+                frames.push(frame.rgba);
+            }
+            runs.push(frames);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(runs[0].len(), 60);
+        assert_eq!(runs[0].len(), runs[1].len());
+        // ffmpeg converts colours a little differently (its chroma is bicubic, the GPU's
+        // bilinear, as in the overlay), which shows at this pattern's sharp colour edges; the
+        // matte should hardly change.
+        let (mut sum, mut n, mut hist) = ([0u64; 4], 0u64, [0u64; 4]);
+        for (a, b) in runs[0].iter().zip(&runs[1]) {
+            for (x, y) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+                for c in 0..4 {
+                    let d = (x[c] as i32 - y[c] as i32).unsigned_abs();
+                    sum[c] += d as u64;
+                    if c == 3 {
+                        hist[match d {
+                            0..=1 => 0,
+                            2..=8 => 1,
+                            9..=64 => 2,
+                            _ => 3,
+                        }] += 1;
+                    }
+                }
+                n += 1;
+            }
+        }
+        let means = sum.map(|s| s as f64 / n as f64);
+        eprintln!("mean difference per channel {means:.3?}; alpha off by <=1, <=8, <=64, more: {hist:?}");
+        assert!(means[..3].iter().all(|m| *m < 4.0) && means[3] < 0.2, "{means:?}");
+    }
 
     fn parse_strs(args: &[&str]) -> Result<Command, clap::Error> {
         parse(args.iter().map(OsString::from).collect())

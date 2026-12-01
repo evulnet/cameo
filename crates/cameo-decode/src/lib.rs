@@ -40,6 +40,9 @@ pub struct DecodeOptions {
     pub loop_ahead: bool,
     /// Decode on the GPU's video decoder, sparing the CPU.
     pub hwdec: HwDecode,
+    /// With `yuv`, NVDEC's frames stay in CUDA memory ([`Yuv::cuda`]), for a matter that
+    /// reads them there, rather than going to the overlay's ring.
+    pub cuda: bool,
 }
 
 /// Whether ffmpeg decodes on the GPU's video decoder (NVDEC, D3D11VA, VideoToolbox,
@@ -440,15 +443,15 @@ impl FrameSource for FfmpegSource {
                 self.ready_to_loop();
                 let mut frame = Frame::new(0, 0, pts);
                 (frame.width, frame.height) = (self.info.width, self.info.height);
-                let (planes, gpu) = match pixels {
-                    Pixels::Cpu(p) => (p, None),
+                let (planes, gpu, cuda) = match pixels {
+                    Pixels::Cpu(p) => (p, None, None),
                     #[cfg(windows)]
-                    Pixels::Gpu(picture) => self.take_nvdec(&picture)?,
+                    Pixels::Gpu(picture) => self.take_nvdec(picture)?,
                 };
                 match self.plan.yuv {
                     Some(colour) => {
                         let nv12 = self.plan.hw.is_some();
-                        frame.yuv = Some(Box::new(Yuv { planes, alpha: Vec::new(), colour, nv12, gpu }));
+                        frame.yuv = Some(Box::new(Yuv { planes, alpha: Vec::new(), colour, nv12, gpu, cuda }));
                     }
                     None => frame.rgba = planes,
                 }
@@ -522,6 +525,17 @@ fn nvdec_ring(info: &StreamInfo) -> Option<std::sync::Arc<cameo_core::gpu_share:
     let ring = cameo_core::gpu_share::published()?;
     let (.., bytes) = cameo_core::gpu_share::nv12_layout(info.width, info.height);
     ((ring.width, ring.height) == (info.width, info.height) && bytes <= ring.allocation_size).then_some(ring)
+}
+
+/// CUDA for NVDEC to decode with, if its frames have somewhere to go: the matter (on CUDA
+/// device 0, as ONNX Runtime uses), or the overlay's ring.
+#[cfg(windows)]
+fn nvdec_cuda(opts: &DecodeOptions, info: &StreamInfo) -> Option<&'static nvdec::Cuda> {
+    if opts.cuda {
+        let bus = cameo_core::gpu_share::published().and_then(|r| r.pci_bus);
+        return nvdec::Cuda::get(bus).filter(|c| c.ordinal() == 0);
+    }
+    nvdec::Cuda::get(nvdec_ring(info)?.pci_bus)
 }
 
 /// How long to wait for a slot of the ring before taking a frame through the CPU instead.
@@ -717,8 +731,7 @@ fn parse_rate(s: &str) -> Option<f64> {
 fn spawn(path: &Path, opts: &DecodeOptions, info: &StreamInfo, start: u64, plan: &Plan) -> Result<Decoding> {
     #[cfg(windows)]
     if let Some(nv) = plan.nvdec
-        && let Some(ring) = nvdec_ring(info)
-        && let Some(cuda) = nvdec::Cuda::get(ring.pci_bus)
+        && let Some(cuda) = nvdec_cuda(opts, info)
     {
         return spawn_nvdec(path, opts, info, start, nv, cuda);
     }
@@ -858,14 +871,15 @@ fn spawn_nvdec(
 
 #[cfg(windows)]
 impl FfmpegSource {
-    /// A frame from NVDEC: in a slot of the overlay's ring (or, failing that, on the CPU).
-    fn take_nvdec(
-        &self,
-        picture: &nvdec::Picture,
-    ) -> Result<(Vec<u8>, Option<std::sync::Arc<cameo_core::gpu_share::Slot>>)> {
+    /// A frame from NVDEC: left in CUDA memory for the matter, or in a slot of the
+    /// overlay's ring (or, failing that, on the CPU).
+    fn take_nvdec(&self, picture: nvdec::Picture) -> Result<NvdecFrame> {
+        if self.opts.cuda {
+            return Ok((Vec::new(), None, Some(std::sync::Arc::new(picture.into_cuda()))));
+        }
         if let Some(ring) = nvdec_ring(&self.info) {
             match picture.to_slot(&ring, SLOT_WAIT) {
-                Ok(Some(slot)) => return Ok((Vec::new(), Some(std::sync::Arc::new(slot)))),
+                Ok(Some(slot)) => return Ok((Vec::new(), Some(std::sync::Arc::new(slot)), None)),
                 Ok(None) => log::debug!("no free slot for frame {}: through the CPU", self.frame_index),
                 Err(e) => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -873,9 +887,17 @@ impl FfmpegSource {
                 }
             }
         }
-        Ok((picture.download().map_err(|e| Error::Decode(format!("NVDEC: {e}")))?, None))
+        Ok((picture.download().map_err(|e| Error::Decode(format!("NVDEC: {e}")))?, None, None))
     }
 }
+
+/// A frame's planes on the CPU, or where they are on the GPU instead.
+#[cfg(windows)]
+type NvdecFrame = (
+    Vec<u8>,
+    Option<std::sync::Arc<cameo_core::gpu_share::Slot>>,
+    Option<std::sync::Arc<cameo_core::gpu_share::CudaNv12>>,
+);
 
 #[cfg(test)]
 mod tests {

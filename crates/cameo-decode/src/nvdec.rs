@@ -205,8 +205,9 @@ const CREATE_PREFER_CUVID: u32 = 4;
 const HANDLE_TYPE_D3D12_RESOURCE: i32 = 5;
 const EXTERNAL_MEMORY_DEDICATED: u32 = 1;
 
-/// Decoded frames waiting to be taken, plus the one being written.
-const POOL: usize = crate::AHEAD + 1;
+/// Decoded frames waiting to be taken, plus the one being written and the one the matter
+/// is reading (when it reads them in CUDA memory).
+const POOL: usize = crate::AHEAD + 2;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -310,6 +311,8 @@ impl Api {
 pub(crate) struct Cuda {
     api: Api,
     ctx: CuContext,
+    /// The device's CUDA ordinal.
+    ordinal: i32,
 }
 
 // SAFETY: a CUDA context can be made current on any thread, which `enter` does.
@@ -402,15 +405,19 @@ impl Cuda {
                 api.check((api.cu_device_get_pci_bus_id)(id.as_mut_ptr(), id.len() as i32, device), "PCI bus ID")?;
                 let id = CStr::from_ptr(id.as_ptr()).to_string_lossy();
                 if pci_bus.is_none() || gpu_share::parse_pci_bus(&id) == pci_bus {
-                    chosen = Some(device);
+                    chosen = Some((device, ordinal));
                     break;
                 }
             }
-            let device = chosen.ok_or("the overlay's GPU isn't an NVIDIA one")?;
+            let (device, ordinal) = chosen.ok_or("the overlay's GPU isn't an NVIDIA one")?;
             let mut ctx = std::ptr::null_mut();
             api.check((api.cu_device_primary_ctx_retain)(&mut ctx, device), "cuDevicePrimaryCtxRetain")?;
-            Ok(Self { api, ctx })
+            Ok(Self { api, ctx, ordinal })
         }
+    }
+
+    pub(crate) fn ordinal(&self) -> i32 {
+        self.ordinal
     }
 
     fn enter(&self) -> Result<Current<'_>, String> {
@@ -524,6 +531,11 @@ impl Drop for Picture {
 impl Picture {
     fn pointer(&self) -> CuDevicePtr {
         self.pool.buffers[self.index]
+    }
+
+    /// Leaves it where it is, for a matter to read in CUDA memory.
+    pub(crate) fn into_cuda(self) -> gpu_share::CudaNv12 {
+        gpu_share::CudaNv12::new(self.pointer(), Box::new(self))
     }
 
     /// Copies it into a slot of `ring` (on the GPU), waiting up to `timeout` for one to be free.

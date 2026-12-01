@@ -37,6 +37,9 @@ pub struct Yuv {
     /// The planes are on the GPU instead, in this slot of the published ring, as NV12 laid
     /// out by [`gpu_share::nv12_layout`]; `planes` is empty.
     pub gpu: Option<std::sync::Arc<gpu_share::Slot>>,
+    /// The planes are in CUDA memory instead (for a matter that reads them there); `planes`
+    /// is empty.
+    pub cuda: Option<std::sync::Arc<gpu_share::CudaNv12>>,
 }
 
 impl Yuv {
@@ -191,6 +194,11 @@ pub trait Matter: Send {
     /// [published](gpu_share::published) ring, where it can. Only for frames going straight
     /// to the overlay: anything else needs `rgba`.
     fn allow_gpu_output(&mut self, _allow: bool) {}
+    /// Whether `process` takes frames as YUV ([`Frame::yuv`]: on the CPU, or in CUDA memory
+    /// from NVDEC) and turns them into RGB itself, on the GPU. Otherwise frames come as RGBA.
+    fn takes_yuv(&self) -> bool {
+        false
+    }
 }
 
 /// Keeps a helper process (ffmpeg, Python) from opening a console window on Windows, which

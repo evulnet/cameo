@@ -23,6 +23,9 @@ pub(super) struct CudaIo {
     cur: usize,
     rgba_in: Tensor<u8>,
     rgba_out: Tensor<u8>,
+    /// The input frame in GPU memory, for frames made there (see `yuv_to_rgba`).
+    #[cfg(windows)]
+    rgba_gpu: Option<Tensor<u8>>,
     _gpu: Allocator,
 }
 
@@ -46,7 +49,16 @@ impl CudaIo {
 
         let mut binding = session.create_binding()?;
         binding.bind_output("rgba_out", &mut rgba_out)?;
-        let mut io = Self { binding, states, cur: 0, rgba_in, rgba_out, _gpu: gpu };
+        let mut io = Self {
+            binding,
+            states,
+            cur: 0,
+            rgba_in,
+            rgba_out,
+            #[cfg(windows)]
+            rgba_gpu: None,
+            _gpu: gpu,
+        };
         io.reset()?;
         Ok(io)
     }
@@ -66,6 +78,29 @@ impl CudaIo {
         let (_, staging) = self.rgba_in.extract_tensor_mut();
         staging.copy_from_slice(rgba);
         self.binding.bind_input("rgba", &self.rgba_in).map_err(|e| ctx("binding rgba", e))?;
+        self.bind_states()
+    }
+
+    /// The CUDA address of a GPU buffer for the next input frame, to write it into before
+    /// `prepare_gpu`.
+    #[cfg(windows)]
+    pub fn gpu_input(&mut self) -> ort::Result<*mut std::ffi::c_void> {
+        if self.rgba_gpu.is_none() {
+            let shape: Vec<usize> = self.rgba_in.shape().iter().map(|&d| d as usize).collect();
+            self.rgba_gpu = Some(Tensor::<u8>::new(&self._gpu, shape)?);
+        }
+        Ok(self.rgba_gpu.as_mut().expect("just made").data_ptr_mut())
+    }
+
+    /// Like `prepare`, for the frame written to `gpu_input`.
+    #[cfg(windows)]
+    pub fn prepare_gpu(&mut self) -> ort::Result<()> {
+        let input = self.rgba_gpu.as_ref().ok_or_else(|| ort::Error::new("no GPU input frame"))?;
+        self.binding.bind_input("rgba", input).map_err(|e| ctx("binding rgba", e))?;
+        self.bind_states()
+    }
+
+    fn bind_states(&mut self) -> ort::Result<()> {
         let next = 1 - self.cur;
         for i in 0..STATE_INPUTS.len() {
             self.binding.bind_input(STATE_INPUTS[i], &self.states[self.cur][i]).map_err(|e| ctx(STATE_INPUTS[i], e))?;

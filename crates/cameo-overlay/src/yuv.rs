@@ -220,7 +220,7 @@ mod tests {
         planes[luma + (cw * ch) as usize..].fill(170);
         let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
         let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
-        let yuv = Yuv { planes, alpha, colour, nv12: false, gpu: None };
+        let yuv = Yuv { planes, alpha, colour, nv12: false, gpu: None, cuda: None };
         // The same as NV12: U and V interleaved.
         let mut nv12 = yuv.clone();
         nv12.nv12 = true;
@@ -296,7 +296,7 @@ mod tests {
             let planes: Vec<u8> = (0..Yuv::planes_len(w, h)).map(|i| (16 + i * 37 % 224) as u8).collect();
             let alpha: Vec<u8> = (0..luma).map(|i| (i * 13 % 256) as u8).collect();
             let colour = YuvColour { matrix: YuvMatrix::Bt709, full_range: false };
-            let yuv = Yuv { planes, alpha, colour, nv12: true, gpu: None };
+            let yuv = Yuv { planes, alpha, colour, nv12: true, gpu: None, cuda: None };
             let (pitch, chroma, total) = cameo_core::gpu_share::nv12_layout(w, h);
             let mut laid_out = vec![0u8; total as usize];
             for y in 0..h as usize {

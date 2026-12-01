@@ -77,6 +77,22 @@ pub fn nv12_layout(width: u32, height: u32) -> (u32, u64, u64) {
     (pitch, chroma, chroma + pitch as u64 * height.div_ceil(2) as u64)
 }
 
+/// A decoded frame in CUDA memory, as NV12 laid out by [`nv12_layout`], on CUDA device 0
+/// (the one ONNX Runtime uses), in its primary context. Its memory is the decoder's again
+/// once this is dropped.
+pub struct CudaNv12 {
+    /// Its device address.
+    pub pointer: u64,
+    _keep: Box<dyn Send + Sync>,
+}
+
+impl CudaNv12 {
+    /// `keep` owns the memory at `pointer`, holding it until dropped.
+    pub fn new(pointer: u64, keep: Box<dyn Send + Sync>) -> Self {
+        Self { pointer, _keep: keep }
+    }
+}
+
 /// A GPU's PCI domain, bus, device and function.
 pub type PciBus = [u32; 4];
 
