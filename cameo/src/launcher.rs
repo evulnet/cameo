@@ -64,6 +64,8 @@ struct Launcher {
     speedups: Option<(PathBuf, ma2::Speedups)>,
     /// Setting up only TensorRT (for an environment that's set up already).
     setup_tensorrt: bool,
+    /// How tall what's under the playlist was, last frame.
+    below_list: f32,
 }
 
 /// Finds out, on a thread of its own, how much of the playlist's videos is matted: each
@@ -199,6 +201,8 @@ struct Render {
     child: Child,
     /// Where it's saving to; `None` when matting ahead.
     output: Option<PathBuf>,
+    /// What it's matting or saving (playlist entries).
+    entries: Vec<PathBuf>,
     /// Frames done and how many there are (0 if not known), and which video of how many.
     progress: Arc<Mutex<[u64; 4]>>,
     /// What it logged, for when it fails.
@@ -248,6 +252,7 @@ impl Launcher {
             status: MatteStatus::new(ctx),
             speedups: None,
             setup_tensorrt: false,
+            below_list: 60.0,
         }
     }
 
@@ -390,7 +395,7 @@ impl Launcher {
     fn live_progress(&self) -> Option<(PathBuf, Matted)> {
         let render = self.render.as_ref().filter(|r| r.output.is_none())?;
         let [n, total, item, _] = *render.progress.lock().unwrap();
-        let video = self.status.nth_video(&self.settings.playlist, (item as usize).checked_sub(1)?)?;
+        let video = self.status.nth_video(&render.entries, (item as usize).checked_sub(1)?)?;
         Some((video, Matted { frames: n, total: (total > 0).then_some(total) }))
     }
 
@@ -425,7 +430,8 @@ impl Launcher {
         });
     }
 
-    fn playlist_ui(&mut self, ui: &mut egui::Ui) {
+    /// The playlist, reaching down to `fill_to` (a y) if given.
+    fn playlist_ui(&mut self, ui: &mut egui::Ui, fill_to: Option<f32>) {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Add videos…").clicked() {
                 let exts: Vec<&str> = VIDEO_EXTENSIONS.iter().copied().chain(["m3u", "m3u8"]).collect();
@@ -461,11 +467,18 @@ impl Launcher {
         });
         let ma2 = self.settings.matte == MatteKind::Matanyone2;
         let live = if ma2 { self.live_progress() } else { None };
+        let ma2_ready = ma2 && {
+            let s = &self.settings;
+            ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_some()
+        };
+        let busy = self.render.is_some();
+        let playing = self.child.is_some();
         let list = self.settings.playlist.clone();
         let mut action = None;
-        let mut play = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_height(140.0);
+            // Down to what's under it when there's room (with the options folded away).
+            let height = fill_to.map_or(220.0, |bottom| (bottom - ui.cursor().top()).max(140.0));
+            ui.set_min_height(if fill_to.is_some() { height } else { 140.0 });
             ui.set_width(ui.available_width());
             if list.is_empty() {
                 ui.centered_and_justified(|ui| {
@@ -473,71 +486,75 @@ impl Launcher {
                 });
                 return;
             }
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, path) in list.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let name =
                             path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
                         let name = if path.is_dir() { format!("📁 {name}") } else { name };
+                        let video = path.is_file() && is_video(path);
+                        let row = RowInfo { i, last: i + 1 == list.len(), video, ma2, ma2_ready, busy, playing };
                         // The buttons and status on the right; the name has the rest.
-                        let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("🗙").on_hover_text("Remove").clicked() {
-                                action = Some((i, None));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("🗙").on_hover_text("Remove from the list").clicked() {
+                                action = Some((i, RowAction::Remove));
                             }
-                            if ui
-                                .add_enabled(i + 1 < list.len(), egui::Button::new("⏷").small())
-                                .on_hover_text("Move down")
-                                .clicked()
-                            {
-                                action = Some((i, Some(i + 1)));
-                            }
-                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).on_hover_text("Move up").clicked()
-                            {
-                                action = Some((i, Some(i - 1)));
-                            }
-                            let what = if path.is_file() && is_video(path) { "this video" } else { "just these" };
+                            ui.menu_button("☰", |ui| row_menu(ui, &row, &mut action))
+                                .response
+                                .on_hover_text("More: matte ahead, save transparent, move, show in folder");
+                            let what = if video { "this video" } else { "just these" };
                             if ui.small_button("▶").on_hover_text(format!("Play {what}, not the whole list")).clicked()
                             {
-                                play = Some(i);
+                                action = Some((i, RowAction::Play));
                             }
                             if ma2 {
                                 let live = live.as_ref().map(|(v, m)| (v.as_path(), *m));
                                 status_ui(ui, self.status.entry(path, live));
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let row = ui
+                                let response = ui
                                     .add(egui::Button::selectable(self.selected == Some(i), name).truncate())
-                                    .on_hover_text(format!("{}\nDouble-click to play just this", path.display()));
-                                if row.clicked() {
+                                    .on_hover_text(format!(
+                                        "{}\nDouble-click to play just this; right-click for more",
+                                        path.display()
+                                    ));
+                                if response.clicked() {
                                     self.selected = Some(i);
                                 }
-                                if row.double_clicked() {
-                                    play = Some(i);
+                                if response.double_clicked() {
+                                    action = Some((i, RowAction::Play));
                                 }
+                                response.context_menu(|ui| row_menu(ui, &row, &mut action));
                             });
                         });
-                        let _ = right;
                     });
                 }
             });
         });
-        let list = &mut self.settings.playlist;
+        let Some((i, action)) = action else { return };
+        let Some(entry) = self.settings.playlist.get(i).cloned() else { return };
         match action {
-            Some((i, None)) => {
-                list.remove(i);
+            RowAction::Remove => {
+                self.settings.playlist.remove(i);
                 self.selected = None;
             }
-            Some((i, Some(j))) => {
-                list.swap(i, j);
+            RowAction::Move(j) => {
+                self.settings.playlist.swap(i, j);
                 self.selected = Some(j);
             }
-            None => {}
-        }
-        if let Some(i) = play
-            && let Some(entry) = self.settings.playlist.get(i).cloned()
-        {
-            self.selected = Some(i);
-            self.play_these(&[entry]);
+            RowAction::Play => {
+                self.selected = Some(i);
+                self.play_these(&[entry]);
+            }
+            RowAction::MatteAhead => {
+                self.selected = Some(i);
+                self.start_prepare(vec![entry]);
+            }
+            RowAction::Save => {
+                self.selected = Some(i);
+                self.start_render(&entry);
+            }
+            RowAction::ShowInFolder => show_in_folder(&entry),
         }
     }
 
@@ -709,17 +726,6 @@ impl Launcher {
         self.setup = Some(Setup { child, lines, started: Instant::now() });
     }
 
-    /// The video "Save transparent" saves: the selected one, or the only one.
-    fn video_to_save(&self) -> Option<PathBuf> {
-        let list = &self.settings.playlist;
-        let pick = match self.selected {
-            Some(i) => list.get(i),
-            None if list.len() == 1 => list.first(),
-            None => None,
-        };
-        pick.filter(|p| p.is_file()).cloned()
-    }
-
     /// Asks where to save `video` with its background removed, and starts on it.
     fn start_render(&mut self, video: &Path) {
         let stem = video.file_stem().unwrap_or_default().to_string_lossy();
@@ -746,11 +752,11 @@ impl Launcher {
         };
         let mut command = Command::new(exe);
         command.arg("render").arg(video).arg("-o").arg(&output).arg("--progress");
-        self.start_job(command, Some(output));
+        self.start_job(command, vec![video.to_path_buf()], Some(output));
     }
 
-    /// Mattes the playlist with MatAnyone 2 ahead of time.
-    fn start_prepare(&mut self) {
+    /// Mattes `entries` (a video or folder of the playlist) with MatAnyone 2 ahead of time.
+    fn start_prepare(&mut self, entries: Vec<PathBuf>) {
         self.save();
         let exe = match std::env::current_exe() {
             Ok(e) => e,
@@ -760,12 +766,12 @@ impl Launcher {
             }
         };
         let mut command = Command::new(exe);
-        command.arg("prepare").args(&self.settings.playlist).arg("--progress");
-        self.start_job(command, None);
+        command.arg("prepare").args(&entries).arg("--progress");
+        self.start_job(command, entries, None);
     }
 
     /// Runs `command` (render or prepare), following its progress.
-    fn start_job(&mut self, mut command: Command, output: Option<PathBuf>) {
+    fn start_job(&mut self, mut command: Command, entries: Vec<PathBuf>, output: Option<PathBuf>) {
         // Log to the pipe, to show what went wrong, rather than to cameo.log and a dialog.
         command.env_remove("CAMEO_GUI").env("RUST_LOG", "info");
         cameo_core::no_console(&mut command);
@@ -809,7 +815,7 @@ impl Launcher {
         });
         self.message = None;
         self.saved_video = None;
-        self.render = Some(Render { child, output, progress, lines, cancelled: false });
+        self.render = Some(Render { child, output, entries, progress, lines, cancelled: false });
     }
 
     /// Notices when saving ends.
@@ -840,7 +846,7 @@ impl Launcher {
                 Some((format!("Saved {name}."), false))
             }
             Some(_) => Some((format!("Saving failed: {why} (see {})", render_log().display()), true)),
-            None if ok => Some(("Matted ahead: the playlist plays without buffering now.".into(), false)),
+            None if ok => Some(("Matted ahead: it plays without buffering now.".into(), false)),
             None => Some((format!("Matting ahead failed: {why} (see {})", render_log().display()), true)),
         };
         self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
@@ -856,7 +862,10 @@ impl Launcher {
                 let what = match &render.output {
                     Some(output) => format!("Saving {}…", output.file_name().unwrap_or_default().to_string_lossy()),
                     None if items > 1 => format!("Matting ahead, video {item} of {items}…"),
-                    None => "Matting ahead…".to_string(),
+                    None => match render.entries.first().and_then(|e| e.file_name()) {
+                        Some(name) => format!("Matting {} ahead…", name.to_string_lossy()),
+                        None => "Matting ahead…".to_string(),
+                    },
                 };
                 let bar = if total > 0 {
                     let f = (n as f32 / total as f32).min(1.0);
@@ -1166,36 +1175,6 @@ impl Launcher {
                     self.play();
                 }
             }
-            let video = self.video_to_save();
-            let save = ui
-                .add_enabled(video.is_some() && self.render.is_none(), egui::Button::new("Save transparent…").min_size([0.0, 34.0].into()))
-                .on_hover_text("Save the selected video with its background removed, as a video with transparency (WebM or MOV), with its sound")
-                .on_disabled_hover_text(if self.render.is_some() { "Busy saving or matting" } else { "Select a video in the list first" });
-            if save.clicked()
-                && let Some(video) = video
-            {
-                self.start_render(&video);
-            }
-            if self.settings.matte == MatteKind::Matanyone2 {
-                let s = &self.settings;
-                let ready = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_some();
-                let can = ready && !s.playlist.is_empty() && self.render.is_none() && self.child.is_none();
-                let button = ui
-                    .add_enabled(can, egui::Button::new("Matte ahead").min_size([0.0, 34.0].into()))
-                    .on_hover_text("Matte the whole playlist with MatAnyone 2 now, so it plays without buffering later. Stopped part way, it carries on from there next time. Videos are kept up to the cache's size limit (Advanced).")
-                    .on_disabled_hover_text(if self.render.is_some() {
-                        "Busy saving or matting"
-                    } else if self.child.is_some() {
-                        "Not while playing (it mattes as it plays)"
-                    } else if !ready {
-                        "Set up MatAnyone 2 first"
-                    } else {
-                        "Add videos first"
-                    });
-                if button.clicked() {
-                    self.start_prepare();
-                }
-            }
             if cfg!(windows) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, tip) = if self.installed {
@@ -1225,6 +1204,80 @@ impl Launcher {
 
 /// Window width from which Playback and Matting sit side by side.
 const WIDE: f32 = 760.0;
+
+/// What a playlist row's menu can do.
+enum RowAction {
+    Remove,
+    Move(usize),
+    Play,
+    MatteAhead,
+    Save,
+    ShowInFolder,
+}
+
+/// What a row's menu needs to know.
+struct RowInfo {
+    i: usize,
+    last: bool,
+    /// A video file (not a folder or playlist).
+    video: bool,
+    ma2: bool,
+    ma2_ready: bool,
+    /// Saving or matting ahead already.
+    busy: bool,
+    playing: bool,
+}
+
+/// A playlist row's menu (its ⋯ button, and right-click).
+fn row_menu(ui: &mut egui::Ui, row: &RowInfo, action: &mut Option<(usize, RowAction)>) {
+    let mut pick = |a| *action = Some((row.i, a));
+    if ui.button("▶  Play just this").clicked() {
+        pick(RowAction::Play);
+    }
+    if row.ma2 {
+        let can = row.ma2_ready && !row.busy && !row.playing;
+        let what = if row.video { "this video" } else { "these videos" };
+        if ui
+            .add_enabled(can, egui::Button::new("Matte ahead"))
+            .on_hover_text(format!(
+                "Matte {what} with MatAnyone 2 now, so it plays without buffering later. Stopped part way, it carries on from there next time. Kept up to the cache's size limit (Advanced)."
+            ))
+            .on_disabled_hover_text(if row.busy {
+                "Busy saving or matting"
+            } else if row.playing {
+                "Not while playing (it mattes as it plays)"
+            } else {
+                "Set up MatAnyone 2 first"
+            })
+            .clicked()
+        {
+            pick(RowAction::MatteAhead);
+        }
+    }
+    if ui
+        .add_enabled(row.video && !row.busy, egui::Button::new("Save transparent…"))
+        .on_hover_text(
+            "Save this video with its background removed, as a video with transparency (WebM or MOV), with its sound",
+        )
+        .on_disabled_hover_text(if row.busy { "Busy saving or matting" } else { "One video at a time (not a folder)" })
+        .clicked()
+    {
+        pick(RowAction::Save);
+    }
+    ui.separator();
+    if ui.add_enabled(row.i > 0, egui::Button::new("⏶  Move up")).clicked() {
+        pick(RowAction::Move(row.i - 1));
+    }
+    if ui.add_enabled(!row.last, egui::Button::new("⏷  Move down")).clicked() {
+        pick(RowAction::Move(row.i + 1));
+    }
+    if ui.button("Show in folder").clicked() {
+        pick(RowAction::ShowInFolder);
+    }
+    if ui.button("🗙  Remove from the list").clicked() {
+        pick(RowAction::Remove);
+    }
+}
 
 /// How much of a playlist entry is matted ahead: a tick when it's all done, a small bar
 /// when it's part done, nothing when none of it is.
@@ -1376,9 +1429,14 @@ impl eframe::App for Launcher {
             ui.add_space(4.0);
         });
         egui::CentralPanel::default().show(ui, |ui| {
+            let bottom = ui.max_rect().bottom();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("Videos");
-                self.playlist_ui(ui);
+                // With the options folded away, the list takes the room they leave (what's
+                // under it measured last frame; the frame's margins too).
+                let fill_to = (!self.settings.options_open).then_some(bottom - self.below_list - 12.0);
+                self.playlist_ui(ui, fill_to);
+                let after_list = ui.cursor().top();
                 ui.add_space(6.0);
                 // Folded away until wanted: the defaults suit most, and what's changed is
                 // remembered.
@@ -1413,6 +1471,11 @@ impl eframe::App for Launcher {
                             self.ma2_setup_ui(ui);
                         }
                     }
+                }
+                let below = ui.cursor().top() - after_list;
+                if (below - self.below_list).abs() > 0.5 {
+                    self.below_list = below;
+                    ui.ctx().request_repaint();
                 }
             });
         });

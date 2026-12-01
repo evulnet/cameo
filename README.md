@@ -11,11 +11,12 @@ renders the result with `wgpu`. Ways to use it:
 - **Play** (`cameo play`): show the video as an overlay, with its sound, matting as it
   goes, with pause, seeking, volume and playlists.
 - **Launcher** (`cameo` with no arguments): a window to make a playlist (and open or
-  save it as `.m3u8`), press play, or play one video of it with its ▶ (or a double-click).
+  save it as `.m3u8`), press play, or play one video of it with its ▶ (or a double-click). Each row's ☰ menu
+  (or a right-click) mattes that video or folder ahead, or saves it transparent.
   With MatAnyone 2 each video shows how much of it is matted ahead. The options stay folded
   away under **Options** (with a line saying what they're set to) until you open them;
   what you change, there or while playing (the volume, the size), is remembered.
-- **Save transparent** (`cameo render`, or **Save transparent…** in the launcher): matte
+- **Save transparent** (`cameo render`, or **Save transparent…** in a video's menu in the launcher): matte
   the whole video and save it with its background removed, as a video with an alpha
   channel and the original sound: WebM (VP9, small; browsers, OBS) or MOV (ProRes 4444,
   large; video editors). The sound is copied as it is when the format takes it. Videos
@@ -259,8 +260,8 @@ the launcher).
   of the remaining video matted first. `--buffer-max 60` starts after at most a minute,
   buffering again later if needed.
 - `--ma2-size` sets the resolution MatAnyone 2 works at (the shorter side, default 720).
-- **Matte ahead** in the launcher (or `cameo prepare VIDEOS...`, with files, folders or
-  playlists) mattes the whole playlist now, so it plays without buffering later.
+- **Matte ahead** in a video's or folder's menu in the launcher (or `cameo prepare VIDEOS...`,
+  with files, folders or playlists) mattes it now, so it plays without buffering later.
   Stopped part way, it carries on from there next time. Videos are kept up to the
   cache's size limit (10 GB by default), dropping the ones played longest ago.
 - MatAnyone 2 gives only the matte, so at soft edges the video's pixels still hold some of
