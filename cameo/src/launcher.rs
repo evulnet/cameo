@@ -66,6 +66,20 @@ struct Launcher {
     setup_tensorrt: bool,
     /// How tall what's under the playlist was, last frame.
     below_list: f32,
+    about: About,
+}
+
+/// The About window: versions and licenses, diagnostics, and freeing up space.
+#[derive(Default)]
+struct About {
+    open: bool,
+    /// The graphics adapters there are, for diagnostics.
+    gpus: Vec<String>,
+    /// How big MatAnyone 2's environment is, worked out on a thread (it's many files).
+    ma2_size: Arc<Mutex<Option<u64>>>,
+    sizing: bool,
+    /// Removing MatAnyone 2's environment.
+    removing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
 /// Finds out, on a thread of its own, how much of the playlist's videos is matted: each
@@ -253,6 +267,7 @@ impl Launcher {
             speedups: None,
             setup_tensorrt: false,
             below_list: 60.0,
+            about: About::default(),
         }
     }
 
@@ -577,14 +592,27 @@ impl Launcher {
 
             ui.label("Stands");
             ui.horizontal(|ui| {
-                let custom = !STANDS.iter().any(|(v, _)| *v == s.stand);
-                let text = STANDS.iter().find(|(v, _)| *v == s.stand).map_or("Part way across", |(_, t)| t);
+                // Where the user last dragged it, until they pick a place here.
+                let left_there = s.placed.is_some();
+                let custom = !left_there && !STANDS.iter().any(|(v, _)| *v == s.stand);
+                let text = match STANDS.iter().find(|(v, _)| *v == s.stand) {
+                    _ if left_there => "Where you last put it",
+                    Some((_, t)) => t,
+                    None => "Part way across",
+                };
                 egui::ComboBox::from_id_salt("stand").selected_text(text).show_ui(ui, |ui| {
+                    if left_there {
+                        let _ = ui.selectable_label(true, "Where you last put it");
+                    }
                     for (value, label) in STANDS {
-                        ui.selectable_value(&mut s.stand, value.to_string(), *label);
+                        if ui.selectable_label(!left_there && s.stand == *value, *label).clicked() {
+                            s.stand = value.to_string();
+                            s.placed = None;
+                        }
                     }
                     if ui.selectable_label(custom, "Part way across").clicked() && !custom {
                         s.stand = "25%".into();
+                        s.placed = None;
                     }
                 });
                 if custom {
@@ -595,7 +623,7 @@ impl Launcher {
                 }
             })
             .response
-            .on_hover_text("Where along the taskbar the subject stands. Against an edge, a subject that walks around stays on screen.");
+            .on_hover_text("Where along the taskbar the subject stands. Against an edge, a subject that walks around stays on screen. Drag the subject somewhere else while it plays and it stands there next time, until you pick a place here.");
             ui.end_row();
 
             if self.screens.len() > 1 || s.screen != "main" {
@@ -1160,6 +1188,156 @@ impl Launcher {
     }
 
     /// Play, stop, the menus button, and the last message.
+    /// The About window, while it's open.
+    fn about_ui(&mut self, ctx: &egui::Context) {
+        // Removing MatAnyone 2 ended?
+        if self.about.removing.as_ref().is_some_and(|r| r.is_finished()) {
+            let result = self.about.removing.take().unwrap().join();
+            self.message = Some(match result {
+                Ok(Ok(())) => ("MatAnyone 2 is removed. Set it up again any time from Matting.".into(), false),
+                Ok(Err(e)) => {
+                    (format!("Couldn't remove all of MatAnyone 2: {e}. Close anything using it and try again."), true)
+                }
+                Err(_) => ("Removing MatAnyone 2 failed.".into(), true),
+            });
+            self.speedups = None;
+            *self.about.ma2_size.lock().unwrap() = None;
+            self.about.sizing = false;
+        }
+        let mut open = self.about.open;
+        if !open {
+            return;
+        }
+        let ours = ma2::own_dir().filter(|_| self.settings.ma2_python.is_none());
+        if let Some(dir) = ours.clone()
+            && !self.about.sizing
+        {
+            self.about.sizing = true;
+            let size = self.about.ma2_size.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                *size.lock().unwrap() = Some(dir_size(&dir));
+                ctx.request_repaint();
+            });
+        }
+        egui::Window::new("About Cameo")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.heading(format!("Cameo {}", env!("CARGO_PKG_VERSION")));
+                ui.label("Plays videos as an overlay on your desktop, with the background taken out.");
+                ui.hyperlink_to("github.com/nkavassalis/cameo", "https://github.com/nkavassalis/cameo");
+                ui.label(egui::RichText::new("Free software, under the MIT or Apache 2.0 license.").small());
+                ui.add_space(6.0);
+                ui.strong("Made with");
+                egui::Grid::new("licenses").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                    for (what, license) in [
+                        ("MatAnyone 2", "NTU S-Lab License 1.0: non-commercial use only"),
+                        ("Robust Video Matting", "GPL-3.0"),
+                        ("FFmpeg", "LGPL or GPL, as it was built"),
+                        ("PyTorch", "BSD-3-Clause"),
+                        ("ONNX Runtime", "MIT"),
+                        ("egui, wgpu, winit", "MIT or Apache 2.0"),
+                    ] {
+                        ui.label(egui::RichText::new(what).small());
+                        ui.label(egui::RichText::new(license).small().weak());
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.strong("Bug reports");
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Copy diagnostics")
+                        .on_hover_text("Versions, the GPU, how matting runs, the settings that matter and the end of the log, for a bug report")
+                        .clicked()
+                    {
+                        let report = crate::diagnostics::report(&self.settings, &self.about.gpus, &self.settings.playlist);
+                        ui.ctx().copy_text(report);
+                        self.message = Some((
+                            "Diagnostics copied: paste them into a bug report. Video names and folders are masked; have a look before posting.".into(),
+                            false,
+                        ));
+                    }
+                    if ui.button("Settings and logs folder").clicked() {
+                        show_in_folder(&settings::path());
+                    }
+                });
+                ui.add_space(6.0);
+                ui.strong("Free up space");
+                egui::Grid::new("space").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                    let (bytes, videos) = self.cache_usage;
+                    ui.label("Matte cache");
+                    ui.label(format!("{} for {videos} video{}", gigabytes(bytes), if videos == 1 { "" } else { "s" }));
+                    if ui
+                        .add_enabled(videos > 0, egui::Button::new("Clear"))
+                        .on_hover_text("Videos matted ahead (or played) with MatAnyone 2 have to be matted again")
+                        .clicked()
+                    {
+                        let busy = buffered::housekeeping::clear(&cache_root(&self.settings));
+                        if busy > 0 {
+                            self.message = Some(("The video that's playing keeps its cache.".into(), false));
+                        }
+                        self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
+                        self.status.refresh();
+                    }
+                    ui.end_row();
+                    ui.label("MatAnyone 2");
+                    match (&ours, *self.about.ma2_size.lock().unwrap()) {
+                        _ if self.about.removing.is_some() => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Removing…");
+                            });
+                        }
+                        (None, _) => {
+                            let text = if self.settings.ma2_python.is_some() { "Your own Python environment" } else { "Not set up" };
+                            ui.label(egui::RichText::new(text).weak());
+                        }
+                        (Some(_), size) => {
+                            ui.label(size.map_or("…".to_string(), gigabytes));
+                        }
+                    }
+                    if let Some(dir) = ours.clone().filter(|_| self.about.removing.is_none()) {
+                        let busy = self.child.is_some() || self.setup.is_some() || self.render.is_some();
+                        let remove = ui
+                            .add_enabled(!busy, egui::Button::new("Remove"))
+                            .on_hover_text(format!("Deletes {} (Python, PyTorch, MatAnyone 2 and its weights). RVM plays instead until it's set up again.", dir.display()))
+                            .on_disabled_hover_text("Not while playing, setting up, saving or matting ahead");
+                        if remove.clicked()
+                            && rfd::MessageDialog::new()
+                                .set_title("Remove MatAnyone 2?")
+                                .set_description("This deletes MatAnyone 2's environment. Set it up again from Matting any time (another download of about 6 GB).")
+                                .set_buttons(rfd::MessageButtons::YesNo)
+                                .show()
+                                == rfd::MessageDialogResult::Yes
+                        {
+                            self.about.removing = Some(std::thread::spawn(move || ma2::remove(&dir)));
+                        }
+                    }
+                    ui.end_row();
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "To remove Cameo itself: remove it from the menus (Windows), then delete its folder and the settings folder.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        self.about.open = open;
+        if !open {
+            // Worked out again next time.
+            self.about.sizing = false;
+        }
+        if self.about.removing.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
     fn actions_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let playing = self.child.is_some();
@@ -1175,8 +1353,13 @@ impl Launcher {
                     self.play();
                 }
             }
-            if cfg!(windows) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("About").on_hover_text("Version, licenses, bug reports, and freeing up space").clicked() {
+                    self.about.open = !self.about.open;
+                }
+                if !cfg!(windows) {
+                    return;
+                }
                     let (label, tip) = if self.installed {
                         ("Remove from menus", "Remove \"Play with Cameo\" from the right-click menu, and the Start menu shortcut")
                     } else {
@@ -1191,8 +1374,7 @@ impl Launcher {
                         });
                         self.installed = install::is_installed();
                     }
-                });
-            }
+            });
         });
         self.render_ui(ui);
         if let Some((text, error)) = &self.message {
@@ -1322,6 +1504,19 @@ fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egu
     egui::CollapsingHeader::new(egui::RichText::new(title).heading()).default_open(open).show(ui, add);
 }
 
+/// Bytes in the files under `dir`.
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
 fn cache_root(s: &Settings) -> PathBuf {
     s.cache_dir.clone().unwrap_or_else(buffered::default_cache_root)
 }
@@ -1407,7 +1602,24 @@ fn models() -> Vec<PathBuf> {
 }
 
 impl eframe::App for Launcher {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.about.gpus.is_empty()
+            && let Some(render) = frame.wgpu_render_state()
+        {
+            let mut gpus: Vec<String> = render
+                .available_adapters
+                .iter()
+                .map(|a| a.get_info())
+                .filter(|i| i.device_type != eframe::wgpu::DeviceType::Cpu)
+                .map(|i| format!("{} ({:?}, driver {})", i.name, i.backend, i.driver_info))
+                .collect();
+            gpus.dedup();
+            if gpus.is_empty() {
+                let i = render.adapter.get_info();
+                gpus.push(format!("{} ({:?})", i.name, i.backend));
+            }
+            self.about.gpus = gpus;
+        }
         self.poll_child();
         self.poll_setup();
         self.poll_render();
@@ -1480,6 +1692,7 @@ impl eframe::App for Launcher {
             });
         });
 
+        self.about_ui(ui.ctx());
         self.save();
         if self.child.is_some() || self.setup.is_some() || self.render.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));

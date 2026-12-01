@@ -129,6 +129,8 @@ pub struct Session {
     pub looping: bool,
     /// The overlay's size, once it's been changed with the mouse wheel.
     pub scale: Option<f64>,
+    /// Where the user moved the subject to (its feet, in screen pixels), once they have.
+    pub placed: Option<(i32, i32)>,
     /// Position in the playlist, and its length.
     pub index: usize,
     pub items: usize,
@@ -402,6 +404,11 @@ impl Player {
                 session.changed();
                 return Ok(Applied::Nothing);
             }
+            Control::Moved(x, y) => {
+                session.placed = Some((x, y));
+                session.changed();
+                return Ok(Applied::Nothing);
+            }
             Control::Next if session.index + 1 < session.items || (session.looping && session.items > 1) => {
                 return Ok(Applied::Leave(Outcome::Next));
             }
@@ -493,6 +500,7 @@ mod tests {
             muted: false,
             looping: false,
             scale: None,
+            placed: None,
             index,
             items,
             title: String::new(),

@@ -36,6 +36,18 @@ pub fn find_dir() -> Option<PathBuf> {
     [near, default_dir()].into_iter().find(|d| d.join(READY).is_file() && venv_python(d).is_some())
 }
 
+/// The environment Cameo set up itself (not one given with --ma2-python), to remove.
+pub fn own_dir() -> Option<PathBuf> {
+    find_dir().or_else(|| Some(default_dir()).filter(|d| d.is_dir()))
+}
+
+/// Removes an environment `own_dir` found: unmarked as ready first, so one only part
+/// removed (a file in use, say) isn't used, and setting up again mends it.
+pub fn remove(dir: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(dir.join(READY));
+    std::fs::remove_dir_all(dir)
+}
+
 fn venv_python(dir: &Path) -> Option<PathBuf> {
     let venv = dir.join("venv");
     [venv.join("Scripts").join("python.exe"), venv.join("bin").join("python")].into_iter().find(|p| p.exists())

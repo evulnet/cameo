@@ -64,6 +64,9 @@ them, and the launcher has a button for both). On Windows 11 the entries are und
 more options**. They run `cameow.exe`, which is Cameo without a console window: it logs to
 `cameo.log` next to the settings, and shows errors in a dialog. For a bug report, turn on
 the launcher's detailed log (or pass `--debug`): it adds what Cameo and ffmpeg were doing.
+Then **About → Copy diagnostics** in the launcher copies the versions, GPU, settings and the
+end of the log, with your videos' names and folders masked, to paste into the report.
+About also frees up space: the matte cache, and MatAnyone 2's environment (about 6 GB).
 
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
 at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
@@ -72,8 +75,11 @@ screen; `center` or a percentage like `30%` centre the subject there. With more 
 screen, `--screen` picks which: `main` (the default), `mouse` (the one with the mouse
 pointer, so the right-click menu plays on the screen you clicked on) or a number, counting
 from 1 left to right; on Windows each screen's own taskbar is used. Moved to a screen with
-a different scaling, the overlay keeps its size on screen. `--pos X,Y` places the
-window anywhere. Clicks on the
+a different scaling, the overlay keeps its size on screen. Drag the subject somewhere else
+and it stands there from then on, its feet where you left them (as **Where you last put it**
+under Stands in the launcher; picking another place there forgets it). `--pos X,Y` places
+the window anywhere. Each video in a playlist plays at its own size, the overlay changing
+size between them. Clicks on the
 transparent parts of the overlay go to the windows underneath. Click the subject (or press
 **Ctrl+Alt+C**, see `--hotkey`) to focus it: it gets an outline and these controls work. A
 seek bar appears over its head while it's paused, seeking or buffering, with the volume
@@ -93,7 +99,7 @@ under it and a repeat toggle at its end.
 | N / P, or the media keys | Next / previous video (P restarts the video if it's past 3 s) |
 | S | Save a screengrab of the subject: a PNG with transparency, cropped to them, in Pictures/Cameo (`--snapshot-dir`, or Screengrabs in the launcher) |
 | Click the ⚠ (shown while nobody's in the picture) | Show the seek bar |
-| Drag the subject | Move the overlay |
+| Drag the subject | Move the overlay; remembered for next time |
 | Esc or the hotkey, or click anywhere else | Unfocus |
 | Q | Quit (or Ctrl+C in the terminal) |
 

@@ -15,6 +15,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 mod buffered;
+mod diagnostics;
 mod export;
 pub mod install;
 mod instance;
@@ -711,7 +712,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         }
     };
     let info = provider.info();
-    let size = (info.width, info.height);
+    let mut size = (info.width, info.height);
 
     let overlay = Overlay::new()?;
     let handle = overlay.handle();
@@ -741,6 +742,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         muted: args.mute || (settings.muted && args.volume.is_none()),
         looping,
         scale: None,
+        placed: None,
         index,
         items: items.len(),
         title: String::new(),
@@ -753,7 +755,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
     let worker = std::thread::spawn(move || -> anyhow::Result<()> {
         let mut provider = Some(provider);
         let mut start = start;
-        let mut matter = None;
+        let mut matter: Option<Box<dyn Matter>> = None;
         // Videos in a row that failed to open or play; stop when they all have.
         let mut failed = 0;
         let result = loop {
@@ -764,16 +766,39 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             let opened = match provider.take() {
                 Some(p) => Ok(p),
                 None => {
+                    // Each at its own size (so it's matted as Matte ahead does, and as
+                    // it would play on its own): the overlay gets ready for it first.
+                    // Models made for one size take frames of that size, whatever the video's.
+                    let fixed =
+                        matter.as_ref().and_then(|m| m.fixed_size()).filter(|_| matte.kind != MatteKind::Matanyone2);
+                    let decode = cameo_decode::DecodeOptions { width: args.width, ..Default::default() };
+                    let next = match fixed {
+                        Some(_) => None,
+                        None => cameo_decode::probe_video(video, &decode).ok().map(|p| p.info),
+                    };
+                    if let Some(next) = next
+                        && (next.width, next.height) != size
+                    {
+                        handle.video(next);
+                        size = (next.width, next.height);
+                    }
                     let opts = OpenOptions {
                         matte: &matte,
                         width: args.width,
-                        size: Some(size),
+                        size: fixed.or(Some(size)),
                         start,
                         matter: matter.take(),
                         gpu_edges: true,
                         hwdec: hwdec.clone(),
                     };
-                    open(video, opts)
+                    open(video, opts).inspect(|p| {
+                        // In case the frames aren't the size probing said.
+                        let info = p.info();
+                        if (info.width, info.height) != size {
+                            handle.video(info);
+                            size = (info.width, info.height);
+                        }
+                    })
                 }
             };
             let outcome = opened.and_then(|mut p| {
@@ -832,6 +857,8 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         opacity: args.opacity.unwrap_or(settings.opacity),
         hotkey: Some(args.hotkey.unwrap_or(settings.hotkey))
             .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("none")),
+        // Where the user left it, unless told where to stand it this time.
+        stand_at: settings.placed.filter(|_| args.stand.is_none() && args.screen.is_none()).map(|[x, y]| (x, y)),
         stand: match args.stand {
             Some(s) => s,
             None => settings.stand.parse().unwrap_or_else(|e| {
@@ -911,13 +938,16 @@ impl Saver {
 }
 
 fn save_session(s: &Session) {
-    let (volume, muted, looping, scale) = (s.volume, s.muted, s.looping, s.scale);
+    let (volume, muted, looping, scale, placed) = (s.volume, s.muted, s.looping, s.scale, s.placed);
     Settings::update(|saved| {
         saved.volume = volume;
         saved.muted = muted;
         saved.looping = looping;
         if let Some(scale) = scale {
             saved.scale = scale;
+        }
+        if let Some((x, y)) = placed {
+            saved.placed = Some([x, y]);
         }
     });
 }

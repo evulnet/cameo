@@ -53,6 +53,9 @@ pub struct OverlayOptions {
     pub hotkey: Option<String>,
     /// Where along the taskbar the subject stands, without a `position`.
     pub stand: Stand,
+    /// Where the user last left the subject: its feet (bottom middle), in screen pixels.
+    /// Stood there instead of on the taskbar, if it's on a screen.
+    pub stand_at: Option<(i32, i32)>,
     /// Which screen, without a `position`.
     pub screen: OnScreen,
     /// While nobody is in the picture, a warning sign where they'd be, so it's clear the
@@ -154,6 +157,7 @@ impl Default for OverlayOptions {
             opacity: 1.0,
             hotkey: None,
             stand: Stand::Start,
+            stand_at: None,
             screen: OnScreen::Main,
             nobody_sign: true,
             snapshot_dir: None,
@@ -185,6 +189,9 @@ pub enum Control {
     /// The overlay was made this size (as `OverlayOptions::scale`), with the mouse wheel:
     /// for remembering.
     Resized(f64),
+    /// The user moved the overlay: the subject's feet (bottom middle) are now here, in
+    /// screen pixels. For standing it there next time.
+    Moved(i32, i32),
 }
 
 /// Playback state shown in the seek bar.
@@ -216,6 +223,9 @@ pub enum OverlayEvent {
     /// The stream ended or failed; close the window.
     Finished,
     Hotkey,
+    /// The next video's frames are this size (in a playlist); answered once the overlay
+    /// takes them.
+    Video(StreamInfo, std::sync::mpsc::Sender<()>),
 }
 
 /// Cheap to clone; send frames to the overlay from any thread.
@@ -234,6 +244,16 @@ impl OverlayHandle {
 
     pub fn finish(&self) {
         let _ = self.0.send_event(OverlayEvent::Finished);
+    }
+
+    /// Makes the overlay ready for frames of the next video's size (a playlist's videos
+    /// each play at their own), waiting until it is: before the video is opened, so its
+    /// decoder finds the GPU buffers it can decode into.
+    pub fn video(&self, info: StreamInfo) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.0.send_event(OverlayEvent::Video(info, tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
     }
 }
 
@@ -290,6 +310,8 @@ impl Overlay {
             scale_factor: 1.0,
             flash_until: None,
             moved_by_user: false,
+            at_remembered: false,
+            reported_feet: None,
             placed_at: None,
             sinking_since: None,
             offscreen_since: None,
@@ -401,6 +423,10 @@ struct App {
     scale_factor: f64,
     /// The user chose the position or dragged the window: don't move it again.
     moved_by_user: bool,
+    /// Standing the subject where the user left it last time (`OverlayOptions::stand_at`).
+    at_remembered: bool,
+    /// Where the subject's feet were last reported to be after the user moved it.
+    reported_feet: Option<(i32, i32)>,
     /// Where the window was last put, to tell when the user has dragged it.
     placed_at: Option<PhysicalPosition<i32>>,
     /// Since when the subject's feet have been below the taskbar.
@@ -491,8 +517,21 @@ impl App {
             // The video's top left goes there, with the room for the shadow around it.
             return Some(PhysicalPosition::new(x - self.pad[0] as i32, y - self.pad[1] as i32));
         }
+        let remembered = self.opts.stand_at.and_then(|(x, y)| {
+            let on = el.available_monitors().find(|m| {
+                let (p, s) = (m.position(), m.size());
+                (p.x..p.x + s.width as i32).contains(&x) && (p.y..p.y + s.height as i32).contains(&y)
+            })?;
+            let (p, s) = (on.position(), on.size());
+            Some(desktop::Spot { floor: y, x, left: p.x, right: p.x + s.width as i32 })
+        });
+        if self.opts.stand_at.is_some() && remembered.is_none() {
+            log::debug!("where the subject was left isn't on a screen now; standing it on the taskbar");
+        }
+        self.at_remembered = remembered.is_some();
         let monitor = self.pick_monitor(el);
         let spot = match &monitor {
+            _ if let Some(spot) = remembered => spot,
             Some(mon) => {
                 let (m, p) = (mon.size(), mon.position());
                 desktop::spot_on(p.x, p.y, m.width, m.height).unwrap_or(
@@ -554,6 +593,8 @@ impl App {
     /// where asked, keeping it `margin` inside the screen.
     fn window_x(&self, spot: desktop::Spot, width: i32, [l, r]: [i32; 2], margin: i32) -> i32 {
         let target = match self.opts.stand {
+            // Where the user left it last time.
+            _ if self.at_remembered => spot.x,
             // The video against the edge (its padding for the shadow can go off screen).
             Stand::Left => return spot.left - self.pad[0] as i32,
             Stand::Right => return spot.right - width + self.pad[2] as i32,
@@ -1141,7 +1182,7 @@ impl App {
                 self.seek_until = Some(now + SEEK_LINGER);
             }
             Control::Next | Control::Previous => self.seek_until = Some(now + SEEK_LINGER),
-            Control::TogglePause | Control::Resized(_) => {}
+            Control::TogglePause | Control::Resized(_) | Control::Moved(..) => {}
         }
         (self.controls)(c);
         self.refresh_ui();
@@ -1190,6 +1231,90 @@ impl App {
         self.place_checked = None;
         self.control(Control::Resized(scale));
         w.request_redraw();
+    }
+
+    /// Takes frames of `info`'s size from now on: a new window size (at the same scale)
+    /// and GPU buffers to match. Placed as the first video was, on the taskbar by the
+    /// subject; if the user moved it, with the subject's feet where they were.
+    fn switch_video(&mut self, info: StreamInfo) -> anyhow::Result<()> {
+        let same = (info.width, info.height) == (self.info.width, self.info.height);
+        self.info = info;
+        let Some(w) = self.window.clone() else { return Ok(()) };
+        if same {
+            return Ok(());
+        }
+        log::debug!("next video is {}x{}", info.width, info.height);
+        let video = (
+            (info.width as f64 * self.opts.scale).round().max(1.0) as u32,
+            (info.height as f64 * self.opts.scale).round().max(1.0) as u32,
+        );
+        let pad = self.opts.shadow.padding(video.1 as f32);
+        self.notice_user_move();
+        if self.moved_by_user {
+            // The subject's feet stay where they were (the bottom middle of the video
+            // without one).
+            let [x0, _, x1, y1] = video_rect(w.inner_size(), self.pad);
+            let (fx, fy) = match self.subject_rect().or(self.last_subject) {
+                Some([l, _, r, b]) => ((l + r) * 0.5, b),
+                None => ((x0 + x1) * 0.5, y1),
+            };
+            if let Ok(pos) = w.inner_position() {
+                let at = PhysicalPosition::new(
+                    (pos.x as f64 + fx as f64 - pad[0] as f64 - video.0 as f64 * 0.5).round() as i32,
+                    (pos.y as f64 + fy as f64 - pad[1] as f64 - video.1 as f64).round() as i32,
+                );
+                w.set_outer_position(at);
+            }
+        } else {
+            // Placed again by the new video's first frames.
+            self.placed = false;
+            self.placed_at = None;
+        }
+        self.pad = pad;
+        let [l, t, r, b] = pad;
+        let _ = w.request_inner_size(PhysicalSize::new(video.0 + l + r, video.1 + t + b));
+        // Its buffers go (and stop being offered to decoders) before new ones are made.
+        self.gpu = None;
+        self.gpu = Some(gpu::Gpu::new(w.clone(), info, self.opts.opacity, self.opts.edges, self.opts.shadow)?);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_ready(&self.status.ready);
+            gpu.resize(w.inner_size().width, w.inner_size().height);
+        }
+        self.label = None;
+        self.pending = None;
+        self.shown = None;
+        self.got_frame = false;
+        self.started = Instant::now();
+        self.bar_anchor = None;
+        self.last_subject = None;
+        self.feet = None;
+        self.nobody_since = None;
+        self.place_checked = None;
+        self.sinking_since = None;
+        self.offscreen_since = None;
+        w.request_redraw();
+        Ok(())
+    }
+
+    /// After the user moves the overlay, says where the subject's feet are now, to stand
+    /// it there next time.
+    fn report_move(&mut self) {
+        self.notice_user_move();
+        if !self.moved_by_user || self.opts.position.is_some() {
+            return;
+        }
+        let Some(w) = self.window.clone() else { return };
+        let Ok(pos) = w.inner_position() else { return };
+        let [x0, _, x1, y1] = video_rect(w.inner_size(), self.pad);
+        let (fx, fy) = match self.subject_rect().or(self.last_subject) {
+            Some([l, _, r, b]) => ((l + r) * 0.5, b),
+            None => ((x0 + x1) * 0.5, y1),
+        };
+        let feet = (pos.x + fx.round() as i32, pos.y + fy.round() as i32);
+        if self.reported_feet != Some(feet) {
+            self.reported_feet = Some(feet);
+            self.control(Control::Moved(feet.0, feet.1));
+        }
     }
 
     fn preview_volume(&mut self, v: f32) {
@@ -1311,12 +1436,20 @@ impl ApplicationHandler<OverlayEvent> for App {
                 self.poll_cursor();
             }
             OverlayEvent::Finished => el.exit(),
+            OverlayEvent::Video(info, done) => {
+                if let Err(e) = self.switch_video(info) {
+                    self.error = Some(e);
+                    el.exit();
+                }
+                let _ = done.send(());
+            }
         }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Moved(_) => self.report_move(),
             WindowEvent::Focused(on) => {
                 log::debug!("window {}", if on { "activated" } else { "deactivated" });
                 self.set_focus(on)
