@@ -298,6 +298,12 @@ def speed_up(net, dev):
             log("CAMEO_MA2_COMPILE needs Triton (on Windows: pip install \"triton-windows<3.8\"); not compiling")
             compiled = False
 
+    # Compiled, the convolutions are faster in channels-last layout (about 5% overall at
+    # 720p on an RTX 5070 Ti). Not otherwise: uncompiled, the adds and upsampling between
+    # them get slower in that layout by as much as the convolutions gain.
+    if compiled:
+        net.to(memory_format=torch.channels_last)
+
     def wrap(fn, compile_it):
         if compiled and compile_it:
             fn = torch.compile(fn, dynamic=False)

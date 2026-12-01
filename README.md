@@ -281,7 +281,8 @@ At 720 the edges look nearly as sharp as at 1080; at 540 they're slightly softer
 On NVIDIA GPUs the worker replays each part of the network as a recorded CUDA graph,
 keeps the weights in fp16 and uses a faster memory read-out; the mattes match the
 original code's to within fp16 rounding. `CAMEO_MA2_COMPILE=1` also compiles the decoder
-with `torch.compile`. That's about a third faster again, but it needs Triton
+with `torch.compile`, in channels-last layout. That's about 45% faster again (48 to 70 fps
+at 720p on an RTX 5070 Ti, with mattes within one level of the uncompiled ones), but it needs Triton
 (`pip install "triton-windows<3.8"` on Windows; it comes with PyTorch on Linux).
 Compiling takes over a minute for each new frame size; later runs take about 5 s,
 using PyTorch's cache. Other GPUs and the CPU run the original code.
