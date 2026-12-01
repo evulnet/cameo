@@ -24,6 +24,8 @@ Errors go to stderr, and the worker exits.
 
 On NVIDIA GPUs the model runs much faster than MatAnyone 2's own inference code, with the
 same results (to within fp16 rounding); see speed_up(). --plain turns that off.
+CAMEO_MA2_TENSORRT=1 (with torch_tensorrt installed) and CAMEO_MA2_COMPILE=1 (with
+Triton) make it faster again.
 
 MatAnyone 2 (https://github.com/pq-yang/MatAnyone2) is under the NTU S-Lab License 1.0:
 non-commercial use only.
@@ -52,7 +54,107 @@ def log(msg):
     print(f"matanyone2 worker: {msg}", file=sys.stderr, flush=True)
 
 
-def speed_up(net, dev):
+class TensorRT:
+    """Runs parts of the network as TensorRT engines, one for each input signature, which
+    are exported and built the first time and saved in cache_dir for later runs."""
+
+    FORMAT = 1  # change when what's saved changes
+
+    def __init__(self, net, torch_tensorrt, cache_dir):
+        import hashlib
+        import torch
+        self.torch, self.trt, self.net, self.cache_dir = torch, torch_tensorrt, net, cache_dir
+        # Saved engines hold the weights, so their names depend on them (and on what built them).
+        with torch.no_grad():
+            weights = repr([(n, tuple(p.shape), str(p.dtype), p.double().sum().item())
+                            for n, p in net.state_dict().items()])
+        self.base = repr((self.FORMAT, hashlib.sha256(weights.encode()).hexdigest(), torch.__version__,
+                          torch_tensorrt.__version__, torch.cuda.get_device_name()))
+
+    def part(self, fn, name, fallback):
+        """fn as engines, or as fallback for input signatures that don't build."""
+        engines = {}
+
+        def run(*args, **kwargs):
+            torch = self.torch
+            from torch.utils._pytree import tree_flatten, tree_unflatten
+            flat, spec = tree_flatten((args, kwargs))
+            # TensorRT reads non-contiguous inputs as if they were contiguous.
+            tensors = [x.contiguous() for x in flat if isinstance(x, torch.Tensor)]
+            key = repr((self.base, name, repr(spec), [(tuple(x.shape), str(x.dtype))
+                       if isinstance(x, torch.Tensor) else x for x in flat]))
+            engine = engines.get(key)
+            if engine is None:
+                engine = engines[key] = self._engine(fn, name, key, flat, spec, tensors)
+            if engine == "fallback":
+                return fallback(*args, **kwargs)
+            module, skeleton, out_spec = engine
+            # The engine does its own fp16 conversions, and has no autocast kernel.
+            with torch.autocast("cuda", enabled=False):
+                out = iter(module(*tensors))
+            return tree_unflatten([next(out) if x is TensorRT else x for x in skeleton], out_spec)
+
+        return run
+
+    def _engine(self, fn, name, key, flat, spec, tensors):
+        import hashlib
+        import time
+        import warnings
+        torch = self.torch
+        from torch.utils._pytree import tree_flatten, tree_unflatten
+        path = os.path.join(self.cache_dir, hashlib.sha256(key.encode()).hexdigest()[:32] + ".pt2")
+        start = time.perf_counter()
+        try:
+            # What fn returns besides tensors (Nones, say) is put back around the engine's
+            # tensors; TensorRT returns only tensors.
+            args, kwargs = tree_unflatten(flat, spec)
+            out_flat, out_spec = tree_flatten(fn(*args, **kwargs))
+            skeleton = [TensorRT if isinstance(x, torch.Tensor) else x for x in out_flat]
+            with torch.autocast("cuda", enabled=False), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                if os.path.exists(path):
+                    module = self.trt.load(path).module()
+                    how = "loaded"
+                else:
+                    module = self._build(fn, flat, spec, tensors)
+                    os.makedirs(self.cache_dir, exist_ok=True)
+                    self.trt.save(module, path + ".tmp.pt2", output_format="exported_program",
+                                  arg_inputs=tensors)
+                    os.replace(path + ".tmp.pt2", path)
+                    how = "built"
+            log(f"TensorRT {name}: {how} in {time.perf_counter() - start:.1f} s")
+            return module, skeleton, out_spec
+        except Exception as e:
+            log(f"TensorRT {name}: not using it for these inputs ({type(e).__name__}: {e})")
+            return "fallback"
+
+    def _build(self, fn, flat, spec, tensors):
+        torch = self.torch
+        from torch.utils._pytree import tree_flatten, tree_unflatten
+        net = self.net
+
+        class Part(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.net = net  # so export sees the weights
+
+            def forward(self, *ts):
+                it = iter(ts)
+                args, kwargs = tree_unflatten(
+                    [next(it) if isinstance(x, torch.Tensor) else x for x in flat], spec)
+                with torch.autocast("cuda"):
+                    out = tree_flatten(fn(*args, **kwargs))[0]
+                return tuple(x for x in out if isinstance(x, torch.Tensor))
+
+        with torch.no_grad():
+            exported = torch.export.export(Part(), tuple(tensors), strict=False)
+            # Strongly typed (torch_tensorrt's default here, which wants only fp32 listed):
+            # each layer in the precision autocast gives it, as in PyTorch.
+            return self.trt.dynamo.compile(exported, arg_inputs=tensors, min_block_size=1,
+                                           enabled_precisions={torch.float32})
+
+
+def speed_up(net, dev, cache_dir):
     """Makes MatAnyone 2 (at the commit the setup scripts install) fast on CUDA.
 
     Its inference code launches over a thousand small GPU kernels per frame, and Python
@@ -298,23 +400,47 @@ def speed_up(net, dev):
             log("CAMEO_MA2_COMPILE needs Triton (on Windows: pip install \"triton-windows<3.8\"); not compiling")
             compiled = False
 
+    # Optionally, the convolutional parts run as TensorRT engines (which need torch_tensorrt):
+    # about as fast as compiled (72 fps at 720p on an RTX 5070 Ti, to 70 compiled and 48
+    # without either), without Triton. They're built the first time for each frame size
+    # (a minute and a half in all) and saved, so later runs load them in about a second.
+    # Not the object transformer (TensorRT's gives NaNs) or the uncertainty head (it
+    # doesn't convert, and is tiny). With both, the rest is compiled.
+    tensorrt = None
+    if os.environ.get("CAMEO_MA2_TENSORRT") == "1":
+        import logging
+        # Otherwise they log hundreds of lines for each engine built, and a notice about
+        # quantization on import.
+        for name in ["torch_tensorrt", "torch_tensorrt [TensorRT Conversion Context]",
+                     "torch._library.fake_class_registry"]:
+            logging.getLogger(name).setLevel(logging.ERROR)
+        try:
+            import torch_tensorrt
+            tensorrt = TensorRT(net, torch_tensorrt, cache_dir)
+        except ImportError as e:
+            log(f"CAMEO_MA2_TENSORRT needs torch_tensorrt ({e}); not using TensorRT")
+    trt_parts = {"encode_image", "transform_key", "encode_mask", "pixel_fusion", "segment"}
+
     # Compiled, the convolutions are faster in channels-last layout (about 5% overall at
     # 720p on an RTX 5070 Ti). Not otherwise: uncompiled, the adds and upsampling between
-    # them get slower in that layout by as much as the convolutions gain.
-    if compiled:
+    # them get slower in that layout by as much as the convolutions gain. (TensorRT picks
+    # layouts itself.)
+    if compiled and not tensorrt:
         net.to(memory_format=torch.channels_last)
 
-    def wrap(fn, compile_it):
-        if compiled and compile_it:
+    def wrap(fn, name):
+        if tensorrt and name in trt_parts:
+            fn = tensorrt.part(fn, name, torch.compile(fn, dynamic=False) if compiled else fn)
+        elif compiled and name != "readout_query":
             fn = torch.compile(fn, dynamic=False)
         return Graphed(fn, pool)
 
     pool = torch.cuda.graph_pool_handle()
-    read_core = wrap(read_core, True)
+    read_core = wrap(read_core, "read_core")
     for name in ["encode_image", "transform_key", "encode_mask", "pred_uncertainty",
                  "pixel_fusion", "readout_query", "segment"]:
-        setattr(net, name, wrap(getattr(net, name), name != "readout_query"))
-    log(f"sped up: CUDA graphs{', torch.compile' if compiled else ''}, "
+        setattr(net, name, wrap(getattr(net, name), name))
+    log(f"sped up: CUDA graphs{', TensorRT' if tensorrt else ''}{', torch.compile' if compiled else ''}, "
         f"{len(half)} of {len(layers)} layers in fp16, {len(folded)} batch norms folded")
 
 
@@ -410,7 +536,7 @@ def main():
     log(f"loading model on {dev}")
     net = MatAnyone2.from_pretrained("PeiqingYang/MatAnyone2").to(dev).eval()
     if cuda and not a.plain:
-        speed_up(net, dev)
+        speed_up(net, dev, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tensorrt"))
 
     inp = sys.stdin.buffer
     out.write(b"CAMEOMA2" + struct.pack("<I", PROTOCOL))

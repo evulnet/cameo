@@ -285,7 +285,22 @@ with `torch.compile`, in channels-last layout. That's about 45% faster again (48
 at 720p on an RTX 5070 Ti, with mattes within one level of the uncompiled ones), but it needs Triton
 (`pip install "triton-windows<3.8"` on Windows; it comes with PyTorch on Linux).
 Compiling takes over a minute for each new frame size; later runs take about 5 s,
-using PyTorch's cache. Other GPUs and the CPU run the original code.
+using PyTorch's cache.
+
+`CAMEO_MA2_TENSORRT=1` runs the convolutional parts (all but the object transformer) as
+TensorRT engines instead: about as fast as compiling (72 fps at 720p on the 5070 Ti, with
+mattes within one level of the uncompiled ones), without Triton. It needs
+`torch_tensorrt` for the PyTorch you have, and TensorRT for its CUDA; for the setup
+script's PyTorch 2.11 with CUDA 12.8 (`uv` and the Python are in the directory it
+installed to):
+
+    uv pip install --python <python> "tensorrt-cu12==10.15.1.29" "tensorrt-cu12-libs==10.15.1.29" "tensorrt-cu12-bindings==10.15.1.29" dllist
+    uv pip install --python <python> --no-deps --extra-index-url https://download.pytorch.org/whl/cu128 "torch_tensorrt==2.11.0+cu128"
+
+(about 2 GB). The engines are built the first time for each frame size, which takes
+about a minute and a half, and saved in Cameo's cache directory under `worker/tensorrt`
+(about 300 MB for each size); later runs load them in about a second. Other GPUs and the
+CPU run the original code.
 
 Frames go to the worker as the video's own YUV, which it converts to RGB on its GPU the
 way the overlay does, rather than as RGB from ffmpeg: half the bytes, and no conversion
