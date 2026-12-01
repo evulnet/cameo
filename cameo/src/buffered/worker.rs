@@ -39,8 +39,9 @@ pub struct WorkerOutput {
 
 /// Starts the worker and waits for it to load the model (which downloads it the first time).
 /// Starts the worker for frames of `size` (width, height); it says it's ready once it has
-/// made what they need the first time (TensorRT engines, compiled code), so that isn't
-/// counted as matting time.
+/// made what they need the first time (compiled code), so that isn't counted as matting
+/// time. TensorRT engines it doesn't have yet are built in the background, by a process of
+/// its own that carries on if Cameo quits, and used once they're there.
 pub fn spawn(cfg: &WorkerConfig, size: (u32, u32)) -> anyhow::Result<(WorkerInput, WorkerOutput)> {
     let script = match &cfg.script {
         Some(s) => s.clone(),

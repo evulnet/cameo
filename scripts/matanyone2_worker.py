@@ -28,7 +28,8 @@ With torch_tensorrt installed, its convolutional parts run as TensorRT engines; 
 with Triton installed, they're compiled with torch.compile. Either makes it about 40%
 faster again. CAMEO_MA2_TENSORRT=0 or CAMEO_MA2_COMPILE=0 turns that one off (and =1 asks
 for it, saying why if it can't be had). The first time for each frame size takes a minute
-or two; --prepare does it before the worker says it's ready.
+or two: --prepare compiles before the worker says it's ready, and TensorRT engines are built
+in the background (by this script with --build) and used once they're there.
 
 MatAnyone 2 (https://github.com/pq-yang/MatAnyone2) is under the NTU S-Lab License 1.0:
 non-commercial use only.
@@ -58,15 +59,30 @@ def log(msg):
 
 
 class TensorRT:
-    """Runs parts of the network as TensorRT engines, one for each input signature, which
-    are exported and built the first time and saved in cache_dir for later runs."""
+    """Runs parts of the network as TensorRT engines, one for each input signature, saved
+    in cache_dir.
+
+    Building an engine takes a minute or two for each frame size, so a worker doesn't wait
+    for it: where an engine isn't there yet, the part runs as plain PyTorch (about 30%
+    slower), and start_builder() starts a separate process (this script with --build) to
+    build them in the background. poll() loads them as they appear, and the CUDA graphs
+    that ran without them are recorded again (see Graphed). The builder carries on if
+    Cameo quits, so the next run has them."""
 
     FORMAT = 1  # change when what's saved changes
+    POLL = 2.0  # seconds between looks for engines being built
+    STALE = 30 * 60  # seconds after which a builder's lock is taken to be left over
 
-    def __init__(self, net, torch_tensorrt, cache_dir):
+    def __init__(self, net, torch_tensorrt, cache_dir, build):
         import hashlib
         import torch
         self.torch, self.trt, self.net, self.cache_dir = torch, torch_tensorrt, net, cache_dir
+        self.build = build  # build missing engines here (the builder), instead of waiting
+        self.pending = {}  # path -> (a part's engines, key, name): not built yet
+        self.version = 0  # goes up whenever an engine is loaded after a part ran without it
+        self.next_poll = 0.0
+        self.lock = None
+        self.waiting = False  # for a builder (start_builder's been called)
         # Saved engines hold the weights, so their names depend on them (and on what built them).
         with torch.no_grad():
             weights = repr([(n, tuple(p.shape), str(p.dtype), p.double().sum().item())
@@ -75,7 +91,8 @@ class TensorRT:
                           torch_tensorrt.__version__, torch.cuda.get_device_name()))
 
     def part(self, fn, name, fallback):
-        """fn as engines, or as fallback for input signatures that don't build."""
+        """fn as engines, or as fallback for input signatures that don't build (or aren't
+        built yet)."""
         engines = {}
 
         def run(*args, **kwargs):
@@ -89,7 +106,9 @@ class TensorRT:
             engine = engines.get(key)
             if engine is None:
                 engine = engines[key] = self._engine(fn, name, key, flat, spec, tensors)
-            if engine == "fallback":
+                if engine == "pending":
+                    self.pending[self._path(key)] = (engines, key, name)
+            if engine in ("fallback", "pending"):
                 return fallback(*args, **kwargs)
             module, skeleton, out_spec = engine
             # The engine does its own fp16 conversions, and has no autocast kernel.
@@ -99,13 +118,29 @@ class TensorRT:
 
         return run
 
-    def _engine(self, fn, name, key, flat, spec, tensors):
+    def _path(self, key):
         import hashlib
-        import time
+        return os.path.join(self.cache_dir, hashlib.sha256(key.encode()).hexdigest()[:32] + ".pt2")
+
+    def _load(self, path):
         import warnings
+        with self.torch.autocast("cuda", enabled=False), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return self.trt.load(path).module()
+
+    def _engine(self, fn, name, key, flat, spec, tensors):
+        import time
         torch = self.torch
         from torch.utils._pytree import tree_flatten, tree_unflatten
-        path = os.path.join(self.cache_dir, hashlib.sha256(key.encode()).hexdigest()[:32] + ".pt2")
+        path = self._path(key)
+        try:
+            # A build that failed in the last day isn't tried again (or waited for).
+            if time.time() - os.path.getmtime(path + ".failed") < 24 * 3600:
+                return "fallback"
+        except OSError:
+            pass
+        if not self.build and not os.path.exists(path):
+            return "pending"
         start = time.perf_counter()
         try:
             # What fn returns besides tensors (Nones, say) is put back around the engine's
@@ -113,18 +148,24 @@ class TensorRT:
             args, kwargs = tree_unflatten(flat, spec)
             out_flat, out_spec = tree_flatten(fn(*args, **kwargs))
             skeleton = [TensorRT if isinstance(x, torch.Tensor) else x for x in out_flat]
-            with torch.autocast("cuda", enabled=False), warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                if os.path.exists(path):
-                    module = self.trt.load(path).module()
-                    how = "loaded"
-                else:
-                    module = self._build(fn, flat, spec, tensors)
-                    os.makedirs(self.cache_dir, exist_ok=True)
-                    self.trt.save(module, path + ".tmp.pt2", output_format="exported_program",
-                                  arg_inputs=tensors)
-                    os.replace(path + ".tmp.pt2", path)
-                    how = "built"
+            if os.path.exists(path):
+                module = self._load(path)
+                how = "loaded"
+            else:
+                import warnings
+                with torch.autocast("cuda", enabled=False), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        module = self._build(fn, flat, spec, tensors)
+                        os.makedirs(self.cache_dir, exist_ok=True)
+                        self.trt.save(module, path + ".tmp.pt2", output_format="exported_program",
+                                      arg_inputs=tensors)
+                        os.replace(path + ".tmp.pt2", path)
+                    except Exception:
+                        # So workers don't wait for it, nor builders try again.
+                        open(path + ".failed", "w").close()
+                        raise
+                how = "built"
             log(f"TensorRT {name}: {how} in {time.perf_counter() - start:.1f} s")
             return module, skeleton, out_spec
         except Exception as e:
@@ -156,8 +197,94 @@ class TensorRT:
             return self.trt.dynamo.compile(exported, arg_inputs=tensors, min_block_size=1,
                                            enabled_precisions={torch.float32})
 
+    def _building(self):
+        """Whether a builder is (or may still be) at work on this run's engines."""
+        import time
+        try:
+            return self.lock is not None and time.time() - os.path.getmtime(self.lock) < self.STALE
+        except OSError:
+            return False
 
-def speed_up(net, dev, cache_dir):
+    def start_builder(self, what, argv):
+        """Starts a builder for the engines still pending (`what` names the frame size, and
+        `argv` are this worker's arguments for it), unless one is at it already. There's
+        one builder at a time (each needs GPU memory of its own), so if one is building for
+        another size, this run goes without, and the engines are built another time."""
+        import subprocess
+        import time
+        if not self.pending:
+            return
+        self.waiting = True
+        os.makedirs(self.cache_dir, exist_ok=True)
+        self.lock = os.path.join(self.cache_dir, "building.lock")
+        try:
+            if os.path.exists(self.lock) and time.time() - os.path.getmtime(self.lock) >= self.STALE:
+                os.remove(self.lock)
+            fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                with open(self.lock) as f:
+                    other = f.read()
+            except OSError:
+                other = None
+            if other == what:
+                log(f"TensorRT: engines for {what} are being built; running without them until they're done")
+            else:
+                log("TensorRT: engines for another size are being built; running without them this time")
+                self.lock = None
+            return
+        os.write(fd, what.encode())
+        os.close(fd)
+        log(f"TensorRT: building engines for {what} in the background (a minute or two); "
+            f"running without them until they're done")
+        command = [sys.executable, "-u", os.path.abspath(__file__), *argv, "--build", "--lock", self.lock]
+        if os.name == "nt":
+            # No console, its own process group, lower priority, and out of any job this is
+            # in (which may end it with this one: an SSH session's does) where that's allowed.
+            flags = 0x08000000 | 0x00000200 | 0x00004000
+            tries = [{"creationflags": flags | 0x01000000}, {"creationflags": flags}]
+        else:
+            tries = [{"start_new_session": True}]
+        try:
+            with open(os.path.join(self.cache_dir, "build.log"), "wb") as logfile:
+                for i, extra in enumerate(tries):
+                    try:
+                        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=logfile,
+                                         stderr=logfile, close_fds=True, **extra)
+                        break
+                    except OSError:
+                        if i == len(tries) - 1:
+                            raise
+        except Exception as e:
+            log(f"TensorRT: couldn't start building ({e})")
+            os.remove(self.lock)
+            self.lock = None
+
+    def poll(self):
+        """Loads the pending engines that have been built; returns self.version."""
+        import time
+        if not self.waiting or not self.pending or self.torch.cuda.is_current_stream_capturing():
+            return self.version
+        now = time.monotonic()
+        if now < self.next_poll:
+            return self.version
+        self.next_poll = now + self.POLL
+        building = self._building()
+        for path, (engines, key, name) in list(self.pending.items()):
+            if os.path.exists(path):
+                # The part's next call loads it.
+                del engines[key]
+                self.version += 1
+            elif not building:
+                # The builder's gone without building it: run without it.
+                engines[key] = "fallback"
+            else:
+                continue
+            del self.pending[path]
+        return self.version
+
+
+def speed_up(net, dev, cache_dir, build=False):
     """Makes MatAnyone 2 (at the commit the setup scripts install) fast on CUDA.
 
     Its inference code launches over a thousand small GPU kernels per frame, and Python
@@ -347,13 +474,18 @@ def speed_up(net, dev, cache_dir):
         """Runs fn eagerly the first time it sees an input signature, records it as a CUDA
         graph the second time, and replays that from then on. fn must have no side effects
         or host syncs. Outputs are copied out of the graph's buffers, so callers can keep
-        them."""
+        them. When `changed` (a TensorRT's poll) gives a new version, fn now runs something
+        else (an engine that's been built), so its graphs are recorded again."""
 
-        def __init__(self, fn, pool):
-            self.fn, self.pool = fn, pool
+        def __init__(self, fn, pool, changed=None):
+            self.fn, self.pool, self.changed = fn, pool, changed
             self.seen = {}
+            self.version = changed() if changed else 0
 
         def __call__(self, *args, **kwargs):
+            if self.changed and self.changed() != self.version:
+                self.version = self.changed()
+                self.seen.clear()
             flat, spec = tree_flatten((args, kwargs))
             key = (repr(spec), tuple((tuple(x.shape), x.dtype, x.stride(), x.device)
                                      if isinstance(x, torch.Tensor) else x for x in flat))
@@ -395,8 +527,8 @@ def speed_up(net, dev, cache_dir):
     # Where torch_tensorrt is installed, the convolutional parts run as TensorRT engines:
     # 69 fps at 720p on an RTX 5070 Ti, to 67 compiled (below) and 49 with neither, with
     # the first results of a run sooner than compiled and the least CPU. They're built the
-    # first time for each frame size (a minute or so in all, and about 300 MB on disk) and
-    # saved, so later runs load them in about a second. Not the object transformer
+    # first time for each frame size (a minute or so in all, in the background, and about
+    # 300 MB on disk) and saved, so later runs load them in about a second. Not the object transformer
     # (TensorRT's gives NaNs) or the uncertainty head (it doesn't convert, and is tiny).
     # CAMEO_MA2_TENSORRT=0 turns them off; =1 says why when they can't be had.
     want_trt = os.environ.get("CAMEO_MA2_TENSORRT")
@@ -410,7 +542,7 @@ def speed_up(net, dev, cache_dir):
             logging.getLogger(name).setLevel(logging.ERROR)
         try:
             import torch_tensorrt
-            tensorrt = TensorRT(net, torch_tensorrt, cache_dir)
+            tensorrt = TensorRT(net, torch_tensorrt, cache_dir, build)
         except ImportError as e:
             if want_trt == "1":
                 log(f"CAMEO_MA2_TENSORRT needs torch_tensorrt ({e}); not using TensorRT")
@@ -459,7 +591,7 @@ def speed_up(net, dev, cache_dir):
             fn = tensorrt.part(fn, name, Compiled(fn, name) if compiled else fn)
         elif compiled and name != "readout_query":
             fn = Compiled(fn, name)
-        return Graphed(fn, pool)
+        return Graphed(fn, pool, tensorrt.poll if tensorrt and name in trt_parts else None)
 
     pool = torch.cuda.graph_pool_handle()
     read_core = wrap(read_core, "read_core")
@@ -468,7 +600,7 @@ def speed_up(net, dev, cache_dir):
         setattr(net, name, wrap(getattr(net, name), name))
     log(f"sped up: CUDA graphs{', TensorRT' if tensorrt else ''}{', torch.compile' if compiled else ''}, "
         f"{len(half)} of {len(layers)} layers in fp16, {len(folded)} batch norms folded")
-    return bool(tensorrt or compiled)
+    return tensorrt if tensorrt else compiled
 
 
 _area_weights = {}
@@ -541,9 +673,16 @@ def main():
     ap.add_argument("--plain", action="store_true",
                     help="run MatAnyone 2's inference code as it is (much slower on CUDA)")
     ap.add_argument("--prepare", default=None, metavar="WxH",
-                    help="before saying it's ready, build or load what frames this size need "
-                         "(TensorRT engines, compiled code)")
+                    help="before saying it's ready, load or make what frames this size need "
+                         "(compiled code; TensorRT engines are built in the background)")
+    ap.add_argument("--build", action="store_true",
+                    help="build the TensorRT engines --prepare's frames need, then exit")
+    ap.add_argument("--lock", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.lock:
+        # The builder's done (or failed): workers waiting for it stop waiting.
+        import atexit
+        atexit.register(lambda: os.path.exists(a.lock) and os.remove(a.lock))
 
     # Results go to a copy of stdout of our own; stdout itself goes to stderr, so whatever
     # else writes there (a library's download notice, from Python or C) shows in the log
@@ -567,7 +706,11 @@ def main():
     net = MatAnyone2.from_pretrained("PeiqingYang/MatAnyone2").to(dev).eval()
     built = False
     if cuda and not a.plain:
-        built = speed_up(net, dev, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tensorrt"))
+        built = speed_up(net, dev, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tensorrt"),
+                         build=a.build)
+    if a.build and not hasattr(built, "start_builder"):
+        log("--build: no TensorRT here, so nothing to build")
+        return
 
     def inference_size(h, w):
         s = min(h, w)
@@ -577,11 +720,13 @@ def main():
 
     autocast = torch.amp.autocast("cuda", enabled=cuda)
     if built and a.prepare:
-        # TensorRT engines and compiled code are made for each input shape the first time it
-        # comes, which is a minute or two for a frame size not seen before. Here that's
-        # before Cameo starts measuring how fast matting goes, instead of during it: a
-        # dummy run, long enough for the memory to reach its full size, and a short pass
-        # back over its start (which has the same shapes).
+        # Compiled code is made for each input shape the first time it comes, which is a
+        # minute or two for a frame size not seen before. Here that's before Cameo starts
+        # measuring how fast matting goes, instead of during it: a dummy run, long enough
+        # for the memory to reach its full size, and a short pass back over its start
+        # (which has the same shapes). TensorRT engines that aren't there are noted here
+        # instead, and built in the background (by this script with --build, which does the
+        # same dummy run but builds them as it goes).
         import time
         start = time.perf_counter()
         w, h = (int(x) for x in a.prepare.lower().split("x"))
@@ -601,7 +746,12 @@ def main():
                     c.output_prob_to_mask(c.step(img))
                 del c
         torch.cuda.synchronize()
-        log(f"ready for {w}x{h} frames in {time.perf_counter() - start:.1f} s")
+        log(f"{'built engines' if a.build else 'ready'} for {w}x{h} frames in {time.perf_counter() - start:.1f} s")
+        if a.build:
+            return
+        if hasattr(built, "start_builder"):
+            argv = ["--max-size", str(a.max_size), "--warmup", str(a.warmup), "--prepare", a.prepare]
+            built.start_builder(f"{nw}x{nh}", argv + (["--device", a.device] if a.device else []))
 
     inp = sys.stdin.buffer
     out.write(b"CAMEOMA2" + struct.pack("<I", PROTOCOL))

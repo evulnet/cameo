@@ -309,10 +309,14 @@ starts matting sooner (the first frames after a seek aren't slower) and uses the
 but a little more GPU memory (2.9 GB at 720p, to 2.7 compiled and 2.3 plain).
 `CAMEO_MA2_TENSORRT=0` or `CAMEO_MA2_COMPILE=0` turns either off, to compare.
 
-Either way, the first time for each frame size takes a minute or two (shown as starting
-MatAnyone 2). Compiled code goes in PyTorch's cache and loads in about 5 s later; the
-TensorRT engines go in Cameo's cache directory under `worker/tensorrt` (about 300 MB for
-each size) and load in about a second. Other GPUs and the CPU run the original code.
+Compiled, the first time for each frame size takes a minute or two (shown as starting
+MatAnyone 2); later, the code loads from PyTorch's cache in about 5 s. TensorRT engines
+don't hold up playback: a new frame size starts at once without them, at about the plain
+speed, while a background process builds them (two to five minutes, slower while matting
+shares the GPU), and they're swapped in as they're ready. That process carries on if you
+quit, and its messages go to `worker/tensorrt/build.log`. The engines go in Cameo's cache
+directory under `worker/tensorrt` (about 300 MB for each size) and load in about a second
+later. Other GPUs and the CPU run the original code.
 
 Frames go to the worker as the video's own YUV, which it converts to RGB on its GPU the
 way the overlay does, rather than as RGB from ffmpeg: half the bytes, and no conversion
