@@ -582,8 +582,10 @@ fn run(command: Command) -> anyhow::Result<()> {
 }
 
 fn init_logging(gui: bool, debug: bool) {
-    // Detail from cameo itself (and the helpers' messages), not from its libraries.
-    let default = if debug { "info,cameo=debug" } else { "info" };
+    // Detail from cameo itself (and the helpers' messages), only warnings from its
+    // libraries (ONNX Runtime, wgpu, egui), which say a lot at info. ("cameo" covers its
+    // crates too: cameo_decode and so on.) RUST_LOG still overrides it.
+    let default = if debug { "warn,cameo=debug" } else { "warn,cameo=info" };
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default));
     if gui {
         // No console: append to a log file instead.
