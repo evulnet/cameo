@@ -6,7 +6,7 @@ members = ["cameo", "crates/*"]
 version = "0.1.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/nkavassalis/cameo"
+repository = "https://github.com/evulnet/cameo"
 
 [workspace.dependencies]
 cameo-core = { path = "crates/cameo-core" }

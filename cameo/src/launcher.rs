@@ -1229,7 +1229,7 @@ impl Launcher {
             .show(ctx, |ui| {
                 ui.heading(format!("Cameo {}", env!("CARGO_PKG_VERSION")));
                 ui.label("Plays videos as an overlay on your desktop, with the background taken out.");
-                ui.hyperlink_to("github.com/nkavassalis/cameo", "https://github.com/nkavassalis/cameo");
+                ui.hyperlink_to("github.com/evulnet/cameo", "https://github.com/evulnet/cameo");
                 ui.label(egui::RichText::new("Free software, under the MIT or Apache 2.0 license.").small());
                 ui.add_space(6.0);
                 ui.strong("Made with");
@@ -1257,10 +1257,7 @@ impl Launcher {
                     {
                         let report = crate::diagnostics::report(&self.settings, &self.about.gpus, &self.settings.playlist);
                         ui.ctx().copy_text(report);
-                        self.message = Some((
-                            "Diagnostics copied: paste them into a bug report. Video names and folders are masked; have a look before posting.".into(),
-                            false,
-                        ));
+                        self.message = Some(("Diagnostics copied.".into(), false));
                     }
                     if ui.button("Settings and logs folder").clicked() {
                         show_in_folder(&settings::path());

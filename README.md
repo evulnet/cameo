@@ -30,7 +30,7 @@ renders the result with `wgpu`. Ways to use it:
 ## Download
 
 Packages for Windows, macOS (Apple silicon) and Linux are on the
-[releases page](https://github.com/nkavassalis/cameo/releases). Unzip one anywhere. Cameo
+[releases page](https://github.com/evulnet/cameo/releases). Unzip one anywhere. Cameo
 also needs [ffmpeg](https://ffmpeg.org): `winget install Gyan.FFmpeg` on Windows, `brew install
 ffmpeg` on macOS, your package manager on Linux (or put it in an `ffmpeg` folder next to
 Cameo). Then run `cameo` (on Windows, `cameow.exe`) for the launcher, and on Windows press
