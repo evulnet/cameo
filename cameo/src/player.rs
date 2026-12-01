@@ -42,6 +42,10 @@ pub trait Provider: Send {
     fn next(&mut self) -> anyhow::Result<Option<Frame>>;
     /// Step over the next frame without showing it (to catch up). `false` at the end.
     fn skip(&mut self) -> anyhow::Result<bool>;
+    /// While buffering, what it's waiting for, to show.
+    fn status_text(&self) -> Option<String> {
+        None
+    }
     /// How much of each slice of the timeline is matted, 0..255 (empty if not tracked).
     fn ready_slices(&self, _slices: usize) -> Vec<u8> {
         Vec::new()
@@ -123,12 +127,14 @@ pub struct Session {
     pub volume: f32,
     pub muted: bool,
     pub looping: bool,
+    /// The overlay's size, once it's been changed with the mouse wheel.
+    pub scale: Option<f64>,
     /// Position in the playlist, and its length.
     pub index: usize,
     pub items: usize,
     /// The video's name, for screengrabs.
     pub title: String,
-    /// Called when the volume, mute or looping changes, to save them.
+    /// Called when the volume, mute, looping or size changes, to save them.
     pub on_change: Box<dyn FnMut(&Session) + Send>,
 }
 
@@ -227,6 +233,10 @@ pub fn run(
             looping: session.looping,
             title: session.title.clone(),
             seconds: player.pos as f64 / info.fps,
+            message: match readiness {
+                Readiness::Buffering(_) if !player.paused => provider.status_text(),
+                _ => None,
+            },
         };
         let stale = last_status.as_ref().is_none_or(|(t, s)| {
             t.elapsed() >= STATUS_EVERY
@@ -235,6 +245,7 @@ pub fn run(
                 || s.volume != status.volume
                 || s.muted != status.muted
                 || s.looping != status.looping
+                || s.message != status.message
         });
         if stale {
             overlay.status(status.clone());
@@ -386,6 +397,11 @@ impl Player {
                 session.changed();
                 return Ok(Applied::Nothing);
             }
+            Control::Resized(scale) => {
+                session.scale = Some(scale);
+                session.changed();
+                return Ok(Applied::Nothing);
+            }
             Control::Next if session.index + 1 < session.items || (session.looping && session.items > 1) => {
                 return Ok(Applied::Leave(Outcome::Next));
             }
@@ -476,6 +492,7 @@ mod tests {
             volume: 0.5,
             muted: false,
             looping: false,
+            scale: None,
             index,
             items,
             title: String::new(),

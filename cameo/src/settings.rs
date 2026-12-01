@@ -61,6 +61,8 @@ pub struct Settings {
     pub shadow_distance: f32,
     /// The launcher's playlist.
     pub playlist: Vec<PathBuf>,
+    /// Whether the launcher shows its options (they're folded away at first).
+    pub options_open: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +97,7 @@ impl Default for Settings {
             shadow_angle: -45.0,
             shadow_distance: 0.03,
             playlist: Vec::new(),
+            options_open: false,
         }
     }
 }

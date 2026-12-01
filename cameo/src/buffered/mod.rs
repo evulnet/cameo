@@ -51,6 +51,8 @@ pub struct Buffered {
     gpu_edges: bool,
     /// Last time a buffering message was logged.
     logged: Option<Instant>,
+    /// What buffering waits for, to show (see `Provider::status_text`).
+    waiting_for: Option<String>,
     /// Playing on from a lead buffered earlier (see `keeps_playing`).
     flowing: bool,
     /// Time spent reading frames, their alpha and estimating edge colours, and how many.
@@ -74,6 +76,8 @@ struct State {
     /// Where the player wants frames from (set on seek); taken by the producer.
     request: Option<u64>,
     loading: bool,
+    /// Since when `loading` has been set.
+    loading_since: Option<Instant>,
     error: Option<String>,
     /// Where the video really ends, once the producer has decoded that far. The frame
     /// count from the container is only an estimate.
@@ -111,7 +115,7 @@ impl Buffered {
         let yuv = std::env::var_os("CAMEO_MA2_RGB").is_none();
         let decode = DecodeOptions { yuv, cuda: false, host_memory: true, loop_ahead: false, ..decode };
         let info = source.info();
-        let key = cache_key(video, &info, source.retimed(), &opts.worker)?;
+        let key = cache_key(video, &info, source.retimed(), opts.worker.max_size)?;
         let path = opts.cache_root.join(key).join("alpha.cache");
         let cache = AlphaCache::open(&path, info.width, info.height)?;
         housekeeping::touch(&path);
@@ -162,6 +166,7 @@ impl Buffered {
             max_wait: opts.max_wait,
             alpha: vec![0; info.width as usize * info.height as usize],
             logged: None,
+            waiting_for: None,
             flowing: false,
             timing: Default::default(),
             timed: 0,
@@ -203,8 +208,10 @@ impl Provider for Buffered {
     fn readiness(&mut self, index: u64, lead: bool) -> anyhow::Result<Readiness> {
         let (rate, waiting_rate, loading, error, end, refining) = {
             let st = self.shared.state.lock().unwrap();
-            (st.planning_rate(), st.rate.fps(), st.loading, st.error.clone(), st.end, st.refining.clone())
+            let loading = st.loading.then(|| st.loading_since.map_or(Duration::ZERO, |t| t.elapsed()));
+            (st.planning_rate(), st.rate.fps(), loading, st.error.clone(), st.end, st.refining.clone())
         };
+        self.waiting_for = None;
         if end.is_some_and(|e| index >= e) {
             return Ok(Readiness::Ready); // the end: the next frame is None
         }
@@ -229,23 +236,46 @@ impl Provider for Buffered {
         let need = needed_lead(remaining, rate, self.info.fps, self.max_wait);
         let ready = keeps_playing(self.flowing, have, self.info.fps) || need.is_some_and(|n| have >= n);
         self.flowing = ready;
-        if !ready && self.logged.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
-            self.logged = Some(Instant::now());
-            match (rate, need) {
+        if !ready {
+            let log_now = self.logged.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+            if log_now {
+                self.logged = Some(Instant::now());
+            }
+            self.waiting_for = Some(match (rate, need) {
                 (Some(r), Some(n)) => {
                     // It mattes at the waiting speed meanwhile.
                     let now = waiting_rate.unwrap_or(r);
-                    log::info!(
-                        "buffering: matting at {now:.1} fps ({r:.1} while playing; the video is {:.0} fps), {} of {} ready; about {} to go",
-                        self.info.fps,
-                        format_time(have as f64 / self.info.fps),
-                        format_time(n as f64 / self.info.fps),
-                        format_time((n - have) as f64 / now),
-                    )
+                    let left = format_time((n.saturating_sub(have)) as f64 / now);
+                    if log_now {
+                        log::info!(
+                            "buffering: matting at {now:.1} fps ({r:.1} while playing; the video is {:.0} fps), {} of {} ready; about {left} to go",
+                            self.info.fps,
+                            format_time(have as f64 / self.info.fps),
+                            format_time(n as f64 / self.info.fps),
+                        );
+                    }
+                    format!("Matting ahead so it plays without stopping: about {left} to go")
                 }
-                _ if loading && have == 0 => log::info!("buffering: starting MatAnyone 2..."),
-                _ => log::info!("buffering: measuring matting speed..."),
-            }
+                _ if loading.is_some() && have == 0 => {
+                    if log_now {
+                        log::info!("buffering: starting MatAnyone 2...");
+                    }
+                    // Past a few seconds, it's making what this frame size needs for
+                    // the first time (see the worker's --prepare).
+                    if loading.is_some_and(|t| t > Duration::from_secs(20)) {
+                        "Getting MatAnyone 2 ready for this video size (only the first time: a minute or two)…"
+                            .to_string()
+                    } else {
+                        "Starting MatAnyone 2…".to_string()
+                    }
+                }
+                _ => {
+                    if log_now {
+                        log::info!("buffering: measuring matting speed...");
+                    }
+                    "Measuring how fast this computer mattes…".to_string()
+                }
+            });
         }
         Ok(match need {
             _ if ready => {
@@ -327,6 +357,10 @@ impl Provider for Buffered {
             }
         }
         Ok(Some(Prepared { frames, total, done }))
+    }
+
+    fn status_text(&self) -> Option<String> {
+        self.waiting_for.clone()
     }
 
     fn ready_slices(&self, slices: usize) -> Vec<u8> {
@@ -477,7 +511,11 @@ fn produce(
     // Started when there's something to matte (not at all for a video matted already).
     shared.state.lock().unwrap().loading = false;
     let start_worker = || -> anyhow::Result<Running> {
-        shared.state.lock().unwrap().loading = true;
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.loading = true;
+            st.loading_since = Some(Instant::now());
+        }
         let started = worker::spawn(cfg, (w, h));
         shared.state.lock().unwrap().loading = false;
         let (input, mut output) = started?;
@@ -649,6 +687,8 @@ fn produce(
             }
             let mut st = shared.state.lock().unwrap();
             st.end = Some(st.end.map_or(index, |e| e.min(index)));
+            // For telling how much of the video is matted without opening it (`matted`).
+            let _ = std::fs::write(shared.rate_file.with_file_name(END_FILE), st.end.unwrap_or(index).to_string());
             next = None;
             continue;
         };
@@ -788,7 +828,7 @@ fn scale_plane(plane: &[u8], w: u32, h: u32, to_w: u32, to_h: u32) -> Vec<u8> {
 
 /// Identifies a video and the settings its matte depends on, so the cache is reused only
 /// when it would give the same result.
-fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, cfg: &WorkerConfig) -> anyhow::Result<String> {
+fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, max_size: u32) -> anyhow::Result<String> {
     let path = std::path::absolute(video)?;
     let meta = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
     let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
@@ -801,7 +841,7 @@ fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, cfg: &WorkerConfig)
         modified.map(|d| d.as_secs()),
         info.width,
         info.height,
-        cfg.max_size,
+        max_size,
         // Variable frame rate videos used to be decoded with repeated frames, so the
         // frame numbers of a cache from then don't match.
         if retimed { "|retimed" } else { "" }
@@ -819,6 +859,39 @@ fn cache_key(video: &Path, info: &StreamInfo, retimed: bool, cfg: &WorkerConfig)
         })
         .unwrap_or_default();
     Ok(format!("{stem}-{hash:016x}"))
+}
+
+/// Where a video's cache says it really ends (its frame count), once matting has got there.
+const END_FILE: &str = "end";
+
+/// How much of a video is matted already, for MatAnyone 2 at `max_size` with its cache in
+/// `cache_root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Matted {
+    pub frames: u64,
+    /// How many frames there are: where it ends if matting has been there, otherwise the
+    /// container's count.
+    pub total: Option<u64>,
+}
+
+impl Matted {
+    pub fn complete(&self) -> bool {
+        // The container's count is only an estimate, a few frames out.
+        self.total.is_some_and(|t| self.frames + 2 >= t && self.frames > 0)
+    }
+}
+
+/// How much of `video` is matted, as it would be played on its own (frames of its own
+/// size). `Ok(None)` for none; an error if the cache is in use (by playback, or matting
+/// ahead) or the video can't be read.
+pub fn matted(video: &Path, cache_root: &Path, max_size: u32) -> anyhow::Result<Option<Matted>> {
+    let probe = cameo_decode::probe_video(video, &DecodeOptions::default())?;
+    let info = probe.info;
+    let key = cache_key(video, &info, probe.retimed, max_size)?;
+    let dir = cache_root.join(key);
+    let Some(frames) = cache::count(&dir.join("alpha.cache"), info.width, info.height)? else { return Ok(None) };
+    let end = std::fs::read_to_string(dir.join(END_FILE)).ok().and_then(|t| t.trim().parse().ok());
+    Ok(Some(Matted { frames, total: end.or(info.frames) }))
 }
 
 /// The per-user cache directory: `$CAMEO_CACHE`, or the platform's usual place.

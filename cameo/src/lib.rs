@@ -740,6 +740,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         volume: args.volume.map_or(settings.volume, |v| v as f32 / 100.0),
         muted: args.mute || (settings.muted && args.volume.is_none()),
         looping,
+        scale: None,
         index,
         items: items.len(),
         title: String::new(),
@@ -910,11 +911,14 @@ impl Saver {
 }
 
 fn save_session(s: &Session) {
-    let (volume, muted, looping) = (s.volume, s.muted, s.looping);
+    let (volume, muted, looping, scale) = (s.volume, s.muted, s.looping, s.scale);
     Settings::update(|saved| {
         saved.volume = volume;
         saved.muted = muted;
         saved.looping = looping;
+        if let Some(scale) = scale {
+            saved.scale = scale;
+        }
     });
 }
 
@@ -1227,7 +1231,10 @@ mod tests {
         let Ok(Command::Play(p)) = parse_strs(&["play", "a.mp4"]) else { panic!() };
         assert_eq!(p.matte.resolve(&s).kind, MatteKind::Matanyone2);
         assert!(matches!(parse_strs(&["install"]), Ok(Command::Install)));
-        assert!(matches!(parse_strs(&["setup-matanyone2"]), Ok(Command::SetupMatanyone2 { dest: None, tensorrt: false })));
+        assert!(matches!(
+            parse_strs(&["setup-matanyone2"]),
+            Ok(Command::SetupMatanyone2 { dest: None, tensorrt: false })
+        ));
         assert!(parse_strs(&["--help"]).is_err()); // shows help
         assert!(parse_strs(&["play"]).is_err()); // needs a video
         let Ok(Command::Prepare(p)) = parse_strs(&["prepare", "dir", "--progress"]) else { panic!() };

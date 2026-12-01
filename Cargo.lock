@@ -412,6 +412,7 @@ dependencies = [
 name = "cameo-overlay"
 version = "0.1.3"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "cameo-core",
  "cameo-decode",

@@ -14,6 +14,8 @@ winit.workspace = true
 wgpu.workspace = true
 global-hotkey = "0.10"
 png = "0.18"
+# Text in the overlay (what buffering is waiting for), in a font the system has.
+ab_glyph = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # The version wgpu-hal uses, so its D3D12 types are ours (for sharing frame buffers).

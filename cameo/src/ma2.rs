@@ -54,6 +54,57 @@ pub fn locate(python: Option<&Path>, source: Option<&Path>) -> Option<Env> {
     Some(Env { python, source, hf_home })
 }
 
+/// What an environment's PyTorch can run MatAnyone 2 faster with (see the worker's
+/// `speed_up`), as far as can be told from its files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Speedups {
+    /// PyTorch built for NVIDIA GPUs.
+    pub cuda: bool,
+    pub triton: bool,
+    pub tensorrt: bool,
+}
+
+impl Speedups {
+    pub fn of(python: &Path) -> Self {
+        // python is venv/Scripts/python.exe or venv/bin/python.
+        let Some(venv) = python.parent().and_then(Path::parent) else { return Self::default() };
+        let mut dirs = vec![venv.join("Lib").join("site-packages")];
+        if let Ok(lib) = std::fs::read_dir(venv.join("lib")) {
+            dirs.extend(lib.flatten().map(|e| e.path().join("site-packages")));
+        }
+        let mut found = Self::default();
+        for dir in dirs.iter().filter(|d| d.is_dir()) {
+            found.triton |= dir.join("triton").is_dir();
+            found.tensorrt |= dir.join("torch_tensorrt").is_dir();
+            // Windows builds come from PyTorch's CUDA index ("+cu128"); Linux ones from
+            // PyPI, with NVIDIA's libraries as packages of their own.
+            found.cuda |= dir.join("nvidia").is_dir()
+                || std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.starts_with("torch-") && name.contains("+cu")
+                });
+        }
+        found
+    }
+
+    /// What the worker will use, as it decides (CAMEO_MA2_TENSORRT and CAMEO_MA2_COMPILE
+    /// turn them off).
+    pub fn describe(&self) -> &'static str {
+        let off = |var: &str| std::env::var(var).is_ok_and(|v| v == "0");
+        if cfg!(target_os = "macos") {
+            "on the GPU (Metal)"
+        } else if !self.cuda {
+            "on the CPU (slow)"
+        } else if self.tensorrt && !off("CAMEO_MA2_TENSORRT") {
+            "fastest (TensorRT)"
+        } else if self.triton && !off("CAMEO_MA2_COMPILE") {
+            "fast (compiled)"
+        } else {
+            "on the GPU"
+        }
+    }
+}
+
 /// The command that sets it up in `dest` (or the default place), writing the setup
 /// script out first.
 pub fn setup_command(dest: Option<&Path>) -> anyhow::Result<Command> {

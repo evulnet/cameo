@@ -269,12 +269,14 @@ pub struct VideoInfo {
     pub info: StreamInfo,
     /// It has its own transparency.
     pub has_alpha: bool,
+    /// It has a variable frame rate, decoded at its average rate (see `FfmpegSource::retimed`).
+    pub retimed: bool,
 }
 
 /// Looks at a video (with ffprobe) without starting to decode it.
 pub fn probe_video(path: impl AsRef<Path>, opts: &DecodeOptions) -> Result<VideoInfo> {
-    let (probed, alpha, ..) = probe(path.as_ref(), opts)?;
-    Ok(VideoInfo { info: sized(probed, opts), has_alpha: alpha.has })
+    let (probed, alpha, retime, ..) = probe(path.as_ref(), opts)?;
+    Ok(VideoInfo { info: sized(probed, opts), has_alpha: alpha.has, retimed: retime.is_some() })
 }
 
 /// The frames' size with `opts`.

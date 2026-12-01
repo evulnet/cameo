@@ -55,6 +55,8 @@ struct Params {
     shadow_shape: vec4<f32>,
     // Where the video is in the window (x0, y0, x1, y1), with room around it for the shadow.
     video: vec4<f32>,
+    // A line of text: its top left corner (window pixels), width and height (0 for none).
+    text: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -63,6 +65,9 @@ struct Params {
 
 // Linear, for blurring the subject's alpha into a shadow.
 @group(0) @binding(3) var smp: sampler;
+
+// The text's coverage, in its top left corner, one texel per window pixel.
+@group(0) @binding(4) var text_tex: texture_2d<f32>;
 
 fn premultiplied(p: vec2<i32>) -> vec4<f32> {
     let last = vec2<i32>(textureDimensions(frame_tex)) - 1;
@@ -227,6 +232,21 @@ fn spinner(p: vec2<f32>) -> vec4<f32> {
     return over(rgba(color, ring * a), c);
 }
 
+// White text on a dark backdrop like the seek bar's. Premultiplied.
+fn text_label(p: vec2<f32>) -> vec4<f32> {
+    let t = params.text;
+    let pad = t.w * 0.45;
+    let back = vec4<f32>(t.x - pad * 1.6, t.y - pad, t.x + t.z + pad * 1.6, t.y + t.w + pad);
+    let edge = rounded_box(p, back, (back.w - back.y) * 0.5);
+    var c = rgba(vec3<f32>(0.0), 0.6 * (1.0 - smoothstep(-0.5, 0.5, edge)));
+    let q = p - t.xy;
+    if all(q >= vec2<f32>(0.0)) && all(q < t.zw) {
+        let ink = textureLoad(text_tex, vec2<i32>(q), 0).r;
+        c = over(rgba(vec3<f32>(1.0), ink), c);
+    }
+    return c;
+}
+
 // Distance to an upward-pointing equilateral triangle with half-side r, y up.
 fn triangle(p: vec2<f32>, r: f32) -> f32 {
     let k = sqrt(3.0);
@@ -317,6 +337,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if params.nobody.z > 0.0 {
         c = over(nobody_sign(in.pos.xy), c);
+    }
+    if params.text.z > 0.0 {
+        c = over(text_label(in.pos.xy), c);
     }
     if params.premultiply > 0.5 {
         return c;

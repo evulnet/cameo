@@ -20,6 +20,7 @@ mod gpu;
 mod shadow;
 #[cfg(target_os = "macos")]
 mod surface;
+mod text;
 mod yuv;
 pub use shadow::{ShadowOptions, ShadowStyle};
 mod share;
@@ -181,6 +182,9 @@ pub enum Control {
     Next,
     /// The previous video in the playlist (or the start of this one, if it's been playing a while).
     Previous,
+    /// The overlay was made this size (as `OverlayOptions::scale`), with the mouse wheel:
+    /// for remembering.
+    Resized(f64),
 }
 
 /// Playback state shown in the seek bar.
@@ -202,6 +206,8 @@ pub struct PlaybackStatus {
     /// The video's name, and how far into it playback is in seconds: to name screengrabs.
     pub title: String,
     pub seconds: f64,
+    /// What buffering is waiting for, shown with the spinner or seek bar while it does.
+    pub message: Option<String>,
 }
 
 pub enum OverlayEvent {
@@ -271,6 +277,7 @@ impl Overlay {
             drag: None,
             volume_until: None,
             ui: gpu::Ui::default(),
+            label: None,
             spot: None,
             placed: false,
             got_frame: false,
@@ -328,6 +335,11 @@ const CURSOR_POLL: Duration = Duration::from_millis(16);
 const HIT_ALPHA: u8 = 96;
 /// How long the seek bar stays up after a seek.
 const SEEK_LINGER: Duration = Duration::from_millis(2500);
+/// Size change per wheel notch, as a factor.
+const SCALE_STEP: f64 = 1.06;
+// As the launcher's Size slider.
+const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.25..=3.0;
+
 /// Volume change per key press or wheel notch.
 const VOLUME_STEP: f32 = 0.05;
 
@@ -363,6 +375,8 @@ struct App {
     /// Keep the volume bar up until then, after a change.
     volume_until: Option<Instant>,
     ui: gpu::Ui,
+    /// `status.message` as drawn (at its size in pixels), and as sent to the GPU.
+    label: Option<(String, u32, text::Bitmap)>,
     /// Where the subject should stand, while it hasn't been placed there yet.
     spot: Option<desktop::Spot>,
     /// Moved so the subject stands on `spot` (or the user chose the position).
@@ -433,6 +447,7 @@ impl App {
         self.gpu =
             Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity, self.opts.edges, self.opts.shadow)?);
         self.window = Some(window);
+        self.label = None; // for the new GPU's texture
         if self.opts.click_through {
             if !cursor::AVAILABLE {
                 log::info!("can't track the mouse here: clicks pass through until the hotkey focuses the overlay");
@@ -966,6 +981,51 @@ impl App {
         }
     }
 
+    /// Where `status.message` goes (see `gpu::Ui::text`): under the spinner, or above the
+    /// seek bar (below it if there's no room). Zero size for nowhere.
+    fn label_rect(&mut self, show_bar: bool) -> [f32; 4] {
+        let message = self.status.message.clone().filter(|_| self.status.buffering.is_some() || !self.got_frame);
+        let (Some(message), Some(w)) = (message, self.window.clone()) else { return [0.0; 4] };
+        let spinner = self.spinner();
+        if spinner.is_none() && !show_bar {
+            return [0.0; 4];
+        }
+        let size = w.inner_size();
+        let unit = (w.scale_factor() as f32).max(1.0);
+        let px = (14.0 * unit).round() as u32;
+        if self.label.as_ref().is_none_or(|(m, p, _)| *m != message || *p != px) {
+            let room = (size.width as f32 - 40.0 * unit).max(0.0) as u32;
+            let Some(bitmap) = text::rasterize(&message, px as f32, room.min(gpu::TEXT_SIZE.0), gpu::TEXT_SIZE.1)
+            else {
+                return [0.0; 4];
+            };
+            if let Some(gpu) = &self.gpu {
+                gpu.set_text(&bitmap);
+            }
+            self.label = Some((message, px, bitmap));
+        }
+        let Some((_, _, b)) = &self.label else { return [0.0; 4] };
+        let (tw, th) = (b.width as f32, b.height as f32);
+        let pad = th * 0.45;
+        let (cx, y) = match spinner {
+            Some([x, y, r, _]) => (x, y + r * 1.7 + pad + 6.0 * unit),
+            None => {
+                let [x0, y0, x1, y1] = self.bar_rect();
+                let backdrop = 1.2 * (y1 - y0);
+                let above = y0 - backdrop - 6.0 * unit - pad - th;
+                let below = y1
+                    + backdrop
+                    + 6.0 * unit
+                    + pad
+                    + if self.volume_visible() { 4.0 * (y1 - y0) + 2.0 * backdrop } else { 0.0 };
+                ((x0 + x1) * 0.5, if above >= pad + 2.0 * unit { above } else { below })
+            }
+        };
+        let margin = pad * 1.6 + 2.0 * unit;
+        let x = (cx - tw * 0.5).clamp(margin, (size.width as f32 - tw - margin).max(margin));
+        [x.round(), y.round(), tw, th]
+    }
+
     fn refresh_ui(&mut self) {
         let show_bar = self.bar_visible();
         let show_volume = self.volume_visible();
@@ -977,7 +1037,9 @@ impl App {
             let subject = self.subject_rect();
             self.bar_anchor = Some((self.layout_bar(subject.or(self.last_subject)), subject.is_some()));
         }
+        let text = self.label_rect(show_bar);
         let ui = gpu::Ui {
+            text,
             highlight: self.focused,
             show_bar,
             progress: self.status.progress,
@@ -1079,10 +1141,55 @@ impl App {
                 self.seek_until = Some(now + SEEK_LINGER);
             }
             Control::Next | Control::Previous => self.seek_until = Some(now + SEEK_LINGER),
-            Control::TogglePause => {}
+            Control::TogglePause | Control::Resized(_) => {}
         }
         (self.controls)(c);
         self.refresh_ui();
+    }
+
+    /// Makes the overlay `by` times the size, keeping the subject's feet (or the bottom of
+    /// the video, with nobody there) where they are.
+    fn rescale(&mut self, by: f64) {
+        let scale = (self.opts.scale * by).clamp(*SCALE_RANGE.start(), *SCALE_RANGE.end());
+        let Some(w) = self.window.clone() else { return };
+        let video = (
+            (self.info.width as f64 * scale).round().max(1.0) as u32,
+            (self.info.height as f64 * scale).round().max(1.0) as u32,
+        );
+        if scale == self.opts.scale || video.1 < 16 {
+            return;
+        }
+        // The point to keep still, as a fraction of the video.
+        let [x0, y0, x1, y1] = video_rect(w.inner_size(), self.pad);
+        let (fx, fy) = match self.subject_rect().or(self.last_subject) {
+            Some([l, _, r, b]) => (((l + r) * 0.5 - x0) / (x1 - x0).max(1.0), (b - y0) / (y1 - y0).max(1.0)),
+            None => (0.5, 1.0),
+        };
+        let (fx, fy) = (fx.clamp(0.0, 1.0) as f64, fy.clamp(0.0, 1.0) as f64);
+        let pad = self.opts.shadow.padding(video.1 as f32);
+        let Ok(pos) = w.inner_position() else { return };
+        let anchor =
+            (pos.x as f64 + x0 as f64 + fx * (x1 - x0) as f64, pos.y as f64 + y0 as f64 + fy * (y1 - y0) as f64);
+        let at = PhysicalPosition::new(
+            (anchor.0 - pad[0] as f64 - fx * video.0 as f64).round() as i32,
+            (anchor.1 - pad[1] as f64 - fy * video.1 as f64).round() as i32,
+        );
+        // Placement (standing on the taskbar) carries on from here, so this isn't the user
+        // moving it.
+        self.notice_user_move();
+        self.opts.scale = scale;
+        self.pad = pad;
+        let [l, t, r, b] = pad;
+        let _ = w.request_inner_size(PhysicalSize::new(video.0 + l + r, video.1 + t + b));
+        w.set_outer_position(at);
+        if self.placed_at.is_some() {
+            self.placed_at = Some(at);
+        }
+        self.bar_anchor = None;
+        self.last_subject = None;
+        self.place_checked = None;
+        self.control(Control::Resized(scale));
+        w.request_redraw();
     }
 
     fn preview_volume(&mut self, v: f32) {
@@ -1233,12 +1340,18 @@ impl ApplicationHandler<OverlayEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } if self.drag.is_none() => self.cursor = None,
-            WindowEvent::MouseWheel { delta, .. } if self.status.volume.is_some() => {
+            WindowEvent::MouseWheel { delta, .. } => {
                 let notches = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
-                if notches != 0.0 {
+                // Highlighted (clicked, or by the hotkey), or with Ctrl, the wheel sizes the
+                // subject, except over the seek and volume bars; otherwise it's the volume.
+                let on_bars = self.cursor.is_some_and(|p| self.on_volume(p) || self.on_bar(p));
+                if notches == 0.0 {
+                } else if (self.focused && !on_bars) || self.modifiers.control_key() {
+                    self.rescale(SCALE_STEP.powf(notches as f64));
+                } else if self.status.volume.is_some() {
                     self.control(Control::VolumeBy(notches * VOLUME_STEP));
                 }
             }

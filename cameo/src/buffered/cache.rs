@@ -199,6 +199,46 @@ impl Inner {
     }
 }
 
+/// How many frames the cache at `path` has, without opening it for writing; `None` if
+/// there's none for frames of this size. An error if it's in use (on Windows, where the
+/// lock keeps others from reading).
+pub fn count(path: &Path, width: u32, height: u32) -> anyhow::Result<Option<u64>> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    };
+    if read_header(&mut file)? != Some((width, height)) {
+        return Ok(None);
+    }
+    let plane = width as usize * height as usize;
+    let size = file.metadata()?.len();
+    let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
+    reader.seek(SeekFrom::Start(HEADER))?;
+    let (mut pos, mut head) = (HEADER, [0u8; RECORD_HEADER]);
+    let mut seen = Vec::<bool>::new();
+    let mut n = 0;
+    while pos + RECORD_HEADER as u64 <= size {
+        reader.read_exact(&mut head)?;
+        let frame = u64::from_le_bytes(head[..8].try_into().unwrap());
+        let len = u32::from_le_bytes(head[8..].try_into().unwrap());
+        let data = pos + RECORD_HEADER as u64;
+        if data + len as u64 > size || len as usize > plane + plane / 64 + 64 || frame > 1 << 40 {
+            break;
+        }
+        let i = frame as usize;
+        if i >= seen.len() {
+            seen.resize(i + 1, false);
+        }
+        if !std::mem::replace(&mut seen[i], true) {
+            n += 1;
+        }
+        reader.seek_relative(len as i64)?;
+        pos = data + len as u64;
+    }
+    Ok(Some(n))
+}
+
 fn read_header(file: &mut File) -> anyhow::Result<Option<(u32, u32)>> {
     let mut h = [0u8; HEADER as usize];
     file.seek(SeekFrom::Start(0))?;
@@ -233,6 +273,9 @@ mod tests {
         assert_eq!(cache.first_missing(10), 11);
         assert_eq!(cache.len(), 4);
         drop(cache);
+        assert_eq!(count(&path, 64, 32).unwrap(), Some(4));
+        assert_eq!(count(&path, 32, 32).unwrap(), None);
+        assert_eq!(count(&path.with_file_name("none"), 64, 32).unwrap(), None);
 
         // Simulate a crash halfway through writing a record.
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();

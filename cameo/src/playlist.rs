@@ -23,6 +23,15 @@ fn is_m3u(path: &Path) -> bool {
 
 pub fn expand(inputs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
+    expand_into(inputs, &mut out, 0)?;
+    if out.is_empty() {
+        bail!("nothing to play");
+    }
+    Ok(out)
+}
+
+/// Playlists can list folders and other playlists (the launcher saves its list as one).
+fn expand_into(inputs: &[PathBuf], out: &mut Vec<PathBuf>, depth: usize) -> anyhow::Result<()> {
     for input in inputs {
         if input.is_dir() {
             let mut videos: Vec<PathBuf> = std::fs::read_dir(input)
@@ -35,23 +44,37 @@ pub fn expand(inputs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
                 log::warn!("no videos in {}", input.display());
             }
             out.extend(videos);
-        } else if is_m3u(input) {
-            let text = std::fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
-            let base = input.parent().unwrap_or(Path::new("."));
-            out.extend(
-                text.lines()
-                    .map(|l| l.trim().trim_start_matches('\u{feff}'))
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(|l| base.join(l)),
-            );
+        } else if is_m3u(input) && depth < 4 {
+            expand_into(&read_m3u(input)?, out, depth + 1)?;
         } else {
             out.push(input.clone());
         }
     }
-    if out.is_empty() {
-        bail!("nothing to play");
+    Ok(())
+}
+
+/// The entries of an .m3u playlist, relative ones from where it is.
+pub fn read_m3u(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    Ok(text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| base.join(l))
+        .collect())
+}
+
+/// Saves `entries` (videos, folders or playlists) as an .m3u playlist, as full paths, in
+/// UTF-8 (which players take from .m3u8; for .m3u, most do too).
+pub fn write_m3u(path: &Path, entries: &[PathBuf]) -> anyhow::Result<()> {
+    let mut text = String::from("#EXTM3U\n");
+    for e in entries {
+        let full = std::path::absolute(e).unwrap_or_else(|_| e.clone());
+        text.push_str(&full.to_string_lossy());
+        text.push('\n');
     }
-    Ok(out)
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Sorts by file name, with "clip 2" before "clip 10".
@@ -99,6 +122,13 @@ mod tests {
         assert_eq!(names(expand(std::slice::from_ref(&dir)).unwrap()), ["Clip 1.webm", "clip 2.MKV", "clip 10.mp4"]);
         assert_eq!(names(expand(&[dir.join("list.m3u")]).unwrap()), ["clip 2.MKV", "sub/other.mp4"]);
         assert!(expand(&[dir.join("sub")]).is_err());
+        // Saved playlists, with folders in them, play the same.
+        write_m3u(&dir.join("saved.m3u8"), &[dir.clone(), dir.join("list.m3u")]).unwrap();
+        assert_eq!(read_m3u(&dir.join("saved.m3u8")).unwrap(), [dir.clone(), dir.join("list.m3u")]);
+        assert_eq!(
+            names(expand(&[dir.join("saved.m3u8")]).unwrap()),
+            ["Clip 1.webm", "clip 2.MKV", "clip 10.mp4", "clip 2.MKV", "sub/other.mp4"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

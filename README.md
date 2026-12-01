@@ -10,8 +10,11 @@ renders the result with `wgpu`. Ways to use it:
 
 - **Play** (`cameo play`): show the video as an overlay, with its sound, matting as it
   goes, with pause, seeking, volume and playlists.
-- **Launcher** (`cameo` with no arguments): a window to make a playlist, change the
-  settings and press play.
+- **Launcher** (`cameo` with no arguments): a window to make a playlist (and open or
+  save it as `.m3u8`), press play, or play one video of it with its ▶ (or a double-click).
+  With MatAnyone 2 each video shows how much of it is matted ahead. The options stay folded
+  away under **Options** (with a line saying what they're set to) until you open them;
+  what you change, there or while playing (the volume, the size), is remembered.
 - **Save transparent** (`cameo render`, or **Save transparent…** in the launcher): matte
   the whole video and save it with its background removed, as a video with an alpha
   channel and the original sound: WebM (VP9, small; browsers, OBS) or MOV (ProRes 4444,
@@ -49,7 +52,7 @@ cargo run --release                  # or open the launcher
 ```
 
 `cameo play` (or just `cameo`) takes any number of videos, folders (the videos in them,
-sorted by name) and `.m3u` playlists, and plays them in turn. `--loop` repeats the video, or
+sorted by name) and `.m3u`/`.m3u8` playlists (which can list folders and other playlists), and plays them in turn. `--loop` repeats the video, or
 the whole playlist. Options you don't give come from the launcher's settings, kept in
 `settings.toml` (`%APPDATA%\cameo` on Windows, `~/Library/Application Support/cameo` on
 macOS, `~/.config/cameo` on Linux). The volume is remembered from one video to the next.
@@ -82,7 +85,8 @@ under it and a repeat toggle at its end.
 | J / L | Back / forward 10 s |
 | 0-9, Home | Jump to 0%-90%, to the start |
 | Click or drag on the seek bar | Seek |
-| Up / Down, mouse wheel, or drag the volume bar | Volume |
+| Up / Down, drag the volume bar, or the mouse wheel over it (or while not focused) | Volume |
+| Mouse wheel (or Ctrl + wheel at any time) | Make the subject bigger / smaller; remembered, as Size in the launcher |
 | M | Mute |
 | R, or click the repeat icon | Repeat on / off |
 | N / P, or the media keys | Next / previous video (P restarts the video if it's past 3 s) |
@@ -243,6 +247,9 @@ the launcher).
 - Each frame is matted once. The cache (about 40 KB per 1080p frame, in the user cache
   directory or `--cache-dir`) is reused when you seek back or play the video again.
   The seek bar shows which parts are ready.
+- While it buffers, a line under the spinner says what it's waiting for: MatAnyone 2
+  starting, getting ready for a new video size (the first time with TensorRT or compiled),
+  or about how long is left.
 - Seeking into an unmatted part restarts matting there and buffers again. MatAnyone 2
   needs to be told who to follow, so RVM (`--model`, `--accel`) finds the subject in the first frame.
   That first mask is rough, so after about 3 seconds MatAnyone 2 goes back over them,
@@ -285,7 +292,8 @@ the object transformer) run as TensorRT engines if `torch_tensorrt` is installed
 otherwise are compiled with `torch.compile` if Triton is: either is about 40% faster again
 (49 to 67 fps compiled and 69 with TensorRT at 720p on an RTX 5070 Ti, with mattes within
 one level of the plain ones). The setup script installs Triton with CUDA PyTorch; for
-TensorRT too (about 3 GB more), run `cameo setup-matanyone2 --tensorrt`. TensorRT
+TensorRT too (about 3 GB more), run `cameo setup-matanyone2 --tensorrt` (or **Add TensorRT** in the launcher, which also
+says which of these MatAnyone 2 is using). TensorRT
 starts matting sooner (the first frames after a seek aren't slower) and uses the least CPU,
 but a little more GPU memory (2.9 GB at 720p, to 2.7 compiled and 2.3 plain).
 `CAMEO_MA2_TENSORRT=0` or `CAMEO_MA2_COMPILE=0` turns either off, to compare.

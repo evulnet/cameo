@@ -12,7 +12,10 @@ use crate::yuv::YuvToRgba;
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
-const PARAMS_SIZE: u64 = 160;
+const PARAMS_SIZE: u64 = 176;
+
+/// Room for a line of text (see [`crate::text`]), in pixels.
+pub const TEXT_SIZE: (u32, u32) = (1024, 96);
 
 /// How often frames that came on the GPU are read back, for the pixels clicks and
 /// placement look at.
@@ -47,6 +50,9 @@ pub struct Ui {
     /// Where the video is in the window (x0, y0, x1, y1): the window has room around it
     /// for the shadow. All zero for the whole window.
     pub video: [f32; 4],
+    /// Where the text (see [`Gpu::set_text`]) goes, in window pixels: its top left
+    /// corner, with its width and height. Zero size for none.
+    pub text: [f32; 4],
 }
 
 pub struct Gpu {
@@ -61,6 +67,7 @@ pub struct Gpu {
     texture: wgpu::Texture,
     params: wgpu::Buffer,
     ready: wgpu::Texture,
+    text: wgpu::Texture,
     premultiply: f32,
     opacity: f32,
     size: (u32, u32),
@@ -183,6 +190,17 @@ impl Gpu {
             view_formats: &[],
         });
         let ready_view = ready.create_view(&wgpu::TextureViewDescriptor::default());
+        let text = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("text"),
+            size: wgpu::Extent3d { width: TEXT_SIZE.0, height: TEXT_SIZE.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let text_view = text.create_view(&wgpu::TextureViewDescriptor::default());
 
         let premultiply = matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied) as u32 as f32;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -208,6 +226,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ready_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&text_view) },
             ],
         });
 
@@ -239,6 +258,7 @@ impl Gpu {
             texture,
             params,
             ready,
+            text,
             premultiply,
             opacity: opacity.clamp(0.0, 1.0),
             size: (info.width, info.height),
@@ -280,6 +300,29 @@ impl Gpu {
             &data,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(READY_SLICES), rows_per_image: Some(1) },
             wgpu::Extent3d { width: READY_SLICES, height: 1, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// The text to show where `Ui::text` says (its top left `width` x `height` pixels).
+    pub fn set_text(&self, text: &crate::text::Bitmap) {
+        let (w, h) = (text.width.min(TEXT_SIZE.0), text.height.min(TEXT_SIZE.1));
+        if w == 0 || h == 0 {
+            return;
+        }
+        let rows: Vec<u8> = (0..h as usize)
+            .flat_map(|y| &text.pixels[y * text.width as usize..y * text.width as usize + w as usize])
+            .copied()
+            .collect();
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.text,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rows,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
     }
 
@@ -373,6 +416,12 @@ impl Gpu {
                             ),
                         },
                         wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.text.create_view(&wgpu::TextureViewDescriptor::default()),
+                            ),
+                        },
                     ],
                 });
                 (edges, group)
@@ -695,6 +744,7 @@ fn params_bytes(
         .chain(ui.nobody.unwrap_or_default())
         .chain(shadow.uniform(ui.feet, video[3] - video[1]))
         .chain(video)
+        .chain(ui.text)
         .collect();
     debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
     values.iter().flat_map(|f| f.to_ne_bytes()).collect()
@@ -788,6 +838,7 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&ready)) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view(&ready)) },
             ],
         });
         let out = device.create_buffer(&wgpu::BufferDescriptor {

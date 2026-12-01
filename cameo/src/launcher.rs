@@ -1,6 +1,7 @@
 //! The launcher: a small window to make a playlist, change the settings and press play.
 //! Playback runs as a separate `cameo play` process, which reads the same settings.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -9,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::playlist::{VIDEO_EXTENSIONS, is_video};
+use crate::buffered::Matted;
+use crate::playlist::{self, VIDEO_EXTENSIONS, is_video};
 use crate::settings::{self, Settings, find_resource};
 use crate::{Accel, MatteKind, buffered, install, ma2};
 
@@ -25,7 +27,7 @@ pub fn run() -> anyhow::Result<()> {
             )),
         ..Default::default()
     };
-    eframe::run_native("Cameo", options, Box::new(|_| Ok(Box::new(Launcher::new()))))
+    eframe::run_native("Cameo", options, Box::new(|cc| Ok(Box::new(Launcher::new(cc.egui_ctx.clone())))))
         .map_err(|e| anyhow::anyhow!("couldn't open the launcher: {e}"))
 }
 
@@ -56,6 +58,139 @@ struct Launcher {
     render: Option<Render>,
     /// The last video saved, to show in its folder.
     saved_video: Option<PathBuf>,
+    /// How much of each video in the playlist is matted ahead (with MatAnyone 2).
+    status: MatteStatus,
+    /// What the MatAnyone 2 environment has to run faster with, for its Python.
+    speedups: Option<(PathBuf, ma2::Speedups)>,
+    /// Setting up only TensorRT (for an environment that's set up already).
+    setup_tensorrt: bool,
+}
+
+/// Finds out, on a thread of its own, how much of the playlist's videos is matted: each
+/// needs ffprobe, and a look through its cache.
+struct MatteStatus {
+    shared: Arc<Mutex<StatusShared>>,
+    jobs: std::sync::mpsc::Sender<StatusJob>,
+    /// What was last asked for, to tell when to ask again.
+    asked: Option<StatusJob>,
+    asked_at: Instant,
+}
+
+#[derive(Default)]
+struct StatusShared {
+    /// For which cache and size `matted` is.
+    of: Option<(PathBuf, u32)>,
+    /// Each playlist entry's videos (a folder's, a playlist's).
+    videos: HashMap<PathBuf, Vec<PathBuf>>,
+    /// `None`: nothing matted. Videos whose cache was in use, or that couldn't be read,
+    /// keep what they had.
+    matted: HashMap<PathBuf, Option<Matted>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct StatusJob {
+    entries: Vec<PathBuf>,
+    cache_root: PathBuf,
+    max_size: u32,
+}
+
+/// How much of a playlist entry is matted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EntryStatus {
+    Unknown,
+    /// Videos matted in full, of how many, and the fraction of all their frames.
+    Matted {
+        complete: usize,
+        videos: usize,
+        fraction: f32,
+    },
+}
+
+impl MatteStatus {
+    fn new(ctx: egui::Context) -> Self {
+        let shared = Arc::new(Mutex::new(StatusShared::default()));
+        let (jobs, rx) = std::sync::mpsc::channel::<StatusJob>();
+        let s = shared.clone();
+        std::thread::Builder::new()
+            .name("matte-status".into())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    // Only the latest matters.
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let of = Some((job.cache_root.clone(), job.max_size));
+                    {
+                        let mut st = s.lock().unwrap();
+                        if st.of != of {
+                            st.matted.clear();
+                            st.of = of;
+                        }
+                    }
+                    for entry in &job.entries {
+                        let videos = playlist::expand(std::slice::from_ref(entry)).unwrap_or_default();
+                        s.lock().unwrap().videos.insert(entry.clone(), videos.clone());
+                        for v in videos {
+                            if let Ok(m) = buffered::matted(&v, &job.cache_root, job.max_size) {
+                                s.lock().unwrap().matted.insert(v, m);
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .expect("starting a thread");
+        Self { shared, jobs, asked: None, asked_at: Instant::now() }
+    }
+
+    /// Looks again if what's asked for changed, or with `again`.
+    fn ask(&mut self, job: StatusJob, again: bool) {
+        if !again && self.asked.as_ref() == Some(&job) {
+            return;
+        }
+        self.asked_at = Instant::now();
+        self.asked = Some(job.clone());
+        let _ = self.jobs.send(job);
+    }
+
+    /// Looks again at what was last asked for.
+    fn refresh(&mut self) {
+        if let Some(job) = self.asked.clone() {
+            self.ask(job, true);
+        }
+    }
+
+    /// `entry`'s status, with `live` (a video and how far matting ahead has got with it)
+    /// in place of what's on disk for that video.
+    fn entry(&self, entry: &Path, live: Option<(&Path, Matted)>) -> EntryStatus {
+        let st = self.shared.lock().unwrap();
+        let Some(videos) = st.videos.get(entry) else { return EntryStatus::Unknown };
+        let (mut complete, mut frames, mut total, mut known) = (0, 0u64, 0u64, 0);
+        for v in videos {
+            let m = match live {
+                Some((at, m)) if at == v => Some(Some(m)),
+                _ => st.matted.get(v).copied(),
+            };
+            let Some(m) = m else { continue };
+            known += 1;
+            if let Some(m) = m {
+                complete += m.complete() as usize;
+                frames += m.frames;
+                total += m.total.unwrap_or(m.frames);
+            }
+        }
+        if known == 0 {
+            return EntryStatus::Unknown;
+        }
+        let fraction = if total > 0 { (frames as f32 / total as f32).min(1.0) } else { 0.0 };
+        EntryStatus::Matted { complete, videos: videos.len(), fraction }
+    }
+
+    /// The `n`th video (from 0) of the playlist, as entries expand.
+    fn nth_video(&self, entries: &[PathBuf], n: usize) -> Option<PathBuf> {
+        let st = self.shared.lock().unwrap();
+        entries.iter().flat_map(|e| st.videos.get(e).into_iter().flatten()).nth(n).cloned()
+    }
 }
 
 /// A running `cameo render`.
@@ -94,7 +229,7 @@ const STANDS: &[(&str, &str)] = &[
 ];
 
 impl Launcher {
-    fn new() -> Self {
+    fn new(ctx: egui::Context) -> Self {
         let settings = Settings::load();
         let cache_usage = buffered::housekeeping::usage(&cache_root(&settings));
         Self {
@@ -110,6 +245,9 @@ impl Launcher {
             cache_usage,
             render: None,
             saved_video: None,
+            status: MatteStatus::new(ctx),
+            speedups: None,
+            setup_tensorrt: false,
         }
     }
 
@@ -153,7 +291,10 @@ impl Launcher {
 
     fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for p in paths {
-            if p.is_dir() || is_video(&p) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u")) {
+            if p.is_dir()
+                || is_video(&p)
+                || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+            {
                 self.settings.playlist.push(p);
             } else {
                 self.message = Some((format!("{} doesn't look like a video", p.display()), true));
@@ -162,6 +303,12 @@ impl Launcher {
     }
 
     fn play(&mut self) {
+        let all = self.settings.playlist.clone();
+        self.play_these(&all);
+    }
+
+    /// Plays `entries` (all of the playlist, or one video or folder of it).
+    fn play_these(&mut self, entries: &[PathBuf]) {
         self.stop();
         self.save();
         // Both would be matting the same videos. What's matted ahead so far is kept.
@@ -180,7 +327,7 @@ impl Launcher {
             }
         };
         let mut command = Command::new(exe);
-        command.arg("play").args(&self.settings.playlist);
+        command.arg("play").args(entries);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -217,13 +364,69 @@ impl Launcher {
                 };
                 self.reload();
                 self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
+                self.status.refresh();
             }
             Err(_) => self.child = None,
         }
     }
 
+    /// Asks for the playlist's matte status, when it's for MatAnyone 2.
+    fn ask_status(&mut self) {
+        if self.settings.matte != MatteKind::Matanyone2 || self.settings.playlist.is_empty() {
+            return;
+        }
+        let job = StatusJob {
+            entries: self.settings.playlist.clone(),
+            cache_root: cache_root(&self.settings),
+            max_size: self.settings.ma2_size,
+        };
+        // While matting ahead, the video it's on is followed live; the rest now and then.
+        let again = self.render.as_ref().is_some_and(|r| r.output.is_none())
+            && self.status.asked_at.elapsed() > Duration::from_secs(5);
+        self.status.ask(job, again);
+    }
+
+    /// Where matting ahead has got: the video it's on, and how much of that is done.
+    fn live_progress(&self) -> Option<(PathBuf, Matted)> {
+        let render = self.render.as_ref().filter(|r| r.output.is_none())?;
+        let [n, total, item, _] = *render.progress.lock().unwrap();
+        let video = self.status.nth_video(&self.settings.playlist, (item as usize).checked_sub(1)?)?;
+        Some((video, Matted { frames: n, total: (total > 0).then_some(total) }))
+    }
+
+    fn open_playlist(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Playlist", &["m3u8", "m3u"]).pick_file() else { return };
+        match playlist::read_m3u(&path) {
+            Ok(entries) => {
+                self.settings.playlist = entries;
+                self.selected = None;
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.message = Some((format!("Opened {name}."), false));
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
+    fn save_playlist(&mut self) {
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("Save the playlist")
+            .set_file_name("playlist.m3u8")
+            .add_filter("Playlist", &["m3u8", "m3u"])
+            .save_file()
+        else {
+            return;
+        };
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u")) {
+            path.set_extension("m3u8");
+        }
+        self.message = Some(match playlist::write_m3u(&path, &self.settings.playlist) {
+            Ok(()) => (format!("Saved {}.", path.file_name().unwrap_or_default().to_string_lossy()), false),
+            Err(e) => (format!("{e:#}"), true),
+        });
+    }
+
     fn playlist_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Add videos…").clicked() {
                 let exts: Vec<&str> = VIDEO_EXTENSIONS.iter().copied().chain(["m3u", "m3u8"]).collect();
                 if let Some(files) = rfd::FileDialog::new().add_filter("Videos", &exts).pick_files() {
@@ -240,9 +443,27 @@ impl Launcher {
                 self.settings.playlist.clear();
                 self.selected = None;
             }
+            ui.separator();
+            if ui
+                .button("Open playlist…")
+                .on_hover_text("Replace the list with a saved playlist (.m3u8 or .m3u)")
+                .clicked()
+            {
+                self.open_playlist();
+            }
+            if ui
+                .add_enabled(any, egui::Button::new("Save playlist…"))
+                .on_hover_text("Save the list as a playlist (.m3u8), to open again here or in other players")
+                .clicked()
+            {
+                self.save_playlist();
+            }
         });
-        let list = &mut self.settings.playlist;
+        let ma2 = self.settings.matte == MatteKind::Matanyone2;
+        let live = if ma2 { self.live_progress() } else { None };
+        let list = self.settings.playlist.clone();
         let mut action = None;
+        let mut play = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_height(140.0);
             ui.set_width(ui.available_width());
@@ -252,19 +473,14 @@ impl Launcher {
                 });
                 return;
             }
-            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for (i, path) in list.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let name =
                             path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
                         let name = if path.is_dir() { format!("📁 {name}") } else { name };
-                        let row = ui
-                            .selectable_label(self.selected == Some(i), name)
-                            .on_hover_text(path.display().to_string());
-                        if row.clicked() {
-                            self.selected = Some(i);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // The buttons and status on the right; the name has the rest.
+                        let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("🗙").on_hover_text("Remove").clicked() {
                                 action = Some((i, None));
                             }
@@ -279,11 +495,33 @@ impl Launcher {
                             {
                                 action = Some((i, Some(i - 1)));
                             }
+                            let what = if path.is_file() && is_video(path) { "this video" } else { "just these" };
+                            if ui.small_button("▶").on_hover_text(format!("Play {what}, not the whole list")).clicked()
+                            {
+                                play = Some(i);
+                            }
+                            if ma2 {
+                                let live = live.as_ref().map(|(v, m)| (v.as_path(), *m));
+                                status_ui(ui, self.status.entry(path, live));
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let row = ui
+                                    .add(egui::Button::selectable(self.selected == Some(i), name).truncate())
+                                    .on_hover_text(format!("{}\nDouble-click to play just this", path.display()));
+                                if row.clicked() {
+                                    self.selected = Some(i);
+                                }
+                                if row.double_clicked() {
+                                    play = Some(i);
+                                }
+                            });
                         });
+                        let _ = right;
                     });
                 }
             });
         });
+        let list = &mut self.settings.playlist;
         match action {
             Some((i, None)) => {
                 list.remove(i);
@@ -294,6 +532,12 @@ impl Launcher {
                 self.selected = Some(j);
             }
             None => {}
+        }
+        if let Some(i) = play
+            && let Some(entry) = self.settings.playlist.get(i).cloned()
+        {
+            self.selected = Some(i);
+            self.play_these(&[entry]);
         }
     }
 
@@ -428,7 +672,8 @@ impl Launcher {
         });
     }
 
-    fn start_setup(&mut self) {
+    /// Sets up MatAnyone 2 (carrying on from where it got to), adding TensorRT with `tensorrt`.
+    fn start_setup(&mut self, tensorrt: bool) {
         let mut command = match ma2::setup_command(None) {
             Ok(c) => c,
             Err(e) => {
@@ -437,6 +682,9 @@ impl Launcher {
             }
         };
         cameo_core::no_console(&mut command);
+        if tensorrt {
+            command.env("CAMEO_SETUP_TENSORRT", "1");
+        }
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(c) => c,
@@ -457,6 +705,7 @@ impl Launcher {
             });
         }
         self.message = None;
+        self.setup_tensorrt = tensorrt;
         self.setup = Some(Setup { child, lines, started: Instant::now() });
     }
 
@@ -596,6 +845,7 @@ impl Launcher {
         };
         self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
         self.render = None;
+        self.status.refresh();
     }
 
     /// Saving's progress, with Cancel; or the button to show what was saved.
@@ -641,12 +891,20 @@ impl Launcher {
         std::thread::sleep(Duration::from_millis(100));
         let lines = setup.lines.lock().unwrap().join("\n");
         let _ = std::fs::write(setup_log(), &lines);
+        let what = if self.setup_tensorrt { "Adding TensorRT" } else { "Setting up MatAnyone 2" };
         self.message = Some(if status.is_some_and(|s| s.success()) {
-            ("MatAnyone 2 is set up.".into(), false)
+            let done = if self.setup_tensorrt {
+                "TensorRT is added: the first video of each size takes a minute or two to get ready, then plays fastest."
+            } else {
+                "MatAnyone 2 is set up."
+            };
+            (done.into(), false)
         } else {
-            (format!("Setting up MatAnyone 2 failed; see {}", setup_log().display()), true)
+            (format!("{what} failed; see {}", setup_log().display()), true)
         });
         self.setup = None;
+        // Look again at what it has.
+        self.speedups = None;
     }
 
     /// Setting up MatAnyone 2, or that it's ready.
@@ -655,7 +913,8 @@ impl Launcher {
             ui.horizontal(|ui| {
                 ui.spinner();
                 let secs = setup.started.elapsed().as_secs();
-                ui.label(format!("Setting up MatAnyone 2… {}:{:02}", secs / 60, secs % 60));
+                let what = if self.setup_tensorrt { "Adding TensorRT" } else { "Setting up MatAnyone 2" };
+                ui.label(format!("{what}… {}:{:02}", secs / 60, secs % 60));
                 if ui.button("Cancel").clicked() {
                     kill_tree(&mut setup.child);
                 }
@@ -666,11 +925,33 @@ impl Launcher {
         }
         let s = &self.settings;
         if let Some(env) = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()) {
-            let text = match ma2::find_dir() {
-                Some(dir) if s.ma2_python.is_none() => format!("✔ MatAnyone 2 is set up ({})", dir.display()),
-                _ => format!("✔ Using {}", env.python.display()),
+            let ours = s.ma2_python.is_none();
+            let speedups = self.speedups_of(&env.python);
+            let (text, where_) = match ma2::find_dir() {
+                Some(dir) if ours => ("✔ MatAnyone 2 is set up".to_string(), dir.display().to_string()),
+                _ => (format!("✔ Using {}", env.python.display()), env.python.display().to_string()),
             };
-            ui.add(egui::Label::new(egui::RichText::new(text).weak().small()).truncate());
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(format!("{text} · {}", speedups.describe())).weak().small()).truncate())
+                    .on_hover_text(format!(
+                        "In {where_}.\nfastest (TensorRT) and fast (compiled) get ready for each new video size the first time, which takes a minute or two."
+                    ));
+            });
+            if ours && speedups.cuda && !speedups.tensorrt && !cfg!(target_os = "macos") {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Add TensorRT")
+                        .on_hover_text(
+                            "Downloads NVIDIA TensorRT (about 3 GB) so MatAnyone 2 runs fastest: about a third faster than compiled. \
+                             The first video of each size takes a minute or two to get ready; after that it starts in seconds.",
+                        )
+                        .clicked()
+                    {
+                        self.start_setup(true);
+                    }
+                    ui.label(egui::RichText::new("about 3 GB, for the most speed").weak().small());
+                });
+            }
             return;
         }
         ui.horizontal(|ui| {
@@ -681,9 +962,46 @@ impl Launcher {
             ));
             ui.label(egui::RichText::new("Not set up yet (about 6 GB); until then RVM plays instead.").weak().small());
             if button.clicked() {
-                self.start_setup();
+                self.start_setup(false);
             }
         });
+    }
+
+    /// What `python`'s environment has to run MatAnyone 2 faster with (looked at once).
+    fn speedups_of(&mut self, python: &Path) -> ma2::Speedups {
+        match &self.speedups {
+            Some((p, s)) if p == python => *s,
+            _ => {
+                let s = ma2::Speedups::of(python);
+                self.speedups = Some((python.to_path_buf(), s));
+                s
+            }
+        }
+    }
+
+    /// The options in a line, for when they're folded away.
+    fn summary(&mut self) -> String {
+        let s = &self.settings;
+        let mut parts = vec![match s.matte {
+            MatteKind::Rvm => "RVM".to_string(),
+            MatteKind::Matanyone2 => format!("MatAnyone 2 at {} px", s.ma2_size),
+            MatteKind::Chroma => "Green screen".into(),
+            MatteKind::None => "No matting".into(),
+        }];
+        if s.matte == MatteKind::Matanyone2 {
+            let (python, source) = (s.ma2_python.clone(), s.ma2_source.clone());
+            match ma2::locate(python.as_deref(), source.as_deref()) {
+                Some(env) => parts.push(self.speedups_of(&env.python).describe().to_string()),
+                None => parts.push("not set up".into()),
+            }
+        }
+        let s = &self.settings;
+        parts.push(format!("size {:.2}×", s.scale));
+        parts.push(if s.muted { "muted".into() } else { format!("volume {:.0}%", s.volume * 100.0) });
+        if s.looping {
+            parts.push("looping".into());
+        }
+        parts.join(" · ")
     }
 
     fn matting_ui(&mut self, ui: &mut egui::Ui) {
@@ -908,7 +1226,33 @@ impl Launcher {
 /// Window width from which Playback and Matting sit side by side.
 const WIDE: f32 = 760.0;
 
-/// A heading that folds away what's under it.
+/// How much of a playlist entry is matted ahead: a tick when it's all done, a small bar
+/// when it's part done, nothing when none of it is.
+fn status_ui(ui: &mut egui::Ui, status: EntryStatus) {
+    let EntryStatus::Matted { complete, videos, fraction } = status else { return };
+    let green = egui::Color32::from_rgb(110, 190, 120);
+    if videos > 0 && complete == videos {
+        let text = if videos == 1 { "✔ matted".to_string() } else { format!("✔ all {videos} matted") };
+        ui.label(egui::RichText::new(text).color(green).small()).on_hover_text("Matted ahead: plays without waiting");
+    } else if fraction > 0.0 || complete > 0 {
+        let text = if videos > 1 { format!("{complete}/{videos}") } else { format!("{:.0}%", fraction * 100.0) };
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_width(64.0)
+                .desired_height(14.0)
+                .text(egui::RichText::new(text).small()),
+        )
+        .on_hover_text(if videos > 1 {
+            format!(
+                "{complete} of {videos} videos matted ahead ({:.0}% of all their frames). Matte ahead finishes them.",
+                fraction * 100.0
+            )
+        } else {
+            format!("{:.0}% matted ahead. Matte ahead finishes it; playing it mattes as it goes.", fraction * 100.0)
+        });
+    }
+}
+
 /// A slider for a fraction, shown as a percentage.
 fn percent_slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Response {
     let mut percent = (*value * 100.0).round();
@@ -1024,6 +1368,7 @@ impl eframe::App for Launcher {
         if !dropped.is_empty() {
             self.add(dropped);
         }
+        self.ask_status();
 
         egui::Panel::bottom("actions").show(ui, |ui| {
             ui.add_space(6.0);
@@ -1035,17 +1380,40 @@ impl eframe::App for Launcher {
                 ui.heading("Videos");
                 self.playlist_ui(ui);
                 ui.add_space(6.0);
-                // Side by side when there's room.
-                if ui.available_width() >= WIDE {
-                    ui.columns(2, |cols| {
-                        section(&mut cols[0], "Playback", true, |ui| self.playback_ui(ui));
-                        section(&mut cols[1], "Matting", true, |ui| self.matting_ui(ui));
+                // Folded away until wanted: the defaults suit most, and what's changed is
+                // remembered.
+                let open = self.settings.options_open;
+                let header = egui::CollapsingHeader::new(egui::RichText::new("Options").heading())
+                    .open(Some(open))
+                    .show(ui, |ui| {
+                        // Side by side when there's room.
+                        if ui.available_width() >= WIDE {
+                            ui.columns(2, |cols| {
+                                section(&mut cols[0], "Playback", true, |ui| self.playback_ui(ui));
+                                section(&mut cols[1], "Matting", true, |ui| self.matting_ui(ui));
+                            });
+                        } else {
+                            section(ui, "Playback", true, |ui| self.playback_ui(ui));
+                            section(ui, "Matting", true, |ui| self.matting_ui(ui));
+                        }
+                        section(ui, "Advanced", false, |ui| self.advanced_ui(ui));
                     });
-                } else {
-                    section(ui, "Playback", true, |ui| self.playback_ui(ui));
-                    section(ui, "Matting", true, |ui| self.matting_ui(ui));
+                if header.header_response.clicked() {
+                    self.settings.options_open = !open;
                 }
-                section(ui, "Advanced", false, |ui| self.advanced_ui(ui));
+                if !open {
+                    let summary = self.summary();
+                    ui.add(egui::Label::new(egui::RichText::new(summary).weak().small()).wrap());
+                    // Setting up can't wait to be found among the options.
+                    if self.settings.matte == MatteKind::Matanyone2 {
+                        let s = &self.settings;
+                        let missing = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_none();
+                        if missing || self.setup.is_some() {
+                            ui.add_space(4.0);
+                            self.ma2_setup_ui(ui);
+                        }
+                    }
+                }
             });
         });
 
