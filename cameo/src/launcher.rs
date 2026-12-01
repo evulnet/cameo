@@ -13,7 +13,7 @@ use eframe::egui;
 use crate::buffered::Matted;
 use crate::playlist::{self, VIDEO_EXTENSIONS, is_video};
 use crate::settings::{self, Settings, find_resource};
-use crate::{Accel, MatteKind, buffered, install, ma2};
+use crate::{Accel, MatteKind, buffered, install, ma2, update};
 
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
@@ -67,6 +67,10 @@ struct Launcher {
     /// How tall what's under the playlist was, last frame.
     below_list: f32,
     about: About,
+    /// Looking for a newer release, while that runs.
+    update_check: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    /// The newest release's version, once known.
+    latest: Option<String>,
 }
 
 /// The About window: versions and licenses, diagnostics, and freeing up space.
@@ -249,6 +253,7 @@ const STANDS: &[(&str, &str)] = &[
 impl Launcher {
     fn new(ctx: egui::Context) -> Self {
         let settings = Settings::load();
+        let settings_check_updates = settings.check_updates;
         let cache_usage = buffered::housekeeping::usage(&cache_root(&settings));
         Self {
             saved: settings.clone(),
@@ -268,6 +273,8 @@ impl Launcher {
             setup_tensorrt: false,
             below_list: 60.0,
             about: About::default(),
+            update_check: settings_check_updates.then(update::check),
+            latest: None,
         }
     }
 
@@ -1189,6 +1196,40 @@ impl Launcher {
 
     /// Play, stop, the menus button, and the last message.
     /// The About window, while it's open.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_check else { return };
+        match rx.try_recv() {
+            Ok(latest) => {
+                self.latest = latest;
+                self.update_check = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(500)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_check = None,
+        }
+    }
+
+    /// A newer release, if there is one (and the user hasn't skipped it).
+    fn newer_release(&self) -> Option<&str> {
+        self.latest
+            .as_deref()
+            .filter(|v| update::is_newer(v, env!("CARGO_PKG_VERSION")))
+            .filter(|v| self.settings.skipped_update.as_deref() != Some(*v))
+    }
+
+    fn update_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(version) = self.newer_release().map(str::to_string) else { return };
+        egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Cameo {version} is out (you have {}).", env!("CARGO_PKG_VERSION")));
+                ui.hyperlink_to("See what's new and download", format!("{}/tag/v{version}", update::RELEASES));
+                if ui.small_button("Skip this version").clicked() {
+                    self.settings.skipped_update = Some(version.clone());
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
     fn about_ui(&mut self, ctx: &egui::Context) {
         // Removing MatAnyone 2 ended?
         if self.about.removing.as_ref().is_some_and(|r| r.is_finished()) {
@@ -1231,6 +1272,31 @@ impl Launcher {
                 ui.label("Plays videos as an overlay on your desktop, with the background taken out.");
                 ui.hyperlink_to("github.com/evulnet/cameo", "https://github.com/evulnet/cameo");
                 ui.label(egui::RichText::new("Free software, under the GNU GPL 3.0 or later.").small());
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.settings.check_updates, "Tell me about new versions")
+                        .on_hover_text("When the launcher opens, ask GitHub which release is the newest")
+                        .changed()
+                        && self.settings.check_updates
+                    {
+                        self.update_check = Some(update::check());
+                    }
+                    match (&self.update_check, &self.latest) {
+                        (Some(_), _) => {
+                            ui.weak("Checking...");
+                        }
+                        (None, Some(v)) if !update::is_newer(v, env!("CARGO_PKG_VERSION")) => {
+                            ui.weak("This is the newest.");
+                        }
+                        (None, Some(v)) => {
+                            ui.hyperlink_to(format!("Cameo {v} is out"), format!("{}/tag/v{v}", update::RELEASES));
+                        }
+                        (None, None) if self.settings.check_updates => {
+                            ui.weak("Couldn't find out.");
+                        }
+                        _ => {}
+                    }
+                });
                 ui.add_space(6.0);
                 ui.strong("Made with");
                 egui::Grid::new("licenses").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
@@ -1644,6 +1710,7 @@ impl eframe::App for Launcher {
             self.add(dropped);
         }
         self.ask_status();
+        self.poll_update(ui.ctx());
 
         egui::Panel::bottom("actions").show(ui, |ui| {
             ui.add_space(6.0);
@@ -1653,6 +1720,7 @@ impl eframe::App for Launcher {
         egui::CentralPanel::default().show(ui, |ui| {
             let bottom = ui.max_rect().bottom();
             egui::ScrollArea::vertical().show(ui, |ui| {
+                self.update_ui(ui);
                 ui.heading("Videos");
                 // With the options folded away, the list takes the room they leave (what's
                 // under it measured last frame; the frame's margins too).

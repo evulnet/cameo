@@ -57,6 +57,9 @@ struct Params {
     video: vec4<f32>,
     // A line of text: its top left corner (window pixels), width and height (0 for none).
     text: vec4<f32>,
+    // The backdrop behind the text: how far it reaches past it across and down, and
+    // its corners' radius.
+    text_box: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -235,9 +238,9 @@ fn spinner(p: vec2<f32>) -> vec4<f32> {
 // White text on a dark backdrop like the seek bar's. Premultiplied.
 fn text_label(p: vec2<f32>) -> vec4<f32> {
     let t = params.text;
-    let pad = t.w * 0.45;
-    let back = vec4<f32>(t.x - pad * 1.6, t.y - pad, t.x + t.z + pad * 1.6, t.y + t.w + pad);
-    let edge = rounded_box(p, back, (back.w - back.y) * 0.5);
+    let b = params.text_box;
+    let back = vec4<f32>(t.x - b.x, t.y - b.y, t.x + t.z + b.x, t.y + t.w + b.y);
+    let edge = rounded_box(p, back, b.z);
     var c = rgba(vec3<f32>(0.0), 0.6 * (1.0 - smoothstep(-0.5, 0.5, edge)));
     let q = p - t.xy;
     if all(q >= vec2<f32>(0.0)) && all(q < t.zw) {

@@ -67,6 +67,8 @@ the launcher's detailed log (or pass `--debug`): it adds what Cameo and ffmpeg w
 Then **About → Copy diagnostics** in the launcher copies the versions, GPU, settings and the
 end of the log, with your videos' names and folders masked, to paste into the report.
 About also frees up space: the matte cache, and MatAnyone 2's environment (about 6 GB).
+When it opens, the launcher asks GitHub which release is the newest (one request, with the
+system's `curl`) and says so above the playlist if there's a newer one; turn that off in About.
 
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
 at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
@@ -100,6 +102,7 @@ under it and a repeat toggle at its end.
 | S | Save a screengrab of the subject: a PNG with transparency, cropped to them, in Pictures/Cameo (`--snapshot-dir`, or Screengrabs in the launcher) |
 | Click the ⚠ (shown while nobody's in the picture) | Show the seek bar |
 | Drag the subject | Move the overlay; remembered for next time |
+| ? (or F1) | Show the controls on the overlay; again (or Esc) to hide them |
 | Esc or the hotkey, or click anywhere else | Unfocus |
 | Q | Quit (or Ctrl+C in the terminal) |
 

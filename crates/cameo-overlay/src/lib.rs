@@ -298,6 +298,9 @@ impl Overlay {
             volume_until: None,
             ui: gpu::Ui::default(),
             label: None,
+            help: false,
+            hint_until: None,
+            hinted: false,
             spot: None,
             placed: false,
             got_frame: false,
@@ -357,6 +360,9 @@ const CURSOR_POLL: Duration = Duration::from_millis(16);
 const HIT_ALPHA: u8 = 96;
 /// How long the seek bar stays up after a seek.
 const SEEK_LINGER: Duration = Duration::from_millis(2500);
+/// How long "Press ? for the controls" shows.
+const HINT: Duration = Duration::from_secs(4);
+const HINT_TEXT: &str = "Press ? for the controls";
 /// Size change per wheel notch, as a factor.
 const SCALE_STEP: f64 = 1.06;
 // As the launcher's Size slider.
@@ -399,6 +405,11 @@ struct App {
     ui: gpu::Ui,
     /// `status.message` as drawn (at its size in pixels), and as sent to the GPU.
     label: Option<(String, u32, text::Bitmap)>,
+    /// The controls are showing (the ? key).
+    help: bool,
+    /// Until when "Press ? for the controls" shows, after the first focus.
+    hint_until: Option<Instant>,
+    hinted: bool,
     /// Where the subject should stand, while it hasn't been placed there yet.
     spot: Option<desktop::Spot>,
     /// Moved so the subject stands on `spot` (or the user chose the position).
@@ -988,6 +999,11 @@ impl App {
         log::debug!("overlay {}", if on { "focused" } else { "unfocused" });
         if !on {
             self.drag = None;
+            self.help = false;
+            self.hint_until = None;
+        } else if !self.hinted {
+            self.hinted = true;
+            self.hint_until = Some(Instant::now() + HINT);
         }
         self.refresh_ui();
     }
@@ -1024,12 +1040,21 @@ impl App {
 
     /// Where `status.message` goes (see `gpu::Ui::text`): under the spinner, or above the
     /// seek bar (below it if there's no room). Zero size for nowhere.
-    fn label_rect(&mut self, show_bar: bool) -> [f32; 4] {
+    fn label_rect(&mut self, show_bar: bool) -> ([f32; 4], [f32; 3]) {
+        if self.help {
+            return self.help_rect();
+        }
         let message = self.status.message.clone().filter(|_| self.status.buffering.is_some() || !self.got_frame);
-        let (Some(message), Some(w)) = (message, self.window.clone()) else { return [0.0; 4] };
+        let hint = self.hint_until.is_some_and(|t| Instant::now() < t);
+        let (message, alone) = match message {
+            Some(m) => (Some(m), false),
+            None => (hint.then(|| HINT_TEXT.to_string()), true),
+        };
+        let none = ([0.0; 4], [0.0; 3]);
+        let (Some(message), Some(w)) = (message, self.window.clone()) else { return none };
         let spinner = self.spinner();
-        if spinner.is_none() && !show_bar {
-            return [0.0; 4];
+        if spinner.is_none() && !show_bar && !alone {
+            return none;
         }
         let size = w.inner_size();
         let unit = (w.scale_factor() as f32).max(1.0);
@@ -1038,18 +1063,24 @@ impl App {
             let room = (size.width as f32 - 40.0 * unit).max(0.0) as u32;
             let Some(bitmap) = text::rasterize(&message, px as f32, room.min(gpu::TEXT_SIZE.0), gpu::TEXT_SIZE.1)
             else {
-                return [0.0; 4];
+                return none;
             };
             if let Some(gpu) = &self.gpu {
                 gpu.set_text(&bitmap);
             }
             self.label = Some((message, px, bitmap));
         }
-        let Some((_, _, b)) = &self.label else { return [0.0; 4] };
+        let Some((_, _, b)) = &self.label else { return none };
         let (tw, th) = (b.width as f32, b.height as f32);
         let pad = th * 0.45;
+        let text_box = [pad * 1.6, pad, th * 0.5 + pad];
         let (cx, y) = match spinner {
             Some([x, y, r, _]) => (x, y + r * 1.7 + pad + 6.0 * unit),
+            None if !show_bar => {
+                // The hint on its own: in the middle of the video.
+                let [x0, y0, x1, y1] = video_rect(size, self.pad);
+                ((x0 + x1) * 0.5, ((y0 + y1 - th) * 0.5).max(0.0))
+            }
             None => {
                 let [x0, y0, x1, y1] = self.bar_rect();
                 let backdrop = 1.2 * (y1 - y0);
@@ -1064,7 +1095,44 @@ impl App {
         };
         let margin = pad * 1.6 + 2.0 * unit;
         let x = (cx - tw * 0.5).clamp(margin, (size.width as f32 - tw - margin).max(margin));
-        [x.round(), y.round(), tw, th]
+        ([x.round(), y.round(), tw, th], text_box)
+    }
+
+    /// The controls' table, in the middle of the video, as big as fits (up to the usual
+    /// text size). Zero size if it doesn't fit at all.
+    fn help_rect(&mut self) -> ([f32; 4], [f32; 3]) {
+        let none = ([0.0; 4], [0.0; 3]);
+        let Some(w) = self.window.clone() else { return none };
+        let size = w.inner_size();
+        let unit = (w.scale_factor() as f32).max(1.0);
+        let [x0, y0, x1, y1] = video_rect(size, self.pad);
+        let pad = 14.0 * unit;
+        let room_w = ((size.width as f32 - 2.0 * pad - 4.0 * unit).max(0.0) as u32).min(gpu::TEXT_SIZE.0);
+        let room_h = ((size.height as f32 - 2.0 * pad - 4.0 * unit).max(0.0) as u32).min(gpu::TEXT_SIZE.1);
+        let rows = help_rows(self.opts.hotkey.as_deref());
+        let rows: Vec<(&str, &str)> = rows.iter().map(|(k, a)| (k.as_str(), a.as_str())).collect();
+        let largest = (14.0 * unit).round() as u32;
+        let key = "\u{1}help".to_string();
+        if self
+            .label
+            .as_ref()
+            .is_none_or(|(m, p, b)| *m != key || *p != largest || b.width > room_w || b.height > room_h)
+        {
+            let Some(bitmap) =
+                (8..=largest.max(8)).rev().find_map(|px| text::rasterize_table(&rows, px as f32, room_w, room_h))
+            else {
+                return none;
+            };
+            if let Some(gpu) = &self.gpu {
+                gpu.set_text(&bitmap);
+            }
+            self.label = Some((key, largest, bitmap));
+        }
+        let Some((_, _, b)) = &self.label else { return none };
+        let (tw, th) = (b.width as f32, b.height as f32);
+        let x = ((x0 + x1 - tw) * 0.5).clamp(pad, (size.width as f32 - tw - pad).max(pad));
+        let y = ((y0 + y1 - th) * 0.5).clamp(pad, (size.height as f32 - th - pad).max(pad));
+        ([x.round(), y.round(), tw, th], [pad, pad, pad])
     }
 
     fn refresh_ui(&mut self) {
@@ -1078,9 +1146,10 @@ impl App {
             let subject = self.subject_rect();
             self.bar_anchor = Some((self.layout_bar(subject.or(self.last_subject)), subject.is_some()));
         }
-        let text = self.label_rect(show_bar);
+        let (text, text_box) = self.label_rect(show_bar);
         let ui = gpu::Ui {
             text,
+            text_box,
             highlight: self.focused,
             show_bar,
             progress: self.status.progress,
@@ -1113,8 +1182,25 @@ impl App {
         let shift = self.modifiers.shift_key();
         let step = if shift { 30.0 } else { 5.0 };
         let control = match key {
+            Key::Named(NamedKey::Escape) if self.help => {
+                self.help = false;
+                self.refresh_ui();
+                return;
+            }
             Key::Named(NamedKey::Escape) => {
                 self.unfocus();
+                return;
+            }
+            Key::Character(c) if c == "?" || c == "/" => {
+                self.help = !self.help;
+                self.hint_until = None;
+                self.refresh_ui();
+                return;
+            }
+            Key::Named(NamedKey::F1) => {
+                self.help = !self.help;
+                self.hint_until = None;
+                self.refresh_ui();
                 return;
             }
             Key::Character(c) if c.eq_ignore_ascii_case("q") => {
@@ -1387,7 +1473,10 @@ impl ApplicationHandler<OverlayEvent> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         let poll = (self.polls_cursor() && cursor::AVAILABLE).then(|| (self.polled + CURSOR_POLL).max(now));
-        let hide = [self.seek_until, self.volume_until, self.flash_until].into_iter().flatten().filter(|t| *t > now);
+        let hide = [self.seek_until, self.volume_until, self.flash_until, self.hint_until]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > now);
         // While buffering, also wake when the spinner is due to appear.
         let spin = (self.spinning() || self.buffering_since.is_some()).then(|| now + SPIN_FRAME);
         match poll.into_iter().chain(hide).chain(spin).min() {
@@ -1564,6 +1653,50 @@ fn describe(frame: &Frame) -> String {
 /// Where `p` falls along a track, 0..1.
 /// Where the video is in a window of `size` with `pad` around it for the shadow (x0, y0,
 /// x1, y1), in window pixels.
+/// What the keys and mouse do, for the ? key: (input, action).
+fn help_rows(hotkey: Option<&str>) -> Vec<(String, String)> {
+    let unfocus = match hotkey.map(hotkey_name) {
+        Some(h) => format!("Esc or {h}"),
+        None => "Esc".into(),
+    };
+    [
+        ("Space or K", "Pause / play"),
+        ("Left / Right", "Back / forward 5 s (Shift: 30 s)"),
+        ("J / L", "Back / forward 10 s"),
+        ("0-9, Home", "Jump to 0%-90%, to the start"),
+        ("Up / Down", "Volume"),
+        ("Mouse wheel", "Bigger / smaller (over the volume: volume)"),
+        ("M", "Mute"),
+        ("R", "Repeat on / off"),
+        ("N / P", "Next / previous video"),
+        ("S", "Save a screengrab"),
+        ("Drag", "Move (remembered)"),
+        ("?", "Show / hide the controls"),
+        (unfocus.as_str(), "Unfocus (or click elsewhere)"),
+        ("Q", "Quit"),
+    ]
+    .into_iter()
+    .map(|(k, a)| (k.to_string(), a.to_string()))
+    .collect()
+}
+
+/// A hotkey as people write it: "ctrl+alt+KeyC" is "Ctrl+Alt+C".
+fn hotkey_name(hotkey: &str) -> String {
+    hotkey
+        .split('+')
+        .map(|part| {
+            let part = part.trim();
+            let part = part.strip_prefix("Key").or_else(|| part.strip_prefix("Digit")).unwrap_or(part);
+            let mut c = part.chars();
+            match c.next() {
+                Some(first) => first.to_uppercase().chain(c).collect(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn video_rect(size: PhysicalSize<u32>, [l, t, r, b]: [u32; 4]) -> [f32; 4] {
     let (w, h) = (size.width as f32, size.height as f32);
     let x0 = (l as f32).min(w - 1.0).max(0.0);
@@ -1608,6 +1741,15 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_hotkeys_and_lists_them() {
+        assert_eq!(hotkey_name("ctrl+alt+KeyC"), "Ctrl+Alt+C");
+        assert_eq!(hotkey_name("shift+Digit5"), "Shift+5");
+        let rows = help_rows(Some("ctrl+alt+KeyC"));
+        assert!(rows.iter().any(|(k, a)| k.contains("Ctrl+Alt+C") && a.starts_with("Unfocus")));
+        assert!(rows.iter().any(|(k, _)| k == "?"));
+    }
 
     #[test]
     fn parses_which_screen() {

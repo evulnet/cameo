@@ -24,6 +24,7 @@ mod ma2;
 mod player;
 pub mod playlist;
 pub mod settings;
+mod update;
 
 use player::{Outcome, Provider, Readiness, Session};
 use settings::{Settings, find_resource};

@@ -66,6 +66,10 @@ pub struct Settings {
     pub playlist: Vec<PathBuf>,
     /// Whether the launcher shows its options (they're folded away at first).
     pub options_open: bool,
+    /// Whether the launcher looks for a newer release when it opens.
+    pub check_updates: bool,
+    /// A newer release the user chose not to hear about again.
+    pub skipped_update: Option<String>,
 }
 
 impl Default for Settings {
@@ -102,6 +106,8 @@ impl Default for Settings {
             shadow_distance: 0.03,
             playlist: Vec::new(),
             options_open: false,
+            check_updates: true,
+            skipped_update: None,
         }
     }
 }

@@ -12,10 +12,10 @@ use crate::yuv::YuvToRgba;
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
-const PARAMS_SIZE: u64 = 176;
+const PARAMS_SIZE: u64 = 192;
 
-/// Room for a line of text (see [`crate::text`]), in pixels.
-pub const TEXT_SIZE: (u32, u32) = (1024, 96);
+/// Room for text (see [`crate::text`]): a line, or the controls' table, in pixels.
+pub const TEXT_SIZE: (u32, u32) = (1024, 640);
 
 /// How often frames that came on the GPU are read back, for the pixels clicks and
 /// placement look at.
@@ -53,6 +53,9 @@ pub struct Ui {
     /// Where the text (see [`Gpu::set_text`]) goes, in window pixels: its top left
     /// corner, with its width and height. Zero size for none.
     pub text: [f32; 4],
+    /// The dark backdrop around the text: how far it reaches past it across and down,
+    /// and its corners' radius.
+    pub text_box: [f32; 3],
 }
 
 pub struct Gpu {
@@ -745,6 +748,8 @@ fn params_bytes(
         .chain(shadow.uniform(ui.feet, video[3] - video[1]))
         .chain(video)
         .chain(ui.text)
+        .chain(ui.text_box)
+        .chain([0.0])
         .collect();
     debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
     values.iter().flat_map(|f| f.to_ne_bytes()).collect()
