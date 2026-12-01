@@ -153,6 +153,8 @@ unsafe extern "C" {
     static kCVPixelBufferIOSurfacePropertiesKey: CfRef;
     static kCVPixelBufferMetalCompatibilityKey: CfRef;
     fn CVPixelBufferGetIOSurface(buffer: *mut c_void) -> *mut c_void;
+    #[cfg(test)]
+    fn CVPixelBufferGetPixelFormatType(buffer: *mut c_void) -> u32;
     #[cfg_attr(not(test), allow(dead_code))]
     fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
     #[cfg_attr(not(test), allow(dead_code))]
@@ -227,6 +229,23 @@ impl PixelBuffer {
         // SAFETY: an IOSurface-backed buffer (as asked for); the surface lives as long as it.
         let surface = unsafe { CVPixelBufferGetIOSurface(self.0) };
         cameo_core::gpu_share::SurfaceNv12::new(surface, Box::new(self.clone()))
+    }
+
+    /// Its pixel format and planes' sizes and pitches, for a test's message.
+    #[cfg(test)]
+    pub(crate) fn describe(&self) -> String {
+        let b = self.0;
+        // SAFETY: a valid pixel buffer; only its description is read.
+        unsafe {
+            let format = CVPixelBufferGetPixelFormatType(b).to_be_bytes();
+            let planes: Vec<String> = (0..2)
+                .map(|p| {
+                    let (w, h) = (CVPixelBufferGetWidthOfPlane(b, p), CVPixelBufferGetHeightOfPlane(b, p));
+                    format!("{w}x{h} pitch {}", CVPixelBufferGetBytesPerRowOfPlane(b, p))
+                })
+                .collect();
+            format!("'{}', planes {}", String::from_utf8_lossy(&format), planes.join(", "))
+        }
     }
 
     /// Copies it to the CPU, as tightly packed NV12.

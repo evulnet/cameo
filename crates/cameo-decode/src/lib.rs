@@ -45,6 +45,9 @@ pub struct DecodeOptions {
     /// With `yuv`, NVDEC's frames stay in CUDA memory ([`Yuv::cuda`]), for a matter that
     /// reads them there, rather than going to the overlay's ring.
     pub cuda: bool,
+    /// With `yuv`, frames always in CPU memory ([`Yuv::planes`]), never left in GPU
+    /// memory by NVDEC or VideoToolbox: for a reader that wants the bytes.
+    pub host_memory: bool,
 }
 
 /// Whether ffmpeg decodes on the GPU's video decoder (NVDEC, D3D11VA, VideoToolbox,
@@ -306,6 +309,7 @@ impl FfmpegSource {
             && retime.is_none()
             && (info.width, info.height) == (probed.width, probed.height)
             && matches!(stream.pix_fmt.as_str(), "yuv420p" | "yuvj420p")
+            && !opts.host_memory
             && std::env::var_os("CAMEO_NO_NVDEC").is_none();
         let nvdec = if wanted { nvdec_plan(&stream) } else { None };
         let video_offset = stream.video_offset();
@@ -1056,7 +1060,14 @@ mod tests {
                     let want = ffmpeg.next_frame().unwrap().unwrap().yuv.unwrap();
                     assert!(want.nv12);
                     let got = picture.download(info.width, info.height).unwrap();
-                    assert!(got == want.planes, "{}: frame {} differs", clip.display(), start + n);
+                    assert!(
+                        got == want.planes,
+                        "{}: frame {} differs: {} (from {})",
+                        clip.display(),
+                        start + n,
+                        differences(&got, &want.planes, info.width, info.height),
+                        picture.describe()
+                    );
                     n += 1;
                 }
                 assert!(start + n >= 120, "{}: only {n} frames from {start}", clip.display());
@@ -1141,13 +1152,33 @@ mod tests {
                     out
                 }
             };
-            assert!(Some(&planes) == want.get(n), "frame {n} differs");
+            assert!(
+                Some(&planes) == want.get(n),
+                "frame {n} differs: {}",
+                differences(&planes, want.get(n).map_or(&[][..], |p| &p[..]), w, h)
+            );
             n += 1;
         }
         assert_eq!((n, want.len()), (120, 120));
         assert!(on_surfaces > 60, "only {on_surfaces} frames from VideoToolbox");
         eprintln!("{} frames from ffmpeg, then {on_surfaces} from VideoToolbox", n - on_surfaces);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How NV12 frames `a` and `b` differ, for a test's message.
+    #[cfg(target_os = "macos")]
+    fn differences(a: &[u8], b: &[u8], w: u32, h: u32) -> String {
+        if a.len() != b.len() {
+            return format!("{} bytes rather than {}", a.len(), b.len());
+        }
+        let luma = (w * h) as usize;
+        let count = |r: std::ops::Range<usize>| {
+            let d: Vec<u8> = a[r.clone()].iter().zip(&b[r]).map(|(x, y)| x.abs_diff(*y)).collect();
+            let first = d.iter().position(|d| *d > 0);
+            let n = d.iter().filter(|d| **d > 0).count();
+            format!("{n} bytes, by up to {}, first at {first:?}", d.iter().max().unwrap_or(&0))
+        };
+        format!("luma {}; chroma {}", count(0..luma), count(luma..a.len()))
     }
 
     /// Makes clips of a few sizes in H.264 and HEVC, each also with sound and the video
