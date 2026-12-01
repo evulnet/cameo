@@ -175,7 +175,12 @@ frames, and only the frame itself crosses the bus.
 | RTX 5070 Ti, Windows 11 | TensorRT | | 5.7 ms | 5.7 ms |
 | RTX 5070 Ti, Windows 11 | DirectML | 25.5 ms | 8.0 ms | 7.5 ms |
 | RTX 5070 Ti, Windows 11 | CUDA | | 12.0 ms | 11.7 ms |
-| M4 Pro, macOS | CPU / CoreML | 51 ms / 53 ms | not yet measured | |
+| M4 Pro, macOS | CoreML | 50 ms | 32 ms | 146 ms |
+| M4 Pro, macOS | CPU | 51 ms | | |
+
+On macOS CoreML runs the model on the Neural Engine, which is fastest for the fp32 model
+(68 ms on the GPU) but slow for fp16. `CAMEO_COREML_UNITS` (`all`, `gpu`, `ane` or `cpu`)
+picks another, to compare.
 
 With TensorRT the whole pipeline, decode included, runs at about 110 fps.
 
@@ -255,6 +260,9 @@ RTX 5070 Ti, 1080p source at 25 fps:
 | 1080 | 22 fps | 29 fps | about 1.5 min (none when compiled) |
 | 720 (default) | 48 fps | 66 fps | none |
 | 540 | 83 fps | | none |
+
+On an M4 Pro (PyTorch on the GPU through Metal) it's 1.2 fps at 1080, 4.0 at 720 and 9.8
+at 540, so a video plays after waiting for most of it to be matted.
 
 At 720 the edges look nearly as sharp as at 1080; at 540 they're slightly softer.
 

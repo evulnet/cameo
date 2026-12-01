@@ -307,6 +307,30 @@ def speed_up(net, dev):
         f"{len(half)} of {len(layers)} layers in fp16, {len(folded)} batch norms folded")
 
 
+_area_weights = {}
+
+
+def area_resize(img, nh, nw):
+    """What F.interpolate(mode="area") gives for a (C, H, W) image, as two matrix products.
+    It's an adaptive average pool (each output pixel the mean of a rectangle of input ones,
+    rows and columns apart), which PyTorch doesn't implement on MPS for sizes that don't
+    divide (1080 to 720, say)."""
+    import torch
+
+    def weights(n_in, n_out):
+        key = (n_in, n_out, img.device, img.dtype)
+        if key not in _area_weights:
+            w = torch.zeros(n_out, n_in, dtype=img.dtype)
+            for i in range(n_out):
+                start, end = i * n_in // n_out, -(-(i + 1) * n_in // n_out)
+                w[i, start:end] = 1.0 / (end - start)
+            _area_weights[key] = w.to(img.device)
+        return _area_weights[key]
+
+    _, h, w = img.shape
+    return weights(h, nh) @ img @ weights(w, nw).T
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-size", type=int, default=720,
@@ -318,6 +342,14 @@ def main():
     ap.add_argument("--plain", action="store_true",
                     help="run MatAnyone 2's inference code as it is (much slower on CUDA)")
     a = ap.parse_args()
+
+    # Results go to a copy of stdout of our own; stdout itself goes to stderr, so whatever
+    # else writes there (a library's download notice, from Python or C) shows in the log
+    # instead of coming between results. (Downloading the backbone's weights, the first time
+    # on a machine, printed to stdout and broke start-up.)
+    out = os.fdopen(os.dup(1), "wb", buffering=1 << 20)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
 
     import numpy as np
     import torch
@@ -334,7 +366,7 @@ def main():
     if cuda and not a.plain:
         speed_up(net, dev)
 
-    inp, out = sys.stdin.buffer, sys.stdout.buffer
+    inp = sys.stdin.buffer
     out.write(b"CAMEOMA2" + struct.pack("<I", PROTOCOL))
     out.flush()
 
@@ -458,7 +490,9 @@ def main():
                         copied = torch.cuda.Event()
                         copied.record()
                     img = rgb.view(h, w, 3).permute(2, 0, 1).float() / 255.0
-                    if (nh, nw) != (h, w):
+                    if (nh, nw) != (h, w) and dev == "mps":
+                        img = area_resize(img, nh, nw)
+                    elif (nh, nw) != (h, w):
                         img = F.interpolate(img[None], size=(nh, nw), mode="area")[0]
                     if keep:
                         history.append((img * 255).round().to(torch.uint8))

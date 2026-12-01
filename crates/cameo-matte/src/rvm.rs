@@ -334,12 +334,26 @@ fn providers(acc: Accelerator, model: &Path) -> Vec<ExecutionProviderDispatch> {
         list.push(strict(
             CoreML::default()
                 .with_model_format(coreml::ModelFormat::MLProgram)
-                .with_compute_units(coreml::ComputeUnits::All)
+                .with_compute_units(coreml_units())
                 .with_model_cache_dir(cache_dir("coreml-cache").display())
                 .build(),
         ));
     }
     list
+}
+
+/// Where CoreML runs the model. The Neural Engine is fastest for RVM at 1080p on an M4
+/// Pro (fp32 RGBA model: 31 ms a frame, against 68 on the GPU and 73 left to CoreML);
+/// CAMEO_COREML_UNITS (all, gpu, ane or cpu) picks another, to compare.
+#[cfg(feature = "coreml")]
+fn coreml_units() -> ort::ep::coreml::ComputeUnits {
+    use ort::ep::coreml::ComputeUnits;
+    match std::env::var("CAMEO_COREML_UNITS").as_deref() {
+        Ok("all") => ComputeUnits::All,
+        Ok("gpu") => ComputeUnits::CPUAndGPU,
+        Ok("cpu") => ComputeUnits::CPUOnly,
+        _ => ComputeUnits::CPUAndNeuralEngine,
+    }
 }
 
 impl Matter for Rvm {
