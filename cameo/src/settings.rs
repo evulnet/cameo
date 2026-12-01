@@ -89,7 +89,7 @@ impl Default for Settings {
             snapshot_dir: None,
             edge_cleanup: 1.0,
             edge_softness: 0.0,
-            shadow: "off".into(),
+            shadow: "drop".into(),
             shadow_strength: 0.5,
             shadow_softness: 0.5,
             shadow_angle: -45.0,

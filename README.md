@@ -275,8 +275,8 @@ On screen (and in screengrabs, but not in saved videos):
 
 - **Edges** (`--edge-softness`, -1 to 1): below 0 makes the subject's outline crisper,
   above 0 softer.
-- **Shadow** (`--shadow ground` or `--shadow drop`; off by default): a soft shadow under
-  the subject, so they look like they're standing on something. *Under the feet* is an
+- **Shadow** (`--shadow drop`, the default; `--shadow ground`, or `--shadow off`): a soft
+  shadow under the subject, so they look like they're standing on something. *Under the feet* is an
   oval on the ground; *drop shadow* is their silhouette, blurred and moved away from the
   light. `--shadow-strength` and `--shadow-softness` (0 to 1) set how dark and blurred it
   is; for a drop shadow, `--shadow-angle` is where the light comes from (degrees from

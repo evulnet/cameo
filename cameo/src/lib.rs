@@ -176,7 +176,7 @@ struct PlayArgs {
     #[arg(long, value_parser = unit(-1.0), allow_hyphen_values = true)]
     edge_softness: Option<f32>,
     /// A soft shadow under the subject, on screen only: off, ground (an oval under their
-    /// feet) or drop (their silhouette, away from the light) [default: off].
+    /// feet) or drop (their silhouette, away from the light) [default: drop].
     #[arg(long)]
     shadow: Option<cameo_overlay::ShadowStyle>,
     /// How dark the shadow is, 0 to 1 [default: 0.5].
