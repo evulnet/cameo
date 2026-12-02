@@ -1638,10 +1638,7 @@ impl Launcher {
             });
             ui.end_row();
             ui.label("Keep up to");
-            ui.add(
-                egui::Slider::new(&mut s.cache_limit_gb, 1.0..=200.0).logarithmic(true).suffix(" GB").fixed_decimals(0),
-            )
-            .on_hover_text("Past this, the videos played longest ago lose their cache");
+            cache_limit(ui, &mut s.cache_limit_gb);
             ui.end_row();
             ui.label("Cache folder");
             path_field(ui, &mut s.cache_dir, "automatic", true);
@@ -2084,6 +2081,26 @@ fn dir_size(dir: &Path) -> u64 {
 
 fn cache_root(s: &Settings) -> PathBuf {
     s.cache_dir.clone().unwrap_or_else(buffered::default_cache_root)
+}
+
+/// The matte cache's size limit (0: none), in Options and the first-start guide.
+pub(super) fn cache_limit(ui: &mut egui::Ui, gb: &mut f64) {
+    ui.horizontal(|ui| {
+        let mut none = *gb <= 0.0;
+        if !none {
+            ui.add(egui::Slider::new(gb, 1.0..=1000.0).logarithmic(true).suffix(" GB").fixed_decimals(0))
+                .on_hover_text(
+                    "Past this, the videos played longest ago lose their mattes, and are matted again next time",
+                );
+        }
+        if ui
+            .checkbox(&mut none, "No limit")
+            .on_hover_text("Keep every matte, however much disk space they take")
+            .changed()
+        {
+            *gb = if none { 0.0 } else { settings::DEFAULT_CACHE_LIMIT_GB };
+        }
+    });
 }
 
 fn gigabytes(bytes: u64) -> String {

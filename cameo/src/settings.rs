@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Accel, MatteKind};
 
+/// The matte cache's size limit to begin with (`Settings::cache_limit_gb`).
+pub const DEFAULT_CACHE_LIMIT_GB: f64 = 50.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -34,7 +37,8 @@ pub struct Settings {
     /// Start playing after matting ahead this many seconds at most (see `--buffer-max`).
     pub buffer_max: Option<f64>,
     pub cache_dir: Option<PathBuf>,
-    /// Keep MatAnyone 2's matte cache under this size, deleting what was played longest ago.
+    /// Keep MatAnyone 2's matte cache under this size, deleting what was played longest ago;
+    /// 0 for no limit.
     pub cache_limit_gb: f64,
     /// Where along the taskbar the subject stands (see `cameo play --help`).
     pub stand: String,
@@ -107,7 +111,7 @@ impl Default for Settings {
             ma2_recover: true,
             buffer_max: None,
             cache_dir: None,
-            cache_limit_gb: 10.0,
+            cache_limit_gb: DEFAULT_CACHE_LIMIT_GB,
             stand: "start".into(),
             placed: None,
             screen: "main".into(),

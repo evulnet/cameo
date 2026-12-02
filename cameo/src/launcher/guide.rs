@@ -178,6 +178,8 @@ pub(super) struct Guide {
     ma2_ahead: bool,
     /// Recover with RVM.
     ma2_recover: bool,
+    /// The matte cache's size limit (0: none).
+    cache_limit_gb: f64,
     gpu_runtime: bool,
     auto_accel: bool,
     /// Add the sample video to the playlist (None: there isn't one, or the playlist has videos).
@@ -194,6 +196,7 @@ impl Guide {
             ma2_tensorrt: false,
             ma2_ahead: false,
             ma2_recover: true,
+            cache_limit_gb: crate::settings::DEFAULT_CACHE_LIMIT_GB,
             gpu_runtime: true,
             auto_accel: true,
             sample: (playlist_empty && super::sample::path().is_some()).then_some(true),
@@ -309,6 +312,7 @@ impl Launcher {
         if guide.matte == MatteKind::Matanyone2 {
             self.settings.ma2_ahead = guide.ma2_ahead;
             self.settings.ma2_recover = guide.ma2_recover;
+            self.settings.cache_limit_gb = guide.cache_limit_gb;
         }
         if offers.accel.is_some() && guide.auto_accel {
             self.settings.accel = Accel::Auto;
@@ -444,7 +448,7 @@ fn matting(ui: &mut egui::Ui, guide: &mut Guide, fit: Fit, fit_text: &str, ma2_r
             }
             ui.checkbox(&mut guide.ma2_ahead, "Always matte ahead").on_hover_text(
                 "Changed any time in Options, Matting. It uses the graphics card in the background, and disk space \
-                 for the mattes (10 GB at most, by default).",
+                 for the mattes (as much as below).",
             );
             note(
                 ui,
@@ -458,6 +462,16 @@ fn matting(ui: &mut egui::Ui, guide: &mut Guide, fit: Fit, fit_text: &str, ma2_r
                 "When something passes in front of the person, MatAnyone 2 can lose part of them (a face, an arm) \
                  until the next cut. With this, RVM keeps watch and MatAnyone 2 picks the lost part up again. \
                  Matting is about 9% slower.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Keep mattes up to");
+                super::cache_limit(ui, &mut guide.cache_limit_gb);
+            });
+            note(
+                ui,
+                "An hour of 1080p at 30 frames a second takes about 4 GB (twice that at 60). Past the limit, the \
+                 videos played longest ago lose theirs, and are matted again next time. Changed any time in \
+                 Options, Advanced.",
             );
         });
     }

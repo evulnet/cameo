@@ -358,7 +358,7 @@ the launcher).
 - **Matte ahead** in a video's or folder's menu in the launcher (or `cameo prepare VIDEOS...`,
   with files, folders or playlists) mattes it now, so it plays without buffering later.
   Stopped part way, it carries on from there next time. Videos are kept up to the
-  cache's size limit (10 GB by default), dropping the ones played longest ago.
+  cache's size limit (50 GB by default, or none; in Options, Advanced, and the first-start guide), dropping the ones played longest ago.
   With **Always matte ahead** (Options, Matting, or on the setup guide's MatAnyone 2 page; off by default),
   the launcher mattes the playlist's videos by itself whenever nothing's playing; without it,
   adding videos offers to.
@@ -451,7 +451,7 @@ ones that matter.
 | **Recover with RVM** (Advanced; `--ma2-recover`; on by default, and in the first-start guide) | Off is about 9% faster (66 fps instead of 60 at 720 on an RTX 5070 Ti). On, RVM looks at every third frame too, and when MatAnyone 2 has lost part of the subject that RVM still sees (a face, after something passed in front of it) for a few frames, MatAnyone 2 starts again from there with RVM's mask, as after a seek. It only counts what looks as it did when both last had it as the subject (remembering a few looks, so arms crossing in front of a face don't make the face unfamiliar), so something in front of the subject doesn't start it; and only where RVM sees about as much of the subject as MatAnyone 2 has, at least, so it seldom starts again in cartoons, which RVM sees poorly | A second copy of RVM in GPU memory. It helps only where a seek to the same spot would. A new start can bring in someone who came into view touching the subject, as a seek there would. It waits 3 seconds after each start before looking, and longer each time if it keeps starting again. The lost part still drops out for a moment (a few frames) before it comes back. The matte is cached apart, so turning it on mattes the video again, except one already matted to the end without it, which plays as it is (to matte it again with it, delete its folder, named after the video, in the cache folder). See [When part of the subject goes missing](#when-part-of-the-subject-goes-missing) |
 | **Matting ahead: Wait at most** (`--buffer-max SECONDS`) | On: playback starts after at most that long instead of waiting until it can play to the end without stopping | When the lead runs out, playback stops to matte ahead again: on a video matted at 90% of real time with a 30 s limit, a pause of about 30 s every five minutes or so |
 | **Matte ahead** (a video's menu in the playlist; `cameo prepare`) | Matting before you watch: it then plays with no wait at all | The time to matte it, and disk space: about 40 KB per 1080p frame (over 8 GB for an hour at 60 fps) |
-| **Matte cache: Keep up to** (`cache_limit_gb` in `settings.toml`) | Bigger keeps more videos matted for next time | Disk space |
+| **Matte cache: Keep up to** (`cache_limit_gb` in `settings.toml`, 0 for no limit; 50 GB by default, and in the first-start guide) | Bigger keeps more videos matted for next time (an hour of 1080p at 30 fps is about 4 GB) | Disk space |
 | **Going back over a run's start** (`CAMEO_MA2_NO_REFINE=1` turns it off) | Off saves matting about 3 seconds of frames again after each seek | The first frames after a seek keep RVM's rougher first guess |
 | **Edge clean-up** (Matting; `--edge-cleanup`) | Free when playing (it runs on the GPU as frames are drawn) | Slower to save a transparent video, where it runs on the CPU |
 
