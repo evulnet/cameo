@@ -143,6 +143,7 @@ it plays.
 | Drag the subject | Move the overlay; remembered for next time |
 | ? (or F1) | Show the controls on the overlay; again (or Esc) to hide them |
 | Esc or the hotkey, or click anywhere else | Unfocus |
+| O, or ⚙ at the end of the seek bar | Bring up the launcher: the open one, or a new one (only one is open at a time; opening it again brings that one to the front) |
 | Q | Quit (or Ctrl+C in the terminal) |
 
 `--interactive` makes the whole window take the mouse instead. `--start 1:30` starts part-way
@@ -356,7 +357,7 @@ the launcher).
   with files, folders or playlists) mattes it now, so it plays without buffering later.
   Stopped part way, it carries on from there next time. Videos are kept up to the
   cache's size limit (10 GB by default), dropping the ones played longest ago.
-  With **Always matte ahead** (Options, Matting; the setup guide turns it on with MatAnyone 2),
+  With **Always matte ahead** (Options, Matting, or on the setup guide's MatAnyone 2 page; off by default),
   the launcher mattes the playlist's videos by itself whenever nothing's playing; without it,
   adding videos offers to.
 - MatAnyone 2 gives only the matte, so at soft edges the video's pixels still hold some of
@@ -445,7 +446,7 @@ ones that matter.
 | **TensorRT** (**Add TensorRT** under Matting; `cameo setup-matanyone2 --tensorrt`) | Installed: about 40% faster on NVIDIA, and it uses the least CPU | About 3 GB to download, 300 MB of engines per frame size (built in the background the first time), and a little more GPU memory |
 | **50/60 fps videos: Matte at half the frame rate** (`--ma2-half-rate`) | On: MatAnyone 2 mattes every other frame of videos over 40 fps, and the frames between get the average of the mattes either side. About 1.6× faster (40 s of 1080p60 on an RTX 5070 Ti: 30 s instead of 49 s), which is often the difference between starting at once and waiting minutes | In fast movement (a hand waved quickly), an edge can look slightly doubled for a frame. Videos of 30 fps or less aren't affected. The matte is cached apart from the full-rate one, so switching mattes the video again |
 | **MA2 memory** (`--ma2-memory FRAMES`, `--ma2-memory-every FRAMES`) | Fewer frames is a little faster. By default MatAnyone 2 remembers the subject from the frame where it started matting and the latest 4 others, one every 5 frames: under a second of video at 25 or 30 fps, a third of a second at 60 | If a face (or anything) is covered for longer than that, it's remembered only from where matting started, and may take a few seconds to come back. More frames, or further apart, reach further back. More frames are slower: 15 by about a sixth (63 fps instead of 76 at 720 on an RTX 5070 Ti), 25 by a third, 40 by over 40%. Further apart costs nothing, but follows changes (lighting, a turn of the head) more slowly. The matte is cached apart, so changing these mattes the video again |
-| **Recover with RVM** (Advanced; `--ma2-recover`) | Off (the default) is about 9% faster (66 fps instead of 60 at 720 on an RTX 5070 Ti). On, RVM looks at every third frame too, and when MatAnyone 2 has lost part of the subject that RVM still sees (a face, after something passed in front of it) for a few frames, MatAnyone 2 starts again from there with RVM's mask, as after a seek. It only counts what looks as it did when both last had it as the subject (remembering a few looks, so arms crossing in front of a face don't make the face unfamiliar), so something in front of the subject doesn't start it; and only where RVM sees about as much of the subject as MatAnyone 2 has, at least, so it seldom starts again in cartoons, which RVM sees poorly | A second copy of RVM in GPU memory. It helps only where a seek to the same spot would. A new start can bring in someone who came into view touching the subject, as a seek there would. It waits 3 seconds after each start before looking, and longer each time if it keeps starting again. The lost part still drops out for a moment (a few frames) before it comes back. The matte is cached apart, so turning it on mattes the video again. See [When part of the subject goes missing](#when-part-of-the-subject-goes-missing) |
+| **Recover with RVM** (Advanced; `--ma2-recover`; on by default, and in the first-start guide) | Off is about 9% faster (66 fps instead of 60 at 720 on an RTX 5070 Ti). On, RVM looks at every third frame too, and when MatAnyone 2 has lost part of the subject that RVM still sees (a face, after something passed in front of it) for a few frames, MatAnyone 2 starts again from there with RVM's mask, as after a seek. It only counts what looks as it did when both last had it as the subject (remembering a few looks, so arms crossing in front of a face don't make the face unfamiliar), so something in front of the subject doesn't start it; and only where RVM sees about as much of the subject as MatAnyone 2 has, at least, so it seldom starts again in cartoons, which RVM sees poorly | A second copy of RVM in GPU memory. It helps only where a seek to the same spot would. A new start can bring in someone who came into view touching the subject, as a seek there would. It waits 3 seconds after each start before looking, and longer each time if it keeps starting again. The lost part still drops out for a moment (a few frames) before it comes back. The matte is cached apart, so turning it on mattes the video again. See [When part of the subject goes missing](#when-part-of-the-subject-goes-missing) |
 | **Matting ahead: Wait at most** (`--buffer-max SECONDS`) | On: playback starts after at most that long instead of waiting until it can play to the end without stopping | When the lead runs out, playback stops to matte ahead again: on a video matted at 90% of real time with a 30 s limit, a pause of about 30 s every five minutes or so |
 | **Matte ahead** (a video's menu in the playlist; `cameo prepare`) | Matting before you watch: it then plays with no wait at all | The time to matte it, and disk space: about 40 KB per 1080p frame (over 8 GB for an hour at 60 fps) |
 | **Matte cache: Keep up to** (`cache_limit_gb` in `settings.toml`) | Bigger keeps more videos matted for next time | Disk space |
@@ -466,7 +467,7 @@ problem, as it looks at each frame afresh, though its edges are rougher.
 
 What helps, best first:
 
-1. **Recover with RVM** (Matting > Advanced; `--ma2-recover`). When MatAnyone 2 has lost a
+1. **Recover with RVM** (on by default; Matting > Advanced; `--ma2-recover`). When MatAnyone 2 has lost a
    part that RVM still sees, it starts again there from RVM's mask. The part drops out for a
    moment, then comes back for good. It costs about 9% of the matting speed and the matte is
    made again (it's cached apart). Each time it starts again, it logs `MatAnyone 2 is missing

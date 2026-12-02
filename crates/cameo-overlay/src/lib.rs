@@ -192,6 +192,8 @@ pub enum Control {
     /// The user moved the overlay: the subject's feet (bottom middle) are now here, in
     /// screen pixels. For standing it there next time.
     Moved(i32, i32),
+    /// Bring up the launcher (the ⚙ by the seek bar, or O).
+    OpenLauncher,
 }
 
 /// Playback state shown in the seek bar.
@@ -831,7 +833,7 @@ impl App {
             // No room above the head: over the lower legs.
             top = (sb - gap - pad - h).clamp(first + pad, (ht - margin - pad - h).max(first + pad));
         }
-        [left + left_pad, top, left + width - pad - 2.2 * h, top + h]
+        [left + left_pad, top, left + width - pad - 4.4 * h, top + h]
     }
 
     /// The left and right edges of the seek bar's backdrop for `subject`, in window pixels.
@@ -839,7 +841,7 @@ impl App {
         let unit = self.window.as_ref().map_or(1.0, |w| (w.scale_factor() as f32).max(1.0));
         let h = 6.0 * unit;
         let [l, _, r, _] = self.layout_bar(subject);
-        [l - 4.4 * h, r + 3.4 * h]
+        [l - 4.4 * h, r + 5.6 * h]
     }
 
     /// Generous hit area around the bar, so it's easy to click.
@@ -943,14 +945,22 @@ impl App {
         let pad = 1.2 * h;
         let gap = 6.0 * unit;
         let track = (110.0 * unit).min(x1 - x0);
-        // The seek bar's backdrop spans x0 - 4.4h .. x1 + 3.4h; the volume bar's, track +
+        // The seek bar's backdrop spans x0 - 4.4h .. x1 + 5.6h; the volume bar's, track +
         // 5.6h with the speaker on the left.
-        let centre = (x0 - 4.4 * h + x1 + pad + 2.2 * h) / 2.0;
+        let centre = (x0 - 4.4 * h + x1 + pad + 4.4 * h) / 2.0;
         let left = centre - (track + 5.6 * h) / 2.0 + 4.4 * h;
         let below = y1 + pad + gap + pad;
         let top =
             if below + h + pad + 8.0 * unit <= w.inner_size().height as f32 { below } else { y0 - pad - gap - pad - h };
         [left, top, left + track, top + h]
+    }
+
+    /// The ⚙ at the right end of the seek bar, after the loop toggle: the launcher.
+    fn on_cog(&self, p: PhysicalPosition<f64>) -> bool {
+        let [_, y0, x1, y1] = self.bar_rect();
+        let h = y1 - y0;
+        let (cx, cy) = (x1 + 4.3 * h, (y0 + y1) / 2.0);
+        self.bar_visible() && (p.x as f32 - cx).hypot(p.y as f32 - cy) <= 1.1 * h
     }
 
     /// The loop toggle at the right end of the seek bar.
@@ -1262,6 +1272,7 @@ impl App {
             Key::Named(NamedKey::ArrowDown) => Control::VolumeBy(-VOLUME_STEP),
             Key::Character(c) if c.eq_ignore_ascii_case("m") => Control::ToggleMute,
             Key::Character(c) if c.eq_ignore_ascii_case("r") => Control::ToggleLoop,
+            Key::Character(c) if c.eq_ignore_ascii_case("o") => Control::OpenLauncher,
             Key::Character(c) if c.eq_ignore_ascii_case("n") => Control::Next,
             Key::Character(c) if c.eq_ignore_ascii_case("p") => Control::Previous,
             Key::Named(NamedKey::MediaTrackNext) => Control::Next,
@@ -1308,7 +1319,7 @@ impl App {
                 self.seek_until = Some(now + SEEK_LINGER);
             }
             Control::Next | Control::Previous => self.seek_until = Some(now + SEEK_LINGER),
-            Control::TogglePause | Control::Resized(_) | Control::Moved(..) => {}
+            Control::TogglePause | Control::Resized(_) | Control::Moved(..) | Control::OpenLauncher => {}
         }
         (self.controls)(c);
         self.refresh_ui();
@@ -1461,6 +1472,7 @@ impl App {
         }
         let cursor = self.cursor;
         match cursor {
+            Some(p) if self.on_cog(p) => self.control(Control::OpenLauncher),
             Some(p) if self.on_loop_icon(p) => self.control(Control::ToggleLoop),
             Some(p) if self.on_bar(p) => {
                 self.drag = Some(Drag::Seek);
@@ -1743,6 +1755,7 @@ fn help_rows(hotkey: Option<&str>) -> Vec<(String, String)> {
         ("R", "Repeat on / off"),
         ("N / P", "Next / previous video"),
         ("S", "Save a screengrab"),
+        ("O or ⚙", "Open the launcher (settings, playlist)"),
         ("Drag", "Move (remembered)"),
         ("Double-click", "Show the seek bar and volume"),
         ("?", "Show / hide the controls"),

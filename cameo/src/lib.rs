@@ -173,7 +173,7 @@ struct Ma2Args {
     /// matting again from there with RVM's mask, as after a seek. RVM looks at every third
     /// frame, which costs a little speed; someone else coming into view next to the
     /// subject can start it too. The matte is cached apart from the one without it
-    /// [default: the launcher's setting, off].
+    /// [default: the launcher's setting, on].
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     ma2_recover: Option<bool>,
     /// Start playing after matting ahead for this many seconds at most, even if playback

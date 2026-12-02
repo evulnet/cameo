@@ -104,7 +104,7 @@ impl Default for Settings {
             ma2_half_rate: false,
             ma2_memory_frames: 5,
             ma2_memory_every: 5,
-            ma2_recover: false,
+            ma2_recover: true,
             buffer_max: None,
             cache_dir: None,
             cache_limit_gb: 10.0,

@@ -19,8 +19,20 @@ mod ahead;
 mod getting_ready;
 mod guide;
 mod sample;
+mod single;
+
+pub(crate) use single::bring_up;
 
 pub fn run() -> anyhow::Result<()> {
+    // One at a time: another one comes to the front instead.
+    let _claim = match single::claim() {
+        single::Claim::Taken => {
+            log::info!("the launcher is open already: bringing it to the front");
+            single::ask_to_come_forward();
+            return Ok(());
+        }
+        claim => claim,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cameo")
@@ -32,8 +44,15 @@ pub fn run() -> anyhow::Result<()> {
             )),
         ..Default::default()
     };
-    eframe::run_native("Cameo", options, Box::new(|cc| Ok(Box::new(Launcher::new(cc.egui_ctx.clone())))))
-        .map_err(|e| anyhow::anyhow!("couldn't open the launcher: {e}"))
+    eframe::run_native(
+        "Cameo",
+        options,
+        Box::new(|cc| {
+            single::watch(cc.egui_ctx.clone(), single::window_handle(cc));
+            Ok(Box::new(Launcher::new(cc.egui_ctx.clone())))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("couldn't open the launcher: {e}"))
 }
 
 /// How often to list the screens again.

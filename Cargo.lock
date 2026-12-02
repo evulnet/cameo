@@ -391,6 +391,7 @@ dependencies = [
  "hmac-sha256",
  "log",
  "lz4_flex",
+ "raw-window-handle",
  "rfd",
  "serde",
  "toml",

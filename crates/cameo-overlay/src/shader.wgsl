@@ -141,8 +141,8 @@ fn seek_bar(p: vec2<f32>) -> vec4<f32> {
     let accent = select(ACCENT, AMBER, params.paused > 0.5);
     let pad = h * 1.2;
     let icon = vec2<f32>(b.x - pad - h, mid);
-    // Room on the right for the loop icon.
-    let back = vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad + 2.2 * h, b.w + pad);
+    // Room on the right for the loop icon and the cog.
+    let back = vec4<f32>(icon.x - h - pad, b.y - pad, b.z + pad + 4.4 * h, b.w + pad);
     let edge = rounded_box(p, back, (back.w - back.y) * 0.5);
     var c = rgba(vec3<f32>(0.0), 0.55 * (1.0 - smoothstep(-0.5, 0.5, edge)));
     let q = p - icon;
@@ -175,6 +175,15 @@ fn seek_bar(p: vec2<f32>) -> vec4<f32> {
             loop_icon = 1.0;
         }
         c = over(rgba(select(vec3<f32>(1.0), ACCENT, params.looping > 0.5), loop_icon * select(0.3, 0.95, params.looping > 0.5)), c);
+    }
+    {
+        // A cog: the launcher.
+        let q = p - vec2<f32>(b.z + pad + 3.1 * h, mid);
+        let d = length(q);
+        let tooth = smoothstep(-0.25, 0.25, cos(atan2(q.y, q.x) * 6.0));
+        let outer = mix(h * 0.68, h * 1.0, tooth);
+        let gear = (1.0 - smoothstep(outer - 0.6, outer + 0.6, d)) * smoothstep(h * 0.3 - 0.6, h * 0.3 + 0.6, d);
+        c = over(rgba(vec3<f32>(1.0), gear * 0.75), c);
     }
     let head = vec2<f32>(mix(b.x, b.z, clamp(params.progress, 0.0, 1.0)), mid);
     let knob = 1.0 - smoothstep(h - 1.0, h, length(p - head));

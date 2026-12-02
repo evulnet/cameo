@@ -425,6 +425,10 @@ impl Player {
                 session.changed();
                 return Ok(Applied::Nothing);
             }
+            Control::OpenLauncher => {
+                crate::launcher::bring_up();
+                return Ok(Applied::Nothing);
+            }
             Control::Moved(x, y) => {
                 session.placed = Some((x, y));
                 session.changed();
