@@ -39,7 +39,25 @@ impl Sink {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         let codec: &[&str] = match ext.as_deref() {
             Some("mov") => &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"],
-            Some("webm") => &["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "30", "-row-mt", "1"],
+            // libvpx's default speed (cpu-used 0) made encoding most of the time a save
+            // took: 4 is about 3 times as fast (62 s to 21 s for 20 s of 1080p), for files
+            // about a tenth bigger.
+            Some("webm") => &[
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-b:v",
+                "0",
+                "-crf",
+                "30",
+                "-row-mt",
+                "1",
+                "-deadline",
+                "good",
+                "-cpu-used",
+                "4",
+            ],
             None => &[],
             Some(other) => bail!("unsupported output type .{other}; use .mov, .webm, or a directory"),
         };
