@@ -51,11 +51,14 @@ $Dest = (Resolve-Path $Dest).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "cameo-gpu-runtime"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 
+$n = 0
 foreach ($pkg in $packages) {
+    $n++
+    # "==> [2/7] ...": the launcher shows how far along it is.
+    Write-Host "==> [$n/$($packages.Count)] Downloading $($pkg.Name) $($pkg.Version)"
     $w = Get-Wheel $pkg
     $whl = Join-Path $tmp $w.File
     if (-not ((Test-Path $whl) -and (Get-FileHash $whl -Algorithm SHA256).Hash -eq $w.Sha256)) {
-        Write-Host "downloading $($w.File)"
         Invoke-WebRequest -UseBasicParsing $w.Url -OutFile $whl
         if ((Get-FileHash $whl -Algorithm SHA256).Hash -ne $w.Sha256) {
             Remove-Item $whl

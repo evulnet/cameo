@@ -30,7 +30,9 @@ function Run($exe) {
     & $exe @args
     if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $exe $args" }
 }
-function Step($text) { Write-Host "==> $text" }
+# "==> [2/7] Installing ...": the launcher shows how far along it is.
+$script:step = 0
+function Step($text) { $script:step++; Write-Host "==> [$($script:step)/$script:steps] $text" }
 
 if (-not $Dest) { $Dest = Join-Path $env:LOCALAPPDATA "cameo\matanyone2-env" }
 New-Item -ItemType Directory -Force $Dest | Out-Null
@@ -43,6 +45,14 @@ $env:UV_CACHE_DIR = "$Dest\cache"
 $env:HF_HOME = "$Dest\huggingface"
 
 $uv = "$Dest\uv\uv.exe"
+$py = "$Dest\venv\Scripts\python.exe"
+$src = "$Dest\MatAnyone2"
+$stamp = "$src\.cameo-commit"
+if (-not $Torch) { $Torch = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { "cu128" } else { "cpu" } }
+$fetchSource = -not ((Test-Path $stamp) -and ((Get-Content $stamp) -eq $Commit))
+# PyTorch, the dependencies and the weights, and what's still to do of the rest.
+$script:steps = 3 + [int](-not (Test-Path $uv)) + [int](-not (Test-Path $py)) + [int]($Torch -ne "cpu") +
+    [int]($TensorRT -and $Torch -ne "cpu") + [int]$fetchSource
 if (-not (Test-Path $uv)) {
     Step "Downloading uv, to install Python with"
     $zip = "$Dest\uv.zip"
@@ -50,7 +60,6 @@ if (-not (Test-Path $uv)) {
     Expand-Archive $zip "$Dest\uv" -Force
     Remove-Item $zip
 }
-$py = "$Dest\venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
     Step "Installing Python 3.12"
     # Its output is shown only if Python didn't install, as the junction error below is expected.
@@ -70,7 +79,6 @@ if (-not (Test-Path $py)) {
     Run $uv venv --quiet --python "$($real.FullName)\python.exe" "$Dest\venv"
 }
 
-if (-not $Torch) { $Torch = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { "cu128" } else { "cpu" } }
 if ($Torch -eq "cpu") { Write-Warning "No NVIDIA GPU found: MatAnyone 2 will run on the CPU, which is very slow." }
 Step "Installing PyTorch ($Torch, about 3 GB; this takes a while)"
 Run $uv pip install --quiet --python $py torch torchvision --index-url "https://download.pytorch.org/whl/$Torch"
@@ -98,9 +106,7 @@ Step "Installing MatAnyone 2's dependencies"
 Run $uv pip install --quiet --python $py opencv-python tqdm typer Pillow requests "huggingface_hub==0.36.2" `
     hydra-core omegaconf "imageio[ffmpeg]" einops safetensors
 
-$src = "$Dest\MatAnyone2"
-$stamp = "$src\.cameo-commit"
-if (-not ((Test-Path $stamp) -and ((Get-Content $stamp) -eq $Commit))) {
+if ($fetchSource) {
     Step "Downloading MatAnyone 2"
     $zip = "$Dest\MatAnyone2.zip"
     Invoke-WebRequest "https://github.com/pq-yang/MatAnyone2/archive/$Commit.zip" -OutFile $zip

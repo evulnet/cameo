@@ -26,7 +26,9 @@ fi
 dest="${1:-$data/matanyone2-env}"
 # The version tested with cameo.
 commit=0079197acd6d16a741f71558809c06c586c579e0
-step() { echo "==> $*"; }
+# "==> [2/7] Installing ...": the launcher shows how far along it is.
+n=0
+step() { n=$((n + 1)); echo "==> [$n/$steps] $*"; }
 
 mkdir -p "$dest"
 dest="$(cd "$dest" && pwd)"
@@ -36,6 +38,15 @@ export UV_PYTHON_INSTALL_DIR="$dest/python" UV_PYTHON_PREFERENCE=only-managed UV
 export HF_HOME="$dest/huggingface"
 
 uv="$dest/uv/uv"
+py="$dest/venv/bin/python"
+src="$dest/MatAnyone2"
+fetch_source=0
+[ "$(cat "$src/.cameo-commit" 2>/dev/null)" != "$commit" ] && fetch_source=1
+# PyTorch, the dependencies and the weights, and what's still to do of the rest.
+steps=$((3 + fetch_source))
+[ -x "$uv" ] || steps=$((steps + 1))
+[ -x "$py" ] || steps=$((steps + 1))
+[ "$tensorrt" = 1 ] && [ "$(uname)" != Darwin ] && steps=$((steps + 1))
 if [ ! -x "$uv" ]; then
     step "Downloading uv, to install Python with"
     case "$(uname -s)-$(uname -m)" in
@@ -49,7 +60,6 @@ if [ ! -x "$uv" ]; then
     curl -fsSL "https://github.com/astral-sh/uv/releases/latest/download/uv-$target.tar.gz" |
         tar xz -C "$dest/uv" --strip-components 1
 fi
-py="$dest/venv/bin/python"
 if [ ! -x "$py" ]; then
     step "Installing Python 3.12"
     "$uv" venv --quiet --python 3.12 "$dest/venv"
@@ -79,8 +89,7 @@ step "Installing MatAnyone 2's dependencies"
 "$uv" pip install --quiet --python "$py" opencv-python tqdm typer Pillow requests "huggingface_hub==0.36.2" \
     hydra-core omegaconf "imageio[ffmpeg]" einops safetensors
 
-src="$dest/MatAnyone2"
-if [ "$(cat "$src/.cameo-commit" 2>/dev/null)" != "$commit" ]; then
+if [ "$fetch_source" = 1 ]; then
     step "Downloading MatAnyone 2"
     rm -rf "$src" && mkdir -p "$src"
     curl -fsSL "https://github.com/pq-yang/MatAnyone2/archive/$commit.tar.gz" | tar xz -C "$src" --strip-components 1

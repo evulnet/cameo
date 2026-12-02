@@ -15,6 +15,7 @@ use crate::playlist::{self, VIDEO_EXTENSIONS, is_video};
 use crate::settings::{self, Settings, find_resource};
 use crate::{Accel, MatteKind, buffered, install, ma2, update, ytdlp};
 
+mod getting_ready;
 mod guide;
 
 pub fn run() -> anyhow::Result<()> {
@@ -68,6 +69,8 @@ struct Launcher {
     gpu_runtime_missing: Option<bool>,
     /// Setups to run after the one running (from the guide).
     setup_queue: std::collections::VecDeque<SetupKind>,
+    /// The setups done of those queued together, until they're all done.
+    setup_done: Vec<SetupKind>,
     /// The setup guide, while it's open.
     guide: Option<guide::Guide>,
     /// What's playing (from whichever player), as of when it was last looked at.
@@ -262,6 +265,10 @@ struct Setup {
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
     started: Instant,
+    /// How much it has downloaded.
+    measure: getting_ready::Measure,
+    /// Stopped with Cancel.
+    cancelled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,11 +290,6 @@ impl SetupKind {
             Self::GpuRuntime => "Getting the NVIDIA libraries",
             Self::WarmUp => "Getting TensorRT ready for this graphics card",
         }
-    }
-
-    /// For RVM, rather than MatAnyone 2.
-    fn for_rvm(self) -> bool {
-        matches!(self, Self::GpuRuntime | Self::WarmUp)
     }
 
     fn log(self) -> PathBuf {
@@ -332,6 +334,7 @@ impl Launcher {
             gpu_runtime_missing: None,
             // Built ahead once (for this version), not when a video first plays.
             setup_queue: crate::warm_up_wanted().then_some(SetupKind::WarmUp).into_iter().collect(),
+            setup_done: Vec::new(),
             now_playing: None,
             now_playing_at: Instant::now(),
             guide: first.then(|| guide::Guide::new(MatteKind::Rvm)),
@@ -586,12 +589,20 @@ impl Launcher {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             // Down to what's under it when there's room (with the options folded away).
             let height = fill_to.map_or(220.0, |bottom| (bottom - ui.cursor().top()).max(140.0));
-            ui.set_min_height(if fill_to.is_some() { height } else { 140.0 });
+            let min_height = if fill_to.is_some() { height } else { 140.0 };
+            ui.set_min_height(min_height);
             ui.set_width(ui.available_width());
             if list.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.weak("Drop videos or folders here");
-                });
+                // Only that high: centred and justified, it would take all the room there is,
+                // pushing the options out of sight.
+                let size = egui::vec2(ui.available_width(), min_height);
+                ui.allocate_ui_with_layout(
+                    size,
+                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        ui.weak("Drop videos or folders here");
+                    },
+                );
                 return;
             }
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
@@ -864,7 +875,14 @@ impl Launcher {
             });
         }
         self.message = None;
-        self.setup = Some(Setup { kind, child, lines, started: Instant::now() });
+        self.setup = Some(Setup {
+            kind,
+            child,
+            lines,
+            started: Instant::now(),
+            measure: getting_ready::measure(kind),
+            cancelled: false,
+        });
     }
 
     /// Asks where to save `video` with its background removed, and starts on it.
@@ -1194,41 +1212,62 @@ impl Launcher {
         let kind = setup.kind;
         let _ = std::fs::write(kind.log(), &lines);
         let ok = status.is_some_and(|s| s.success());
-        self.message = Some(if ok {
-            let done = match kind {
-                SetupKind::Ma2Tensorrt => {
-                    "TensorRT is added: for each new video size, it builds what it needs in the background for a few minutes, then plays fastest."
-                }
-                SetupKind::Matanyone2 => "MatAnyone 2 is set up.",
-                SetupKind::GpuRuntime => "The NVIDIA libraries are in place: Automatic now uses TensorRT (or CUDA).",
-                SetupKind::WarmUp => "TensorRT is ready: 1080p and 720p videos start straight away.",
-            };
-            (done.into(), false)
-        } else {
-            (format!("{} failed; see {}", kind.doing(), kind.log().display()), true)
-        });
+        let cancelled = setup.cancelled;
+        let done = |kind: SetupKind| match kind {
+            SetupKind::Ma2Tensorrt => {
+                "TensorRT is added: for each new video size, it builds what it needs in the background for a few minutes, then plays fastest."
+            }
+            SetupKind::Matanyone2 => "MatAnyone 2 is set up.",
+            SetupKind::GpuRuntime => "The NVIDIA libraries are in place: Automatic now uses TensorRT (or CUDA).",
+            SetupKind::WarmUp => "TensorRT is ready: 1080p and 720p videos start straight away.",
+        };
+        let not_started = || {
+            let rest: Vec<_> = self.setup_queue.iter().map(|k| k.title()).collect();
+            if rest.is_empty() { String::new() } else { format!(" Not started: {}.", rest.join(", ")) }
+        };
+        if cancelled {
+            self.message =
+                Some((format!("Stopped. Starting it again carries on from where it got to.{}", not_started()), false));
+        } else if !ok {
+            let failed = format!("{} failed; see {}.", kind.doing(), kind.log().display());
+            self.message = Some((format!("{failed}{}", not_started()), true));
+        }
         self.setup = None;
         // Look again at what it has.
         self.speedups = None;
         self.gpu_runtime_missing = None;
-        if ok {
+        if ok && !cancelled {
+            self.setup_done.push(kind);
             if kind == SetupKind::GpuRuntime && crate::warm_up_wanted() {
                 self.setup_queue.push_front(SetupKind::WarmUp);
             }
             self.start_queued_setup();
+            if !self.getting_ready() {
+                let titles: Vec<_> = self.setup_done.iter().map(|k| k.title()).collect();
+                let text = match titles.as_slice() {
+                    [_] => done(kind).to_string(),
+                    [rest @ .., last] => format!("Everything is ready: {} and {last}.", rest.join(", ")),
+                    [] => String::new(),
+                };
+                self.message = Some((text, false));
+                self.setup_done.clear();
+            }
         } else {
             self.setup_queue.clear();
+            self.setup_done.clear();
         }
     }
 
     /// Setting up MatAnyone 2, or that it's ready.
     fn ma2_setup_ui(&mut self, ui: &mut egui::Ui) {
-        if self.setup.as_ref().is_some_and(|s| !s.kind.for_rvm()) {
-            self.setup_progress_ui(ui);
+        if self.getting(&[SetupKind::Matanyone2, SetupKind::Ma2Tensorrt]) {
+            ui.label(
+                egui::RichText::new("Setting up MatAnyone 2: see Getting ready, above the videos.").weak().small(),
+            );
             return;
         }
         // Not while another setup runs.
-        let idle = self.setup.is_none();
+        let idle = !self.getting_ready();
         let s = &self.settings;
         if let Some(env) = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()) {
             let ours = s.ma2_python.is_none();
@@ -1282,25 +1321,14 @@ impl Launcher {
         }
     }
 
-    /// How the running setup is getting on, with a button to stop it.
-    fn setup_progress_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(setup) = &mut self.setup else { return };
-        ui.horizontal(|ui| {
-            ui.spinner();
-            let secs = setup.started.elapsed().as_secs();
-            ui.label(format!("{}… {}:{:02}", setup.kind.doing(), secs / 60, secs % 60));
-            if ui.button("Cancel").clicked() {
-                kill_tree(&mut setup.child);
-            }
-        });
-        let last = setup.lines.lock().unwrap().last().cloned().unwrap_or_default();
-        ui.add(egui::Label::new(egui::RichText::new(last).weak().small()).truncate());
-    }
-
     /// Getting the NVIDIA libraries RVM's CUDA and TensorRT need, if they're missing.
     fn gpu_runtime_ui(&mut self, ui: &mut egui::Ui) {
-        if self.setup.as_ref().is_some_and(|s| s.kind.for_rvm()) {
-            self.setup_progress_ui(ui);
+        if self.getting(&[SetupKind::GpuRuntime, SetupKind::WarmUp]) {
+            ui.label(
+                egui::RichText::new("Getting RVM ready for NVIDIA: see Getting ready, above the videos.")
+                    .weak()
+                    .small(),
+            );
             return;
         }
         if !*self.gpu_runtime_missing.get_or_insert_with(crate::gpu_runtime_missing)
@@ -1309,8 +1337,9 @@ impl Launcher {
             return;
         }
         ui.horizontal(|ui| {
-            let button =
-                ui.add_enabled(self.setup.is_none(), egui::Button::new("Get NVIDIA libraries")).on_hover_text(format!(
+            let button = ui
+                .add_enabled(!self.getting_ready(), egui::Button::new("Get NVIDIA libraries"))
+                .on_hover_text(format!(
                     "Downloads NVIDIA's CUDA, cuDNN and TensorRT libraries (about 2.8 GB) from pypi.org and \
                      pypi.nvidia.com into {}, so RVM runs on CUDA or TensorRT: several times faster than DirectML \
                      with the models made for 1080p and 720p. NVIDIA's licenses apply to them.",
@@ -2138,6 +2167,7 @@ impl eframe::App for Launcher {
             let bottom = ui.max_rect().bottom();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.update_ui(ui);
+                self.getting_ready_ui(ui);
                 ui.heading("Videos");
                 // With the options folded away, the list takes the room they leave (what's
                 // under it measured last frame; the frame's margins too).
@@ -2173,7 +2203,7 @@ impl eframe::App for Launcher {
                     if self.settings.matte == MatteKind::Matanyone2 {
                         let s = &self.settings;
                         let missing = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_none();
-                        if missing || self.setup.is_some() {
+                        if missing || self.getting_ready() {
                             ui.add_space(4.0);
                             self.ma2_setup_ui(ui);
                         }

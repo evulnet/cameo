@@ -528,9 +528,12 @@ fn warm_up(args: &MatteArgs) -> anyhow::Result<()> {
     let dir = matte.model.parent().context("no models folder")?;
     let models = specialized_models(dir);
     anyhow::ensure!(!models.is_empty(), "no models made for one size in {}", dir.display());
-    for model in models {
+    let count = models.len();
+    for (i, model) in models.into_iter().enumerate() {
         let name = model.file_name().unwrap_or_default().to_string_lossy().to_string();
-        println!("getting {name} ready");
+        // "==> [1/2] ...": the launcher shows how far along it is.
+        let size = name.strip_prefix("rvm_mobilenetv3_").and_then(|n| n.split('_').next()).unwrap_or(&name);
+        println!("==> [{}/{count}] Getting the model for {size} ready", i + 1);
         let started = Instant::now();
         match rvm(&Matte { kind: MatteKind::Rvm, model: model.clone(), ..matte.clone() }) {
             Ok(m) => println!("{}: {} ({:.0} s)", name, m.describe(), started.elapsed().as_secs_f64()),
