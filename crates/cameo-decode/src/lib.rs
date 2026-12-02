@@ -252,6 +252,8 @@ pub struct FfmpegSource {
     /// With `loop_ahead`, ffmpeg already started from the first frame, near the end.
     /// Also NVDEC started ahead, once the overlay's ring is there. (Where it starts, and it.)
     standby: Option<(u64, Decoding)>,
+    /// Gave the end (its reader is gone), so gives it again until a seek.
+    ended: bool,
 }
 
 /// Whether a video has its own alpha channel, and the decoder that keeps it.
@@ -344,6 +346,7 @@ impl FfmpegSource {
             on_nvdec,
             switched: false,
             standby: None,
+            ended: false,
         })
     }
 
@@ -374,6 +377,7 @@ impl FfmpegSource {
             }
         };
         self.started = false;
+        self.ended = false;
         self.on_nvdec = nvdec;
         std::mem::swap(&mut self.child, &mut child);
         let _ = child.kill();
@@ -443,6 +447,10 @@ impl FrameSource for FfmpegSource {
     }
 
     fn next_frame(&mut self) -> Result<Option<Frame>> {
+        // Asked again after the end, as the player does when it skips a late last frame.
+        if self.ended {
+            return Ok(None);
+        }
         let pts = self.loop_offset + self.info.pts(self.frame_index);
         if !self.switched && self.nvdec_now_ready() {
             // Started a little ahead, so it's going by the time it takes over.
@@ -518,6 +526,7 @@ impl FrameSource for FfmpegSource {
                 if !status.success() {
                     return Err(Error::Decode(self.stderr.explain(format!("ffmpeg exited with {status}"))));
                 }
+                self.ended = true;
                 Ok(None)
             }
         }
@@ -1610,6 +1619,8 @@ mod tests {
                 n += 1;
             }
             assert_eq!(n, 20);
+            // Asked again, as the player does after skipping a late last frame.
+            assert!(src.next_frame().unwrap().is_none());
             assert!(src.standby.is_some(), "nothing started ahead");
             src.seek(0).unwrap();
             assert!(src.standby.is_none());
