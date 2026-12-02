@@ -394,6 +394,7 @@ dependencies = [
  "rfd",
  "serde",
  "toml",
+ "windows",
  "winreg",
  "winresource",
 ]

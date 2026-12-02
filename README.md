@@ -17,6 +17,10 @@ renders the result with `wgpu`. Ways to use it:
   With MatAnyone 2 each video shows how much of it is matted ahead. The options stay folded
   away under **Options** (with a line saying what they're set to) until you open them;
   what you change, there or while playing (the volume, the size), is remembered.
+  The first time it opens, a short setup guide shows what this PC has (graphics card, its
+  memory), explains RVM and MatAnyone 2 (speed, matting ahead, downloads, license), says
+  whether MatAnyone 2 will run well here, and gets what the choice needs (MatAnyone 2, the
+  NVIDIA libraries, TensorRT). **Setup guide…** in About runs it again.
 - **Save transparent** (`cameo render`, or **Save transparent…** in a video's menu in the launcher): matte
   the whole video and save it with its background removed, as a video with an alpha
   channel and the original sound: WebM (VP9, small; browsers, OBS) or MOV (ProRes 4444,

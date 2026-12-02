@@ -15,6 +15,8 @@ use crate::playlist::{self, VIDEO_EXTENSIONS, is_video};
 use crate::settings::{self, Settings, find_resource};
 use crate::{Accel, MatteKind, buffered, install, ma2, update, ytdlp};
 
+mod guide;
+
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -64,6 +66,10 @@ struct Launcher {
     speedups: Option<(PathBuf, ma2::Speedups)>,
     /// Whether to offer the NVIDIA libraries (looked at once, and after getting them).
     gpu_runtime_missing: Option<bool>,
+    /// Setups to run after the one running (from the guide).
+    setup_queue: std::collections::VecDeque<SetupKind>,
+    /// The setup guide, while it's open.
+    guide: Option<guide::Guide>,
     /// How tall what's under the playlist was, last frame.
     below_list: f32,
     about: About,
@@ -288,6 +294,8 @@ const STANDS: &[(&str, &str)] = &[
 
 impl Launcher {
     fn new(ctx: egui::Context) -> Self {
+        // The first start: the guide helps choose.
+        let first = !settings::path().exists();
         let settings = Settings::load();
         let settings_check_updates = settings.check_updates;
         let cache_usage = buffered::housekeeping::usage(&cache_root(&settings));
@@ -307,6 +315,8 @@ impl Launcher {
             status: MatteStatus::new(ctx),
             speedups: None,
             gpu_runtime_missing: None,
+            setup_queue: Default::default(),
+            guide: first.then(|| guide::Guide::new(MatteKind::Rvm)),
             below_list: 60.0,
             about: About::default(),
             // The Store keeps its version up to date.
@@ -1155,7 +1165,8 @@ impl Launcher {
         let lines = setup.lines.lock().unwrap().join("\n");
         let kind = setup.kind;
         let _ = std::fs::write(kind.log(), &lines);
-        self.message = Some(if status.is_some_and(|s| s.success()) {
+        let ok = status.is_some_and(|s| s.success());
+        self.message = Some(if ok {
             let done = match kind {
                 SetupKind::Ma2Tensorrt => {
                     "TensorRT is added: for each new video size, it builds what it needs in the background for a few minutes, then plays fastest."
@@ -1173,6 +1184,11 @@ impl Launcher {
         // Look again at what it has.
         self.speedups = None;
         self.gpu_runtime_missing = None;
+        if ok {
+            self.start_queued_setup();
+        } else {
+            self.setup_queue.clear();
+        }
     }
 
     /// Setting up MatAnyone 2, or that it's ready.
@@ -1225,6 +1241,15 @@ impl Launcher {
                 self.start_setup(SetupKind::Matanyone2);
             }
         });
+    }
+
+    /// The next of the setups waiting, unless one's running.
+    fn start_queued_setup(&mut self) {
+        if self.setup.is_none()
+            && let Some(kind) = self.setup_queue.pop_front()
+        {
+            self.start_setup(kind);
+        }
     }
 
     /// How the running setup is getting on, with a button to stop it.
@@ -1390,20 +1415,12 @@ impl Launcher {
             ui.end_row();
 
             ui.label("Accelerator");
-            let accels: &[(Accel, &str)] = &[
-                (Accel::Auto, "Automatic"),
-                (Accel::Cuda, "CUDA"),
-                (Accel::Tensorrt, "TensorRT"),
-                (Accel::Directml, "DirectML"),
-                (Accel::Coreml, "Core ML"),
-                (Accel::Cpu, "CPU"),
-            ];
-            let text = accels.iter().find(|(a, _)| *a == s.accel).map_or("", |(_, t)| t);
+            let text = accel_name(s.accel);
             egui::ComboBox::from_id_salt("accel")
                 .selected_text(text)
                 .show_ui(ui, |ui| {
-                    for (a, t) in accels {
-                        ui.selectable_value(&mut s.accel, *a, *t);
+                    for a in ACCELS {
+                        ui.selectable_value(&mut s.accel, a, accel_name(a));
                     }
                 })
                 .response
@@ -1558,6 +1575,7 @@ impl Launcher {
         if !open {
             return;
         }
+        let mut start_guide = false;
         let ours = ma2::own_dir().filter(|_| self.settings.ma2_python.is_none());
         if let Some(dir) = ours.clone()
             && !self.about.sizing
@@ -1581,6 +1599,9 @@ impl Launcher {
                 ui.label("Plays videos as an overlay on your desktop, with the background taken out.");
                 ui.hyperlink_to("github.com/evulnet/cameo", "https://github.com/evulnet/cameo");
                 ui.label(egui::RichText::new("Free software, under the GNU GPL 3.0 or later.").small());
+                if ui.button("Setup guide…").on_hover_text("Choose the matting and get what it needs, again").clicked() {
+                    start_guide = true;
+                }
                 // The Store keeps its version up to date.
                 if !cfg!(feature = "store") {
                 ui.horizontal(|ui| {
@@ -1703,7 +1724,10 @@ impl Launcher {
                     .weak(),
                 );
             });
-        self.about.open = open;
+        self.about.open = open && !start_guide;
+        if start_guide {
+            self.guide = Some(guide::Guide::new(self.settings.matte));
+        }
         if !open {
             // Worked out again next time.
             self.about.sizing = false;
@@ -2009,6 +2033,15 @@ impl eframe::App for Launcher {
             }
             self.about.gpus = gpus;
         }
+        if self.guide.as_ref().is_some_and(|g| g.needs_hardware()) {
+            let adapters: Vec<_> = frame
+                .wgpu_render_state()
+                .map(|r| r.available_adapters.iter().map(|a| a.get_info()).collect())
+                .unwrap_or_default();
+            if let Some(g) = &mut self.guide {
+                g.set_hardware(guide::Hardware::detect(&adapters));
+            }
+        }
         self.poll_child();
         self.poll_setup();
         self.poll_render();
@@ -2089,6 +2122,7 @@ impl eframe::App for Launcher {
         });
 
         self.about_ui(ui.ctx());
+        self.guide_ui(ui.ctx());
         self.save();
         if self.child.is_some() || self.setup.is_some() || self.render.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -2116,6 +2150,20 @@ impl eframe::App for Launcher {
                 remove_output(output);
             }
         }
+    }
+}
+
+const ACCELS: [Accel; 6] = [Accel::Auto, Accel::Cuda, Accel::Tensorrt, Accel::Directml, Accel::Coreml, Accel::Cpu];
+
+/// What the launcher calls an accelerator.
+fn accel_name(accel: Accel) -> &'static str {
+    match accel {
+        Accel::Auto => "Automatic",
+        Accel::Cuda => "CUDA",
+        Accel::Tensorrt => "TensorRT",
+        Accel::Directml => "DirectML",
+        Accel::Coreml => "Core ML",
+        Accel::Cpu => "CPU",
     }
 }
 
