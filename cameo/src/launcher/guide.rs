@@ -464,7 +464,10 @@ fn matting(ui: &mut egui::Ui, guide: &mut Guide, fit: Fit, fit_text: &str, ma2_r
 fn speed(ui: &mut egui::Ui, guide: &mut Guide, offers: &Offers) {
     heading(ui, "Faster matting");
     if offers.gpu_runtime {
-        ui.checkbox(&mut guide.gpu_runtime, egui::RichText::new("Get the NVIDIA libraries (about 2.8 GB)").strong());
+        ui.checkbox(
+            &mut guide.gpu_runtime,
+            egui::RichText::new("Get the NVIDIA libraries for RVM (about 2.8 GB)").strong(),
+        );
         ui.indent("gpu-runtime", |ui| {
             para(
                 ui,
@@ -486,6 +489,14 @@ fn speed(ui: &mut egui::Ui, guide: &mut Guide, offers: &Offers) {
                 ui,
                 "A little faster than without it, and it starts matting sooner. For each new video size it first \
                  spends a few minutes in the background getting ready.",
+            );
+            note(
+                ui,
+                if offers.gpu_runtime {
+                    "Separate from the NVIDIA libraries above, which are for RVM: MatAnyone 2 gets its own copy."
+                } else {
+                    "MatAnyone 2 gets its own copy; it doesn't need anything else."
+                },
             );
         });
         ui.add_space(8.0);
@@ -517,7 +528,7 @@ fn done(ui: &mut egui::Ui, guide: &mut Guide, offers: &Offers, ma2_ready: bool) 
     }
     let mut downloads = Vec::new();
     if offers.gpu_runtime && guide.gpu_runtime {
-        downloads.push("the NVIDIA libraries (2.8 GB)");
+        downloads.push("the NVIDIA libraries for RVM (2.8 GB)");
     }
     if guide.matte == MatteKind::Matanyone2 && !ma2_ready && guide.setup_ma2 {
         downloads.push(if offers.ma2_tensorrt && guide.ma2_tensorrt {
