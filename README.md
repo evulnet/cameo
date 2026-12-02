@@ -160,7 +160,8 @@ it plays.
 
 ### Loop part of a video
 
-Press **B** where the part you want starts and again where it ends (half a second at least):
+Press **B** where the part you want starts and again where it ends (half a second at least;
+if the video ends first, the loop ends there):
 from then on only that part plays, round and round, so a few seconds of someone waving
 becomes a companion that idles on your desktop. The seek bar shows the loop in green, with
 handles at its ends to drag. Its end moves (by up to half a second) to the frame that looks

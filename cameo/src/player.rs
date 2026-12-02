@@ -356,6 +356,14 @@ pub fn run(
         }
 
         let Some(mut frame) = provider.next()? else {
+            // A loop's start marked, and the video ended: that's its end.
+            if player.mark.is_some_and(|m| player.pos > m) && player.span.is_none() {
+                player.mark_loop(provider.as_mut(), session);
+                if let Some((a, _)) = player.span {
+                    player.wrap(a, provider.as_mut(), session)?;
+                    continue;
+                }
+            }
             // The video ends before the loop does.
             if let Some((a, _)) = player.span.filter(|_| player.pos > 0) {
                 player.span = player.span.map(|(a, _)| (a, player.pos.max(a + 1)));
@@ -869,6 +877,18 @@ mod tests {
         // Already there: left as it is.
         assert_eq!(snap_end(&clip, 10.0, Some(30), 2, 12).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start marked, then the end of the video: the loop runs to there.
+    #[test]
+    fn the_end_of_the_video_ends_a_marked_loop() {
+        let mut c = Counter { next: 0, len: 100, seeks: vec![] };
+        let mut s = session(0, 1);
+        let mut p = player(61);
+        p.apply(Control::MarkLoop, &mut c, &mut s).unwrap();
+        p.pos = 100; // the last frame shown
+        p.mark_loop(&mut c, &mut s);
+        assert_eq!(p.span, Some((60, 100)));
     }
 
     #[test]
