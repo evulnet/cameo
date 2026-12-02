@@ -13,13 +13,13 @@
 # below with its checksum; cached in %TEMP%\cameo-ffmpeg).
 #
 # -Name, -Publisher and -PublisherDisplayName are the app's identity from Partner Center
-# (Product management > Product identity).
+# (Product management > Product identity); the defaults are Cameo Player's.
 
 param(
     [string]$Bin = "target\release",
-    [string]$Name = "Cameo",
-    [string]$Publisher = "CN=Cameo test",
-    [string]$PublisherDisplayName = "Cameo",
+    [string]$Name = "Palmatum.CameoPlayer",
+    [string]$Publisher = "CN=A5B09595-F75D-429E-82CD-5B6F79A0FA7D",
+    [string]$PublisherDisplayName = "Palmatum",
     [string]$Version = "",
     [string]$Out = "cameo-windows-x64-store.msix",
     [string]$FfmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip",
