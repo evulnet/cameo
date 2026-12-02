@@ -9,7 +9,7 @@
 //!   and return `rgba_out` u8 [1,H,W,4], so no per-pixel work happens on the CPU.
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -52,11 +52,14 @@ pub struct RvmOptions {
     /// Use RVM's predicted foreground colours, not the source pixels.
     /// Removes background colour spill around hair and edges. RGBA models always do this.
     pub use_foreground: bool,
+    /// Where TensorRT and CoreML keep what they build for a model (`trt-cache`,
+    /// `coreml-cache`). `None`: next to the model, which must then be writable.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for RvmOptions {
     fn default() -> Self {
-        Self { accelerator: Accelerator::Auto, downsample_ratio: None, use_foreground: true }
+        Self { accelerator: Accelerator::Auto, downsample_ratio: None, use_foreground: true, cache_dir: None }
     }
 }
 
@@ -134,7 +137,8 @@ impl Rvm {
         }
         let fail = |e: String| Error::Matte(format!("failed to load {}: {e}", model.display()));
         let env = environment().map_err(|e| fail(e.to_string()))?;
-        let session = open_session(&env, opts.accelerator, model).map_err(|e| fail(e.to_string()))?;
+        let session =
+            open_session(&env, opts.accelerator, model, opts.cache_dir.as_deref()).map_err(|e| fail(e.to_string()))?;
 
         let input_shape = |name: &str| -> Option<Vec<i64>> {
             let input = session.inputs().iter().find(|i| i.name() == name)?;
@@ -306,12 +310,12 @@ fn environment() -> ort::Result<Environment> {
 
 /// A session on the requested accelerator. Automatic tries each kind in turn, fastest first,
 /// rather than registering them all at once: ONNX Runtime won't mix DirectML with CUDA.
-fn open_session(env: &Environment, acc: Accelerator, model: &Path) -> ort::Result<Session> {
+fn open_session(env: &Environment, acc: Accelerator, model: &Path, cache: Option<&Path>) -> ort::Result<Session> {
     let open = |eps: Vec<ExecutionProviderDispatch>| {
         Session::builder(env)?.with_execution_providers(eps)?.commit_from_file(model)
     };
     if acc != Accelerator::Auto {
-        return open(providers(acc, model)).map_err(|e| {
+        return open(providers(acc, model, cache)).map_err(|e| {
             if acc == Accelerator::TensorRt && e.to_string().contains("has no shape specified") {
                 ort::Error::new(format!(
                     "TensorRT needs a model made for one resolution (scripts/prepare_model.py --width W --height H \
@@ -342,7 +346,7 @@ fn open_session(env: &Environment, acc: Accelerator, model: &Path) -> ort::Resul
         tries.push(Accelerator::CoreMl);
     }
     for a in tries {
-        match open(providers(a, model)) {
+        match open(providers(a, model, cache)) {
             Ok(session) => {
                 log::info!("matting with {a:?}");
                 return Ok(session);
@@ -366,7 +370,7 @@ fn fixed_shape(env: &Environment, model: &Path) -> bool {
 
 /// The execution providers for `acc` (not `Auto`), which fail rather than fall back to the CPU.
 #[allow(unused_variables)]
-fn providers(acc: Accelerator, model: &Path) -> Vec<ExecutionProviderDispatch> {
+fn providers(acc: Accelerator, model: &Path, cache: Option<&Path>) -> Vec<ExecutionProviderDispatch> {
     #[allow(unused_imports)]
     use ort::ep::*;
     #[allow(unused_mut)]
@@ -376,10 +380,10 @@ fn providers(acc: Accelerator, model: &Path) -> Vec<ExecutionProviderDispatch> {
     #[allow(unused)]
     let want = |a: Accelerator| acc == a;
     #[allow(unused)]
-    let cache_dir = |name: &str| model.parent().unwrap_or(Path::new(".")).join(name);
+    let cache_dir = |name: &str| cache.or(model.parent()).unwrap_or(Path::new(".")).join(name);
     #[cfg(feature = "tensorrt")]
     if want(Accelerator::TensorRt) {
-        // Building a TensorRT engine takes a while; cache it next to the model.
+        // Building a TensorRT engine takes a while; cache it.
         list.push(strict(
             TensorRT::default()
                 .with_fp16(true)

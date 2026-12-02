@@ -7,6 +7,25 @@
 #[cfg(windows)]
 pub use imp::{install, is_installed, uninstall};
 
+/// Whether cameo runs from an MSIX package (the Microsoft Store's): its manifest adds the
+/// right-click entries and Start menu tile, and its folder can't be written to.
+#[cfg(windows)]
+pub fn packaged() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(length: *mut u32, name: *mut u16) -> i32;
+    }
+    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+    let mut length = 0u32;
+    // SAFETY: asks only for the length (no buffer); ERROR_INSUFFICIENT_BUFFER if packaged.
+    unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+}
+
+#[cfg(not(windows))]
+pub fn packaged() -> bool {
+    false
+}
+
 #[cfg(not(windows))]
 pub fn install() -> anyhow::Result<()> {
     anyhow::bail!("`cameo install` adds Windows right-click menu entries; there's nothing to install here")
@@ -69,6 +88,9 @@ mod imp {
     }
 
     pub fn install() -> anyhow::Result<()> {
+        if super::packaged() {
+            anyhow::bail!("Cameo from the Microsoft Store has these already: they come with its package");
+        }
         let exe = launcher_exe()?;
         let classes = RegKey::predef(HKEY_CURRENT_USER).create_subkey(CLASSES)?.0;
         for (key, label, arg) in targets() {

@@ -488,10 +488,12 @@ impl Launcher {
             {
                 self.add([dir]);
             }
-            if ui
-                .add_enabled(self.download.is_none(), egui::Button::new("Add link…"))
-                .on_hover_text("Download a video from YouTube or another website, to play")
-                .clicked()
+            // Not in the Microsoft Store build (see the `store` feature).
+            if !cfg!(feature = "store")
+                && ui
+                    .add_enabled(self.download.is_none(), egui::Button::new("Add link…"))
+                    .on_hover_text("Download a video from YouTube or another website, to play")
+                    .clicked()
             {
                 self.web = if self.web.is_some() { None } else { Some(String::new()) };
                 self.web_focus = true;
@@ -752,10 +754,12 @@ impl Launcher {
             path_field(ui, &mut s.snapshot_dir, &default, true);
             ui.end_row();
 
-            ui.label("Downloads").on_hover_text("Where videos from websites go (Add link)");
-            let default = ytdlp::default_dir().display().to_string();
-            path_field(ui, &mut s.download_dir, &default, true);
-            ui.end_row();
+            if !cfg!(feature = "store") {
+                ui.label("Downloads").on_hover_text("Where videos from websites go (Add link)");
+                let default = ytdlp::default_dir().display().to_string();
+                path_field(ui, &mut s.download_dir, &default, true);
+                ui.end_row();
+            }
 
         });
     }
@@ -1655,7 +1659,8 @@ impl Launcher {
                 if ui.button("About").on_hover_text("Version, licenses, bug reports, and freeing up space").clicked() {
                     self.about.open = !self.about.open;
                 }
-                if !cfg!(windows) {
+                // A package (the Store's) adds these itself.
+                if !cfg!(windows) || install::packaged() {
                     return;
                 }
                     let (label, tip) = if self.installed {

@@ -14,6 +14,9 @@ cuda = ["cameo-matte/cuda"]
 tensorrt = ["cameo-matte/tensorrt"]
 coreml = ["cameo-matte/coreml"]
 directml = ["cameo-matte/directml"]
+# The Microsoft Store build: without downloading videos from websites (Add link,
+# `cameo download`), which the Store's policies don't allow.
+store = []
 
 [dependencies]
 cameo-core.workspace = true

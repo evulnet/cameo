@@ -553,7 +553,8 @@ fn kill_tree(pid: u32) {
 }
 
 /// `cameo download`: downloads `urls` (getting yt-dlp first if need be) and says where
-/// they went.
+/// they went. Not in the Microsoft Store build.
+#[cfg(not(feature = "store"))]
 pub fn download_command(urls: &[String], dir: Option<PathBuf>) -> anyhow::Result<()> {
     if !missing().is_empty() {
         if !can_fetch() {

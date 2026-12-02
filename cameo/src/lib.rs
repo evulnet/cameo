@@ -81,6 +81,7 @@ enum Command {
     /// it gets the first time if it isn't installed (with Deno, which YouTube needs). Saves
     /// at most 1080p, and prints where each video went. Only download what you have the
     /// right to.
+    #[cfg(not(feature = "store"))]
     Download {
         /// Web addresses of the videos.
         #[arg(required = true)]
@@ -466,6 +467,17 @@ fn build_matter(args: &Matte) -> anyhow::Result<Box<dyn Matter>> {
 }
 
 #[cfg(feature = "onnx")]
+/// Where RVM's accelerators keep what they build: next to the model if they did before
+/// (so older installs don't build it all again), else in the data folder, as a Store
+/// install's own folder can't be written to.
+fn rvm_cache_dir(model: &Path) -> Option<PathBuf> {
+    let beside = model.parent()?;
+    if ["trt-cache", "coreml-cache"].iter().any(|d| beside.join(d).is_dir()) {
+        return Some(beside.to_path_buf());
+    }
+    Some(settings::data_dir().join("model-cache"))
+}
+
 fn rvm(args: &Matte) -> anyhow::Result<Box<dyn Matter>> {
     use cameo_matte::{Accelerator, Rvm, RvmOptions};
     let accelerator = match args.accel {
@@ -476,7 +488,12 @@ fn rvm(args: &Matte) -> anyhow::Result<Box<dyn Matter>> {
         Accel::Coreml => Accelerator::CoreMl,
         Accel::Directml => Accelerator::DirectMl,
     };
-    let opts = RvmOptions { accelerator, downsample_ratio: args.ratio, ..Default::default() };
+    let opts = RvmOptions {
+        accelerator,
+        downsample_ratio: args.ratio,
+        cache_dir: rvm_cache_dir(&args.model),
+        ..Default::default()
+    };
     match Rvm::load(&args.model, opts.clone()) {
         Ok(rvm) => Ok(Box::new(rvm)),
         // For MatAnyone 2, RVM only finds the subject in one frame per run, so any
@@ -649,6 +666,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Bench(args) => bench(args),
         Command::Render(args) => render(args),
         Command::Prepare(args) => prepare(args),
+        #[cfg(not(feature = "store"))]
         Command::Download { urls, output } => ytdlp::download_command(&urls, output),
     }
 }
@@ -688,11 +706,15 @@ fn show_error(message: &str) {
 
 /// Puts the NVIDIA DLLs from scripts/fetch-gpu-runtime.ps1 on PATH, so the CUDA and
 /// TensorRT providers can load them. Looks in `$CAMEO_GPU_RUNTIME`, then `gpu-runtime`
-/// next to the executable, then in the current directory.
+/// in the current directory or next to the executable, then in the data folder.
 #[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
 fn add_gpu_runtime_to_path() {
-    let candidates =
-        [std::env::var_os("CAMEO_GPU_RUNTIME").map(PathBuf::from), Some(find_resource(Path::new("gpu-runtime")))];
+    let candidates = [
+        std::env::var_os("CAMEO_GPU_RUNTIME").map(PathBuf::from),
+        Some(find_resource(Path::new("gpu-runtime"))),
+        // Where scripts/fetch-gpu-runtime.ps1 puts it for a Store install.
+        Some(settings::data_dir().join("gpu-runtime")),
+    ];
     let Some(dir) = candidates.into_iter().flatten().find(|d| d.join("cudart64_13.dll").exists()) else {
         log::debug!("no gpu-runtime folder found; relying on PATH for the NVIDIA DLLs");
         return;

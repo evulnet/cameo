@@ -43,6 +43,12 @@ The packages include the RVM model (GPL-3.0, see `models/LICENSE-RVM.txt`). On W
 matting runs on any GPU through DirectML; for NVIDIA's faster CUDA/TensorRT, run
 `scripts\fetch-gpu-runtime.ps1` in the Cameo folder.
 
+A Microsoft Store version is on the way. It's the same Cameo, signed, installed and
+updated by the Store, with **Play with Cameo** on videos from the start (not on folders), but
+it can't download from websites (**Add link…**, `cameo download`): the Store doesn't allow
+that. For those, use a package from the releases page. See [Microsoft Store
+build](#microsoft-store-build).
+
 ## Quick start (from source)
 
 You need [Rust](https://rustup.rs) and `ffmpeg`/`ffprobe` on your `PATH`.
@@ -84,6 +90,7 @@ advanced settings, or with `-o`), and added to the playlist. This uses
 aren't part of Cameo: the first time, Cameo offers to get them from their GitHub releases
 (about 75 MB, checked against the releases' checksums) into a folder of its own, and updates
 them at most once a day, before a download. Only download videos you have the right to.
+(Not in the Microsoft Store version.)
 
 The subject starts out standing on the taskbar, over the Start button (on Windows; elsewhere,
 at the bottom middle of the screen). `--stand` picks another spot along the bottom: `left` or
@@ -151,10 +158,15 @@ An accelerator you name explicitly is required: if it can't load, Cameo exits wi
 
 | Feature | Hardware | Notes |
 |---|---|---|
-| `tensorrt` | NVIDIA (Windows, Linux) | Fastest on NVIDIA. Builds an engine on the first run with each model, then caches it in `models/trt-cache` |
+| `tensorrt` | NVIDIA (Windows, Linux) | Fastest on NVIDIA. Builds an engine on the first run with each model, then caches it (see below) |
 | `cuda` | NVIDIA (Windows, Linux) | |
 | `directml` | Any DirectX 12 GPU (Windows) | No extra downloads; close to TensorRT on an RTX 5070 Ti |
-| `coreml` | Apple Silicon (macOS) | Compiled model cached in `models/coreml-cache` |
+| `coreml` | Apple Silicon (macOS) | Caches the compiled model (see below) |
+
+TensorRT's engines and CoreML's compiled models go in `model-cache` in Cameo's data folder
+(`%LOCALAPPDATA%\cameo` on Windows, `~/Library/Application Support/cameo` on macOS,
+`~/.local/share/cameo` on Linux), or in `trt-cache`/`coreml-cache` next to the model if an older
+version made one there.
 
 ```sh
 cargo build --release --features tensorrt,cuda,directml
@@ -172,9 +184,29 @@ $env:ORT_CUDA_VERSION = "13"   # when building: use ONNX Runtime's CUDA 13 build
 cargo build --release --features tensorrt,cuda,directml
 ```
 
-That creates `gpu-runtime\`. Cameo finds it in the current directory or next to `cameo.exe`
-(or set `CAMEO_GPU_RUNTIME`). RTX 50-series (Blackwell) cards need CUDA 12.8 or newer, so
+That creates `gpu-runtime\`. Cameo finds it in the current directory, next to `cameo.exe`
+or in its data folder (`%LOCALAPPDATA%\cameo\gpu-runtime`, for the Store version: add
+`-Dest "$env:LOCALAPPDATA\cameo\gpu-runtime"`), or set `CAMEO_GPU_RUNTIME`. RTX 50-series (Blackwell) cards need CUDA 12.8 or newer, so
 older system-wide CUDA installs won't do.
+
+### Microsoft Store build
+
+The Store version is built with the `store` feature, which leaves out downloading from
+websites (**Add link…**, the Downloads setting and `cameo download`). It also doesn't offer
+**Add to Start and right-click menus**: its package declares those. Everything else is the
+same. To build it and make the `.msix` (needs makeappx and signtool, from the Windows SDK):
+
+```powershell
+$env:ORT_CUDA_VERSION = "13"
+cargo build --release --locked -p cameo --features cuda,tensorrt,directml,store
+powershell -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
+powershell -ExecutionPolicy Bypass -File scripts\package-msix.ps1 -TestSign
+```
+
+`-TestSign` signs it with a self-signed certificate, to install and try it on your own PC (the
+script says how); the Store signs what's uploaded to it. The package's manifest is
+`packaging/msix/AppxManifest.xml`. The release workflow builds the `.msix` as well, as an
+artifact (`store-msix`), not in the GitHub release.
 
 ### Specialized models: much faster on GPUs
 
@@ -378,7 +410,7 @@ ones that matter.
 | **TensorRT** (**Add TensorRT** under Matting; `cameo setup-matanyone2 --tensorrt`) | Installed: about 40% faster on NVIDIA, and it uses the least CPU | About 3 GB to download, 300 MB of engines per frame size (built in the background the first time), and a little more GPU memory |
 | **50/60 fps videos: Matte at half the frame rate** (`--ma2-half-rate`) | On: MatAnyone 2 mattes every other frame of videos over 40 fps, and the frames between get the average of the mattes either side. About 1.6× faster (40 s of 1080p60 on an RTX 5070 Ti: 30 s instead of 49 s), which is often the difference between starting at once and waiting minutes | In fast movement (a hand waved quickly), an edge can look slightly doubled for a frame. Videos of 30 fps or less aren't affected. The matte is cached apart from the full-rate one, so switching mattes the video again |
 | **MA2 memory** (`--ma2-memory FRAMES`, `--ma2-memory-every FRAMES`) | Fewer frames is a little faster. By default MatAnyone 2 remembers the subject from the frame where it started matting and the latest 4 others, one every 5 frames: under a second of video at 25 or 30 fps, a third of a second at 60 | If a face (or anything) is covered for longer than that, it's remembered only from where matting started, and may take a few seconds to come back. More frames, or further apart, reach further back. More frames are slower: 15 by about a sixth (63 fps instead of 76 at 720 on an RTX 5070 Ti), 25 by a third, 40 by over 40%. Further apart costs nothing, but follows changes (lighting, a turn of the head) more slowly. The matte is cached apart, so changing these mattes the video again |
-| **Recover with RVM** (Advanced; `--ma2-recover`) | Off (the default) is about 9% faster (66 fps instead of 60 at 720 on an RTX 5070 Ti). On, RVM looks at every third frame too, and when MatAnyone 2 has lost part of the subject that RVM still sees (a face, after something passed in front of it) for a few frames, MatAnyone 2 starts again from there with RVM's mask, as after a seek. It only counts what looks as it did when both last had it as the subject (remembering a few looks, so arms crossing in front of a face don't make the face unfamiliar), so something in front of the subject doesn't start it; and only where RVM sees about as much of the subject as MatAnyone 2 has, at least, so it seldom starts again in cartoons, which RVM sees poorly | A second copy of RVM in GPU memory. It helps only where a seek to the same spot would. A new start can bring in someone who came into view touching the subject, as a seek there would. It waits 3 seconds after each start before looking, and longer each time if it keeps starting again. The matte is cached apart, so turning it on mattes the video again |
+| **Recover with RVM** (Advanced; `--ma2-recover`) | Off (the default) is about 9% faster (66 fps instead of 60 at 720 on an RTX 5070 Ti). On, RVM looks at every third frame too, and when MatAnyone 2 has lost part of the subject that RVM still sees (a face, after something passed in front of it) for a few frames, MatAnyone 2 starts again from there with RVM's mask, as after a seek. It only counts what looks as it did when both last had it as the subject (remembering a few looks, so arms crossing in front of a face don't make the face unfamiliar), so something in front of the subject doesn't start it; and only where RVM sees about as much of the subject as MatAnyone 2 has, at least, so it seldom starts again in cartoons, which RVM sees poorly | A second copy of RVM in GPU memory. It helps only where a seek to the same spot would. A new start can bring in someone who came into view touching the subject, as a seek there would. It waits 3 seconds after each start before looking, and longer each time if it keeps starting again. The lost part still drops out for a moment (a few frames) before it comes back. The matte is cached apart, so turning it on mattes the video again. See [When part of the subject goes missing](#when-part-of-the-subject-goes-missing) |
 | **Matting ahead: Wait at most** (`--buffer-max SECONDS`) | On: playback starts after at most that long instead of waiting until it can play to the end without stopping | When the lead runs out, playback stops to matte ahead again: on a video matted at 90% of real time with a 30 s limit, a pause of about 30 s every five minutes or so |
 | **Matte ahead** (a video's menu in the playlist; `cameo prepare`) | Matting before you watch: it then plays with no wait at all | The time to matte it, and disk space: about 40 KB per 1080p frame (over 8 GB for an hour at 60 fps) |
 | **Matte cache: Keep up to** (`cache_limit_gb` in `settings.toml`) | Bigger keeps more videos matted for next time | Disk space |
@@ -387,6 +419,35 @@ ones that matter.
 
 Other settings (the size on screen, the shadow, the edge softness) are drawn by the
 overlay on the GPU and cost next to nothing.
+
+### When part of the subject goes missing
+
+MatAnyone 2 follows the subject it was shown when matting started, from what it remembers
+of the last second or so. If something covers part of the subject for longer than that (both
+arms in front of a face, say), it can stop counting that part as the subject: the face is
+transparent until it's uncovered, and sometimes part of it (a mask, glasses, a beard, anything
+that looks unlike the rest) stays transparent for the rest of the video. RVM doesn't have this
+problem, as it looks at each frame afresh, though its edges are rougher.
+
+What helps, best first:
+
+1. **Recover with RVM** (Matting > Advanced; `--ma2-recover`). When MatAnyone 2 has lost a
+   part that RVM still sees, it starts again there from RVM's mask. The part drops out for a
+   moment, then comes back for good. It costs about 9% of the matting speed and the matte is
+   made again (it's cached apart). Each time it starts again, it logs `MatAnyone 2 is missing
+   part of the subject RVM sees at 1:23: starting again from there`, so you can check it
+   noticed:
+
+   ```powershell
+   cameo render clip.mp4 --matte matanyone2 --ma2-recover -o out.webm 2>&1 | Select-String "missing part"
+   ```
+
+   It doesn't start again for things in front of the subject, for a subject that's merely
+   moved, or (mostly) in cartoons, which RVM sees poorly.
+2. **Seek** past the spot: MatAnyone 2 starts again wherever you seek to, from RVM's mask.
+3. **MA2 memory** (`--ma2-memory-every 15`, say): remembers further back, so a short
+   cover-up is bridged without starting again. Free, but follows changes more slowly.
+4. **RVM** (`--matte rvm`) for that video.
 
 ## Touch-ups
 

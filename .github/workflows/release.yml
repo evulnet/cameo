@@ -22,6 +22,12 @@ jobs:
             # DirectML works on any GPU; CUDA/TensorRT are used when the NVIDIA runtime is
             # there (scripts\fetch-gpu-runtime.ps1).
             features: cuda,tensorrt,directml
+          # The Microsoft Store's: no downloading from websites (the store feature), made
+          # into an .msix to upload in Partner Center. Not attached to the GitHub release.
+          - name: windows-x64-store
+            os: windows-latest
+            features: cuda,tensorrt,directml,store
+            store: true
           - name: macos-arm64
             os: macos-latest
             features: coreml
@@ -42,7 +48,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Build
         run: cargo build --release --locked -p cameo --features ${{ matrix.features }}
+      - name: Package (Microsoft Store)
+        if: matrix.store
+        shell: pwsh
+        run: |
+          ./scripts/fetch-models.ps1
+          ./scripts/package-msix.ps1 -Out cameo-${{ matrix.name }}.msix
+          "ASSET=cameo-${{ matrix.name }}.msix" >> $env:GITHUB_ENV
       - name: Package
+        if: ${{ !matrix.store }}
         shell: bash
         run: |
           set -eu
@@ -62,11 +76,7 @@ jobs:
           fi
           cp scripts/requirements.txt "$dir/scripts/" 2>/dev/null || true
           cp models/rvm_mobilenetv3_fp32.onnx "$dir/models/"
-          cat > "$dir/models/LICENSE-RVM.txt" <<'EOF'
-          rvm_mobilenetv3_fp32.onnx is Robust Video Matting by Shanchuan Lin et al., distributed
-          under the GNU General Public License v3.0. Source, training code and the license text:
-          https://github.com/PeterL1n/RobustVideoMatting
-          EOF
+          cp packaging/LICENSE-RVM.txt "$dir/models/"
           cp README.md LICENSE "$dir/"
           if [ "${{ runner.os }}" = Windows ]; then
             7z a -tzip "$dir.zip" "$dir" > /dev/null
@@ -77,7 +87,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: cameo-${{ matrix.name }}
+          name: ${{ matrix.store && 'store-msix' || format('cameo-{0}', matrix.name) }}
           path: ${{ env.ASSET }}
           if-no-files-found: error
 
@@ -93,6 +103,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: cameo-*
           merge-multiple: true
       - name: Draft release
         env:
