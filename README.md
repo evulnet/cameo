@@ -37,7 +37,7 @@ renders the result with `wgpu`. Ways to use it:
   with their own transparency, like these, play as they are, with no matting (unless
   `--matte` says otherwise).
 
-> Status: 1.1 release candidate. Windows and macOS are tested. The Linux build is a
+> Status: 1.1. Windows and macOS are tested. The Linux build is a
 > preview: it builds and passes the tests, but the transparent overlay hasn't been tried on
 > it yet (see [Platform notes](#platform-notes)).
 
