@@ -6,6 +6,7 @@
 *.mov
 *.mkv
 !/tests/fixtures/*
+!/samples/*.mp4
 /gpu-runtime/
 /target-*/
 __pycache__/

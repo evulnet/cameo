@@ -18,6 +18,7 @@ use crate::{Accel, MatteKind, buffered, install, ma2, update, ytdlp};
 mod ahead;
 mod getting_ready;
 mod guide;
+mod sample;
 
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
@@ -313,7 +314,9 @@ impl Launcher {
     fn new(ctx: egui::Context) -> Self {
         // The first start: the guide helps choose.
         let first = !settings::path().exists();
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        sample::follow(&mut settings.playlist);
+        let playlist_empty = settings.playlist.is_empty();
         let settings_check_updates = settings.check_updates;
         let cache_usage = buffered::housekeeping::usage(&cache_root(&settings));
         // What it was closed during, and TensorRT's engines (built once for this version, not
@@ -344,7 +347,7 @@ impl Launcher {
             ahead: ahead::Ahead::default(),
             now_playing: None,
             now_playing_at: Instant::now(),
-            guide: first.then(|| guide::Guide::new(MatteKind::Rvm)),
+            guide: first.then(|| guide::Guide::new(MatteKind::Rvm, playlist_empty)),
             below_list: 60.0,
             about: About::default(),
             // The Store keeps its version up to date.
@@ -601,6 +604,7 @@ impl Launcher {
         let playing = self.child.is_some();
         let list = self.settings.playlist.clone();
         let mut action = None;
+        let mut try_sample = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             // Down to what's under it when there's room (with the options folded away).
             let height = fill_to.map_or(220.0, |bottom| (bottom - ui.cursor().top()).max(140.0));
@@ -611,13 +615,20 @@ impl Launcher {
                 // Only that high: centred and justified, it would take all the room there is,
                 // pushing the options out of sight.
                 let size = egui::vec2(ui.available_width(), min_height);
-                ui.allocate_ui_with_layout(
-                    size,
-                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                    |ui| {
-                        ui.weak("Drop videos or folders here");
-                    },
-                );
+                ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
+                    let sample = sample::path().is_some();
+                    // In the middle: about how high the text (and button) are.
+                    let content = if sample { 50.0 } else { 16.0 };
+                    ui.add_space(((min_height - content) / 2.0).max(0.0));
+                    ui.weak("Drop videos or folders here");
+                    if sample {
+                        ui.add_space(6.0);
+                        try_sample = ui
+                            .button("Try the sample video")
+                            .on_hover_text(format!("Add it to the list and play it: {}", sample::CREDIT))
+                            .clicked();
+                    }
+                });
                 return;
             }
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
@@ -665,6 +676,9 @@ impl Launcher {
                 }
             });
         });
+        if try_sample {
+            self.add_sample(true);
+        }
         let Some((i, action)) = action else { return };
         let Some(entry) = self.settings.playlist.get(i).cloned() else { return };
         match action {
@@ -1721,6 +1735,7 @@ impl Launcher {
                         ("PyTorch", "BSD-3-Clause"),
                         ("ONNX Runtime", "MIT"),
                         ("egui, wgpu, winit", "MIT or Apache 2.0"),
+                        ("Sample video, by Uprising Man", "CC0 (public domain)"),
                     ] {
                         ui.label(egui::RichText::new(what).small());
                         ui.label(egui::RichText::new(license).small().weak());
@@ -1807,7 +1822,7 @@ impl Launcher {
             });
         self.about.open = open && !start_guide;
         if start_guide {
-            self.guide = Some(guide::Guide::new(self.settings.matte));
+            self.guide = Some(guide::Guide::new(self.settings.matte, self.settings.playlist.is_empty()));
         }
         if !open {
             // Worked out again next time.

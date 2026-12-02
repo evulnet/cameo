@@ -93,6 +93,7 @@ jobs:
           done
           cp packaging/LICENSE-RVM.txt "$dir/models/"
           cp README.md LICENSE "$dir/"
+          cp -r samples "$dir/"
           if [ "${{ runner.os }}" = Windows ]; then
             7z a -tzip "$dir.zip" "$dir" > /dev/null
             echo "ASSET=$dir.zip" >> "$GITHUB_ENV"

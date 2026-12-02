@@ -49,6 +49,10 @@ Cameo). Then run `cameo` (on Windows, `cameow.exe`) for the launcher, and on Win
 quarantine first with `xattr -dr com.apple.quarantine cameo-macos-arm64`, and on Windows,
 SmartScreen may ask you to confirm the first run.
 
+To try it straight away, press **Try the sample video** in the launcher's empty playlist (or
+leave "Add a sample video" ticked at the end of the first-start guide): a short clip of
+someone signing the alphabet, which comes with Cameo.
+
 The packages include the RVM model (GPL-3.0, see `models/LICENSE-RVM.txt`). On Windows,
 matting runs on any GPU through DirectML; for NVIDIA's faster CUDA/TensorRT, run
 `scripts\fetch-gpu-runtime.ps1` in the Cameo folder.
@@ -550,3 +554,8 @@ in this repository (`scripts/fetch-models.*` downloads them); the release packag
 the standard model, with its license note in `models/LICENSE-RVM.txt`. MatAnyone 2,
 downloaded by `cameo setup-matanyone2`, is for non-commercial use only (NTU S-Lab License 1.0). The NVIDIA
 libraries fetched by `scripts/fetch-gpu-runtime.ps1` are under NVIDIA's licenses.
+
+The sample video, `samples/sign-language-alphabet.mp4`, is "Alphabets - Ghanaian Sign
+Language" by Uprising Man from
+[Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Alphabets_-_Ghanaian_Sign_Language.webm),
+dedicated to the public domain (CC0); see `samples/CREDIT.txt`.

@@ -82,6 +82,8 @@ $specialized | ForEach-Object { Copy-Item $_.FullName "$layout\models\" }
 Copy-Item (Join-Path $repo "packaging\LICENSE-RVM.txt") "$layout\models\"
 Copy-Item (Join-Path $repo "scripts\fetch-gpu-runtime.ps1") "$layout\scripts\"
 Copy-Item (Join-Path $repo "README.md"), (Join-Path $repo "LICENSE") $layout
+# The sample video, to try cameo with straight away.
+Copy-Item -Recurse (Join-Path $repo "samples") $layout
 
 # ffmpeg, in ffmpeg\bin, where cameo looks for it.
 $cache = Join-Path ([IO.Path]::GetTempPath()) "cameo-ffmpeg"

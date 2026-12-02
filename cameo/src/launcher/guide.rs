@@ -178,10 +178,12 @@ pub(super) struct Guide {
     ma2_ahead: bool,
     gpu_runtime: bool,
     auto_accel: bool,
+    /// Add the sample video to the playlist (None: there isn't one, or the playlist has videos).
+    sample: Option<bool>,
 }
 
 impl Guide {
-    pub(super) fn new(matte: MatteKind) -> Self {
+    pub(super) fn new(matte: MatteKind, playlist_empty: bool) -> Self {
         Self {
             page: Page::Welcome,
             hw: None,
@@ -191,6 +193,7 @@ impl Guide {
             ma2_ahead: true,
             gpu_runtime: true,
             auto_accel: true,
+            sample: (playlist_empty && super::sample::path().is_some()).then_some(true),
         }
     }
 
@@ -252,7 +255,7 @@ impl Launcher {
                     matting(ui, &mut guide, fit, &fit_text, ma2_ready);
                 }
                 Page::Speed => speed(ui, &mut guide, &offers),
-                Page::Done => done(ui, &guide, &offers, ma2_ready),
+                Page::Done => done(ui, &mut guide, &offers, ma2_ready),
             });
             ui.add_space(12.0);
             ui.separator();
@@ -318,7 +321,12 @@ impl Launcher {
                 queue.push(SetupKind::Ma2Tensorrt);
             }
         }
-        self.message = Some(("All set. Add a video and press Play.".into(), false));
+        if guide.sample == Some(true) {
+            self.add_sample(false);
+            self.message = Some(("All set. Press Play to see the sample video, or add your own.".into(), false));
+        } else {
+            self.message = Some(("All set. Add a video and press Play.".into(), false));
+        }
         self.setup_queue.extend(queue);
         self.start_queued_setup();
     }
@@ -487,7 +495,7 @@ fn speed(ui: &mut egui::Ui, guide: &mut Guide, offers: &Offers) {
     }
 }
 
-fn done(ui: &mut egui::Ui, guide: &Guide, offers: &Offers, ma2_ready: bool) {
+fn done(ui: &mut egui::Ui, guide: &mut Guide, offers: &Offers, ma2_ready: bool) {
     heading(ui, "Ready");
     let mut lines = vec![match guide.matte {
         MatteKind::Matanyone2 => "Matting: MatAnyone 2.".to_string(),
@@ -534,6 +542,10 @@ fn done(ui: &mut egui::Ui, guide: &Guide, offers: &Offers, ma2_ready: bool) {
     for line in lines {
         para(ui, &line);
         ui.add_space(4.0);
+    }
+    if let Some(sample) = &mut guide.sample {
+        ui.checkbox(sample, "Add a sample video to the playlist, to try Cameo straight away")
+            .on_hover_text(super::sample::CREDIT);
     }
 }
 
