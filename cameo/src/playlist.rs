@@ -103,6 +103,19 @@ fn natural_key(name: &str) -> Vec<(String, u64)> {
     key
 }
 
+/// Puts `items` in a random order (each order as likely).
+pub fn shuffle<T>(items: &mut [T]) {
+    use std::hash::{BuildHasher, RandomState};
+    // Random enough to pick an order to play in: seeded afresh each time.
+    let mut state = RandomState::new().hash_one(std::time::SystemTime::now()) | 1;
+    for i in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        items.swap(i, (state % (i as u64 + 1)) as usize);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +143,15 @@ mod tests {
             ["Clip 1.webm", "clip 2.MKV", "clip 10.mp4", "clip 2.MKV", "sub/other.mp4"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shuffles_keeping_every_item() {
+        let mut items: Vec<u32> = (0..50).collect();
+        shuffle(&mut items);
+        assert_ne!(items, (0..50).collect::<Vec<_>>(), "50 in their own order is a 1 in 50! chance");
+        items.sort();
+        assert_eq!(items, (0..50).collect::<Vec<_>>());
+        shuffle(&mut [0u8; 0]);
     }
 }

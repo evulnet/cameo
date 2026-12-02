@@ -14,7 +14,8 @@ renders the result with `wgpu`. Ways to use it:
 - **Play** (`cameo play`): show the video as an overlay, with its sound, matting as it
   goes, with pause, seeking, volume and playlists.
 - **Launcher** (`cameo` with no arguments): a window to make a playlist (and open or
-  save it as `.m3u8`), press play, or play one video of it with its ▶ (or a double-click). Each row's ☰ menu
+  save it as `.m3u8`; drag a row to move it), press play or **Shuffle** (its videos in a random
+  order, the list left as it is), or play one video of it with its ▶ (or a double-click). Each row's ☰ menu
   (or a right-click) mattes that video or folder ahead, or saves it transparent.
   With MatAnyone 2 each video shows how much of it is matted ahead. The options stay folded
   away under **Options** (with a line saying what they're set to) until you open them;

@@ -74,6 +74,8 @@ struct Launcher {
     installed: bool,
     /// Index in the playlist of the selected row.
     selected: Option<usize>,
+    /// The row being dragged to another place in the list.
+    dragging: Option<usize>,
     /// MatAnyone 2's setup, while it runs.
     setup: Option<Setup>,
     /// The matte cache's size and how many videos it's for, as of the last look.
@@ -355,6 +357,7 @@ impl Launcher {
             message: None,
             installed: install::is_installed(),
             selected: None,
+            dragging: None,
             setup: None,
             cache_usage,
             render: None,
@@ -451,6 +454,19 @@ impl Launcher {
     fn play(&mut self) {
         let all = self.settings.playlist.clone();
         self.play_these(&all);
+    }
+
+    /// Plays the playlist's videos (those in its folders too) in a random order. The list
+    /// stays as it is.
+    fn shuffle_play(&mut self) {
+        match playlist::expand(&self.settings.playlist) {
+            Ok(mut videos) if !videos.is_empty() => {
+                playlist::shuffle(&mut videos);
+                self.play_these(&videos);
+            }
+            Ok(_) => self.message = Some(("No videos there to play.".into(), true)),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
     }
 
     /// Plays `entries` (all of the playlist, or one video or folder of it).
@@ -657,13 +673,14 @@ impl Launcher {
                 return;
             }
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                let mut rows = Vec::with_capacity(list.len());
                 for (i, path) in list.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                    let row = ui.horizontal(|ui| {
                         let name =
                             path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
                         let name = if path.is_dir() { format!("📁 {name}") } else { name };
                         let video = path.is_file() && is_video(path);
-                        let row = RowInfo { i, last: i + 1 == list.len(), video, ma2, ma2_ready, busy, playing };
+                        let row = RowInfo { i, video, ma2, ma2_ready, busy, playing };
                         // The buttons and status on the right; the name has the rest.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("🗙").on_hover_text("Remove from the list").clicked() {
@@ -671,7 +688,7 @@ impl Launcher {
                             }
                             ui.menu_button("☰", |ui| row_menu(ui, &row, &mut action))
                                 .response
-                                .on_hover_text("More: matte ahead, save transparent, move, show in folder");
+                                .on_hover_text("More: matte ahead, save transparent, show in folder");
                             let what = if video { "this video" } else { "just these" };
                             if ui.small_button("▶").on_hover_text(format!("Play {what}, not the whole list")).clicked()
                             {
@@ -683,12 +700,21 @@ impl Launcher {
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let response = ui
-                                    .add(egui::Button::selectable(self.selected == Some(i), name).truncate())
+                                    .add(
+                                        egui::Button::selectable(self.selected == Some(i), name)
+                                            .truncate()
+                                            .sense(egui::Sense::click_and_drag()),
+                                    )
                                     .on_hover_text(format!(
-                                        "{}\nDouble-click to play just this; right-click for more",
+                                        "{}\nDrag to move it in the list; double-click to play just this; right-click \
+                                         for more",
                                         path.display()
                                     ));
                                 if response.clicked() {
+                                    self.selected = Some(i);
+                                }
+                                if response.drag_started() {
+                                    self.dragging = Some(i);
                                     self.selected = Some(i);
                                 }
                                 if response.double_clicked() {
@@ -698,6 +724,15 @@ impl Launcher {
                             });
                         });
                     });
+                    rows.push(row.response.rect);
+                }
+                if let Some(from) = self.dragging
+                    && let Some(to) = drag_to(ui, &rows)
+                {
+                    action = Some((from, RowAction::MoveTo(to)));
+                }
+                if self.dragging.is_some() && !ui.input(|i| i.pointer.any_down()) {
+                    self.dragging = None;
                 }
             });
         });
@@ -712,9 +747,12 @@ impl Launcher {
                 self.selected = None;
                 self.ahead_gone();
             }
-            RowAction::Move(j) => {
-                self.settings.playlist.swap(i, j);
-                self.selected = Some(j);
+            RowAction::MoveTo(to) => {
+                let entry = self.settings.playlist.remove(i);
+                // Where it goes, once it's out of the list.
+                let to = if to > i { to - 1 } else { to };
+                self.settings.playlist.insert(to, entry);
+                self.selected = Some(to);
             }
             RowAction::Play => {
                 self.selected = Some(i);
@@ -1897,6 +1935,16 @@ impl Launcher {
                     self.play();
                 }
             }
+            if !playing {
+                let button = egui::Button::new(egui::RichText::new("🔀  Shuffle").size(18.0)).min_size([110.0, 34.0].into());
+                if ui
+                    .add_enabled(can_play, button)
+                    .on_hover_text("Play the list's videos in a random order (the list stays as it is)")
+                    .clicked()
+                {
+                    self.shuffle_play();
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("About").on_hover_text("Version, licenses, bug reports, and freeing up space").clicked() {
                     self.about.open = !self.about.open;
@@ -1967,10 +2015,33 @@ fn now_playing_ui(ui: &mut egui::Ui, np: &crate::now_playing::NowPlaying) {
 /// Window width from which Playback and Matting sit side by side.
 const WIDE: f32 = 760.0;
 
+/// While a playlist row is dragged: shows where it would go, scrolls near the list's top or
+/// bottom, and once it's let go, says where to (before which of `rows`, or `rows.len()` for
+/// the end).
+fn drag_to(ui: &mut egui::Ui, rows: &[egui::Rect]) -> Option<usize> {
+    let (first, last) = (rows.first()?, rows.last()?);
+    let pointer = ui.input(|i| i.pointer.latest_pos())?;
+    let to = rows.iter().filter(|r| r.center().y < pointer.y).count();
+    let y = if to == 0 { first.top() } else { rows[to - 1].bottom() + ui.spacing().item_spacing.y / 2.0 };
+    let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+    ui.painter().hline(first.left()..=last.right(), y, stroke);
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let clip = ui.clip_rect();
+    let edge = 24.0;
+    if pointer.y < clip.top() + edge {
+        ui.scroll_with_delta(egui::vec2(0.0, 8.0));
+    } else if pointer.y > clip.bottom() - edge {
+        ui.scroll_with_delta(egui::vec2(0.0, -8.0));
+    }
+    ui.ctx().request_repaint();
+    ui.input(|i| i.pointer.any_released()).then_some(to)
+}
+
 /// What a playlist row's menu can do.
 enum RowAction {
     Remove,
-    Move(usize),
+    /// To before the row that was there (or to the end), by dragging.
+    MoveTo(usize),
     Play,
     MatteAhead,
     Save,
@@ -1980,7 +2051,6 @@ enum RowAction {
 /// What a row's menu needs to know.
 struct RowInfo {
     i: usize,
-    last: bool,
     /// A video file (not a folder or playlist).
     video: bool,
     ma2: bool,
@@ -2027,12 +2097,6 @@ fn row_menu(ui: &mut egui::Ui, row: &RowInfo, action: &mut Option<(usize, RowAct
         pick(RowAction::Save);
     }
     ui.separator();
-    if ui.add_enabled(row.i > 0, egui::Button::new("⏶  Move up")).clicked() {
-        pick(RowAction::Move(row.i - 1));
-    }
-    if ui.add_enabled(!row.last, egui::Button::new("⏷  Move down")).clicked() {
-        pick(RowAction::Move(row.i + 1));
-    }
     if ui.button("Show in folder").clicked() {
         pick(RowAction::ShowInFolder);
     }
