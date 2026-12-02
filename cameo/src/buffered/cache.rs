@@ -253,8 +253,13 @@ pub fn count(path: &Path, width: u32, height: u32) -> anyhow::Result<Option<u64>
 fn read_header(file: &mut File) -> anyhow::Result<Option<(u32, u32)>> {
     let mut h = [0u8; HEADER as usize];
     file.seek(SeekFrom::Start(0))?;
-    if file.read_exact(&mut h).is_err() || &h[..8] != MAGIC {
-        return Ok(None);
+    match file.read_exact(&mut h) {
+        // Too short (new): no cache yet.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        // Such as another cameo's lock on it (Windows), which is not "nothing matted".
+        Err(e) => return Err(e.into()),
+        Ok(()) if &h[..8] != MAGIC => return Ok(None),
+        Ok(()) => {}
     }
     Ok(Some((u32::from_le_bytes(h[8..12].try_into().unwrap()), u32::from_le_bytes(h[12..].try_into().unwrap()))))
 }
@@ -271,6 +276,26 @@ mod tests {
 
     fn plane(seed: u8) -> Vec<u8> {
         (0..64 * 32).map(|i| if (i % 64) < 20 + seed as usize { 255 } else { (i % 7) as u8 * seed }).collect()
+    }
+
+    /// On Windows, where the lock keeps others from reading, the cache of a video being
+    /// played (or matted) is "in use", not "nothing matted"; elsewhere it can be read.
+    #[test]
+    fn a_cache_in_use_is_not_taken_for_none() {
+        let path = temp("in-use");
+        let cache = AlphaCache::open(&path, 64, 32).unwrap();
+        cache.insert(0, &plane(1)).unwrap();
+        let counted = count(&path, 64, 32);
+        if cfg!(windows) {
+            assert!(counted.is_err(), "{counted:?}");
+        } else {
+            assert_eq!(counted.unwrap(), Some(1));
+        }
+        drop(cache);
+        assert_eq!(count(&path, 64, 32).unwrap(), Some(1));
+        // A file too short for its header is no cache yet.
+        std::fs::write(&path, b"cameo").unwrap();
+        assert_eq!(count(&path, 64, 32).unwrap(), None);
     }
 
     #[test]
