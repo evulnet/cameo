@@ -1178,8 +1178,41 @@ struct Detector {
     strikes: u32,
     /// New starts in a row, each from a run that hadn't stayed clear long.
     restarts: u32,
-    /// Each cell's colour when both last had it as the subject.
-    remembered: Vec<Option<[u8; 3]>>,
+    /// Colours each cell had while both had it as the subject (see `remember`).
+    remembered: Vec<[Option<Seen>; WATCH_COLOURS]>,
+}
+
+/// A colour a cell had as the subject, and how many checks it was seen in.
+#[derive(Clone, Copy)]
+struct Seen {
+    colour: [u8; 3],
+    times: u16,
+}
+
+/// Colours remembered for each cell: more than one, so something passing in front that
+/// both take as the subject (arms over the face) doesn't make the subject's own colour,
+/// seen for longer, unfamiliar once it's gone.
+const WATCH_COLOURS: usize = 6;
+
+/// How far apart two colours are, summed over red, green and blue.
+fn colour_distance(a: [u8; 3], b: [u8; 3]) -> u32 {
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(b) as u32).sum()
+}
+
+/// Counts `colour` as seen in a cell: once more for a colour like it, or in place of the
+/// one seen least.
+fn remember(cell: &mut [Option<Seen>; WATCH_COLOURS], colour: [u8; 3]) {
+    if let Some(seen) = cell.iter_mut().flatten().find(|s| colour_distance(s.colour, colour) <= WATCH_SAME_COLOUR) {
+        // Following slow changes, like the light.
+        seen.colour = colour;
+        seen.times = seen.times.saturating_add(1);
+        return;
+    }
+    let slot = cell
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or_else(|| (0..WATCH_COLOURS).min_by_key(|&i| cell[i].map_or(0, |s| s.times)).unwrap_or(0));
+    cell[slot] = Some(Seen { colour, times: 1 });
 }
 
 /// How far a cell's colour (summed over red, green and blue, 0 to 765) can be from the one
@@ -1195,7 +1228,7 @@ impl Detector {
         let (gw, gh) = watch_grid(w, h);
         let frames = |s: f64| (s * fps).round() as u64;
         let (settle, clear) = (frames(WATCH_SETTLE_SECONDS), frames(WATCH_CLEAR_SECONDS));
-        let remembered = vec![None; gw * gh];
+        let remembered = vec![[None; WATCH_COLOURS]; gw * gh];
         Detector { w, h, gw, gh, settle, clear, run: None, strikes: 0, restarts: 0, remembered }
     }
 
@@ -1212,7 +1245,6 @@ impl Detector {
         }
         let ma2 = on_grid(self.w, self.h, self.gw, self.gh, |i| alpha[i]);
         let missing = missing_cells(rvm, &ma2, self.gw, self.gh);
-        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>();
         let patch = missing.iter().filter(|m| **m).count();
         // Like the cell, or one next to it (the subject moves a little), as remembered.
         let (gw, gh) = (self.gw, self.gh);
@@ -1222,14 +1254,17 @@ impl Detector {
                 missing[i]
                     && (y.saturating_sub(1)..(y + 2).min(gh)).any(|y| {
                         (x.saturating_sub(1)..(x + 2).min(gw)).any(|x| {
-                            self.remembered[y * gw + x].is_some_and(|c| near(c, view.colour[i]) <= WATCH_SAME_COLOUR)
+                            self.remembered[y * gw + x]
+                                .iter()
+                                .flatten()
+                                .any(|s| colour_distance(s.colour, view.colour[i]) <= WATCH_SAME_COLOUR)
                         })
                     })
             })
             .count();
         for i in 0..rvm.len() {
             if rvm[i] && ma2[i] {
-                self.remembered[i] = Some(view.colour[i]);
+                remember(&mut self.remembered[i], view.colour[i]);
             }
         }
         let settle = self.settle << self.restarts.min(4);
@@ -1244,8 +1279,10 @@ impl Detector {
             sees * 100 >= cells
         } else {
             // Something in front looks different in nearly all of it; the subject, even
-            // moving, the same in most of it.
-            familiar >= 16 && familiar * 100 >= has * 4 && familiar * 2 >= patch
+            // moving, the same in most of it. And RVM sees about as much as MatAnyone 2
+            // has, at least: where it sees much less (cartoons, often), starting again
+            // from its mask loses more than it finds.
+            familiar >= 16 && familiar * 100 >= has * 4 && familiar * 2 >= patch && sees * 5 >= has * 4
         };
         if patch >= 16 {
             log::trace!("frame {index}: {patch} cells missing, {familiar} as before (of {has})");
@@ -1366,7 +1403,8 @@ fn cache_key(
         if retimed { "|retimed" } else { "" },
         if half { "|half" } else { "" },
         memory.cache_tag(),
-        if recover { "|recover" } else { "" }
+        // Versioned: a matte made when it noticed less is made again.
+        if recover { "|recover2" } else { "" }
     );
     // FNV-1a: stable across Rust versions, unlike DefaultHasher.
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -1546,6 +1584,61 @@ mod tests {
         assert!(!d.lost(700, 650, &seen, &none));
         assert!(!d.lost(703, 650, &seen, &none));
         assert!(d.lost(706, 650, &seen, &none));
+    }
+
+    /// Arms crossing in front of the face, which both take as the subject, and the face
+    /// gone from MatAnyone 2 once they've passed: the face's colour is still remembered.
+    #[test]
+    fn detector_remembers_the_subject_under_what_passed_in_front() {
+        let (w, h) = (160, 90);
+        let mut d = Detector::new(w, h, 10.0);
+        let body = (60, 50, 100, 90);
+        let person = grid(160, 90, &[(70, 20, 90, 50), body]);
+        let alpha = |m: &[bool]| m.iter().map(|b| if *b { 255 } else { 0 }).collect::<Vec<u8>>();
+        let (all, body_only) = (alpha(&person), alpha(&grid(160, 90, &[body])));
+        let view = |colour: [u8; 3]| View { mask: person.clone(), colour: vec![colour; person.len()] };
+        let (face, arms, sleeves) = (view([180, 130, 110]), view([120, 80, 60]), view([40, 60, 140]));
+        assert!(!(100..400).step_by(3).any(|i| d.lost(i, 100, &face, &all)));
+        // Five seconds of arms and sleeves over the face, matted by both.
+        assert!(!(400..450).step_by(3).any(|i| d.lost(i, 100, &arms, &all)));
+        assert!(!d.lost(450, 100, &sleeves, &all));
+        // The arms gone, and the face with them.
+        assert!(!d.lost(460, 100, &face, &body_only));
+        assert!(!d.lost(463, 100, &face, &body_only));
+        assert!(d.lost(466, 100, &face, &body_only));
+    }
+
+    /// RVM seeing only some of what MatAnyone 2 has (a cartoon): its mask would make a
+    /// worse start, so even with part of what it sees missing, it doesn't start again.
+    #[test]
+    fn detector_does_not_start_from_an_rvm_mask_smaller_than_the_matte() {
+        let mut d = Detector::new(160, 90, 10.0);
+        let head = (70, 20, 90, 50);
+        let alpha = |m: &[bool]| m.iter().map(|b| if *b { 255 } else { 0 }).collect::<Vec<u8>>();
+        let full = grid(160, 90, &[head, (40, 50, 120, 90)]);
+        let colour = [180, 130, 110];
+        let both = View { mask: full.clone(), colour: vec![colour; full.len()] };
+        assert!(!(100..400).step_by(3).any(|i| d.lost(i, 100, &both, &alpha(&full))));
+        // RVM sees the head and a strip of the body; MatAnyone 2 has the body without the head.
+        let fragment = View { mask: grid(160, 90, &[head, (70, 50, 90, 60)]), colour: vec![colour; full.len()] };
+        let body = alpha(&grid(160, 90, &[(40, 50, 120, 90)]));
+        assert!(!(400..460).step_by(3).any(|i| d.lost(i, 100, &fragment, &body)));
+    }
+
+    #[test]
+    fn remember_keeps_the_colours_seen_most() {
+        let mut cell = [None; WATCH_COLOURS];
+        for _ in 0..50 {
+            remember(&mut cell, [200, 0, 0]);
+        }
+        // Many colours, each seen once, push each other out, not the one seen most.
+        for v in 0..40u8 {
+            remember(&mut cell, [0, v * 6, 0]);
+        }
+        assert!(cell.iter().flatten().any(|s| s.colour == [200, 0, 0] && s.times == 50));
+        // Like a remembered colour: that one, followed.
+        remember(&mut cell, [205, 5, 0]);
+        assert!(cell.iter().flatten().any(|s| s.colour == [205, 5, 0] && s.times == 51));
     }
 
     /// Like RVM loaded lazily with a model for one size: that's known only after the
