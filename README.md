@@ -529,7 +529,7 @@ playback reads them from there.
 
 | Platform | Transparent overlay |
 |---|---|
-| macOS | Expected to work (Metal); not yet tested |
+| macOS | Works (Metal) |
 | Windows | Works (DX12 presenting through DirectComposition) |
 | Linux X11 | Needs a running compositor |
 | Linux Wayland | Works on compositors that allow transparent windows; GNOME doesn't keep it always on top |
@@ -537,7 +537,8 @@ playback reads them from there.
 ## Roadmap
 
 - [x] Overlay on Windows
-- [ ] Verify the overlay on macOS and Linux
+- [x] Verify the overlay on macOS
+- [ ] Verify the overlay on Linux
 - [x] Global hotkey, click-to-focus, pause and seeking
 - [x] Higher-quality matting (MatAnyone 2) with buffered playback
 - [x] Sound, volume, playlists, a launcher and Windows right-click menu entries
