@@ -1917,6 +1917,10 @@ mod tests {
 
     #[test]
     fn recognises_old_cache_folders() {
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
         let root = std::env::temp_dir().join(format!("cameo-label-old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
