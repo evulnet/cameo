@@ -18,6 +18,10 @@ pub struct Settings {
     pub muted: bool,
     /// Repeat the video, or the whole playlist.
     pub looping: bool,
+    /// Play a loop (part of a video on repeat, see `loops`) without its sound, until unmuted.
+    pub loop_quiet: bool,
+    /// Fade a loop's end into its start, rather than cut.
+    pub loop_fade: bool,
     pub matte: MatteKind,
     pub accel: Accel,
     /// ONNX model for RVM. Relative paths are looked up in the current directory, then
@@ -101,6 +105,8 @@ impl Default for Settings {
             volume: 0.8,
             muted: false,
             looping: false,
+            loop_quiet: true,
+            loop_fade: true,
             matte: MatteKind::Rvm,
             accel: Accel::Auto,
             model: PathBuf::from("models/rvm_mobilenetv3_fp32.onnx"),

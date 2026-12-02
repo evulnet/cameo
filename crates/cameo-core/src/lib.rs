@@ -22,6 +22,9 @@ pub struct Frame {
     /// The pixels as they came from the video (YUV 4:2:0), with the alpha beside them,
     /// for the overlay to turn into RGBA. `rgba` is empty then.
     pub yuv: Option<Box<Yuv>>,
+    /// Crossfading from the frame shown before (a loop went back to its start): how much
+    /// of this one, 0..1. `None` for none.
+    pub fade: Option<f32>,
 }
 
 /// A frame's pixels as YUV 4:2:0: planes of Y (one byte per pixel), then U and V (one
@@ -156,6 +159,7 @@ impl Frame {
             gpu: None,
             edges: false,
             yuv: None,
+            fade: None,
         }
     }
 

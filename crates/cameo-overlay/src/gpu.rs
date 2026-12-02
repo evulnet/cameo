@@ -12,7 +12,7 @@ use crate::yuv::YuvToRgba;
 /// Slices of the timeline in the seek bar's "ready" texture.
 pub const READY_SLICES: u32 = 512;
 
-const PARAMS_SIZE: u64 = 192;
+const PARAMS_SIZE: u64 = 208;
 
 /// Room for text (see [`crate::text`]): a line, or the controls' table, in pixels.
 pub const TEXT_SIZE: (u32, u32) = (1024, 640);
@@ -56,6 +56,10 @@ pub struct Ui {
     /// The dark backdrop around the text: how far it reaches past it across and down,
     /// and its corners' radius.
     pub text_box: [f32; 3],
+    /// A loop's start and end, as fractions of the video; while only its start is marked,
+    /// that alone.
+    pub loop_span: Option<(f32, f32)>,
+    pub loop_mark: Option<f32>,
 }
 
 pub struct Gpu {
@@ -89,6 +93,10 @@ pub struct Gpu {
     sampler: wgpu::Sampler,
     /// Converts YUV frames, made for the first one.
     yuv: Option<YuvToRgba>,
+    /// Crossfades from the frame shown before, made the first time a frame asks for it.
+    fade: Option<crate::fade::Fade>,
+    /// Whether the frame on screen was faded (so the next one fades from the same).
+    fading: bool,
 }
 
 /// Copies of GPU frames on their way to the CPU.
@@ -277,6 +285,8 @@ impl Gpu {
             shadow,
             sampler,
             yuv: None,
+            fade: None,
+            fading: false,
         };
         gpu.set_ui(&Ui::default());
         gpu.set_ready(&[]);
@@ -352,6 +362,31 @@ impl Gpu {
             );
             return;
         }
+        if frame.fade.is_some() && !self.fading {
+            if self.fade.is_none() {
+                self.fade = Some(crate::fade::Fade::new(&self.device, self.size.0, self.size.1));
+            }
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            if let Some(fade) = &self.fade {
+                fade.hold(&mut encoder, self.shown());
+            }
+            self.queue.submit([encoder.finish()]);
+        }
+        self.fading = frame.fade.is_some();
+        self.draw_frame(frame);
+        if let (Some(t), Some(fade)) = (frame.fade, &mut self.fade) {
+            let target = match &self.edges {
+                Some((edges, _)) if self.edges_on => &edges.output,
+                _ => &self.texture,
+            };
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            fade.apply(&self.device, &self.queue, &mut encoder, target, t.clamp(0.0, 1.0));
+            self.queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// Puts `frame` in the frame texture (and through the edge passes, if it needs them).
+    fn draw_frame(&mut self, frame: &Frame) {
         if let Some(slot) = &frame.gpu {
             self.copy_shared(slot);
         } else if let Some(yuv) = &frame.yuv {
@@ -755,6 +790,11 @@ fn params_bytes(
         .chain(ui.text)
         .chain(ui.text_box)
         .chain([sharpen])
+        .chain(match ui.loop_span {
+            Some((a, b)) => [a, b],
+            None => [-1.0, -1.0],
+        })
+        .chain([ui.loop_mark.unwrap_or(-1.0), 0.0])
         .collect();
     debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
     values.iter().flat_map(|f| f.to_ne_bytes()).collect()

@@ -20,6 +20,7 @@ mod export;
 pub mod install;
 mod instance;
 mod launcher;
+mod loops;
 mod ma2;
 mod now_playing;
 mod player;
@@ -605,6 +606,12 @@ fn rvm(_: &Matte) -> anyhow::Result<Box<dyn Matter>> {
     bail!("this build has no ONNX support; rebuild with `--features onnx` or use `--matte chroma`")
 }
 
+/// Where to start `video`: at `start` if that's given (more than 0), or else at its loop's
+/// start, if it has one.
+fn begin_at(start: f64, video: &Path) -> f64 {
+    if start > 0.0 { start } else { loops::get(video).map_or(0.0, |l| l.start) }
+}
+
 /// How to open a video.
 struct OpenOptions<'a> {
     matte: &'a Matte,
@@ -1010,7 +1017,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             matte: &matte,
             width: args.width,
             size: None,
-            start,
+            start: begin_at(start, video),
             matter: None,
             gpu_edges: true,
             hwdec: hwdec.clone(),
@@ -1061,7 +1068,11 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         items: items.len(),
         title: String::new(),
         video: PathBuf::new(),
+        span: None,
+        loop_quiet: settings.loop_quiet,
+        loop_fade: settings.loop_fade,
         on_change: Box::new(|_| {}),
+        on_loop: Box::new(loops::set),
     };
     let saver = Saver::default();
     session.on_change = Box::new(saver.clone().into_callback());
@@ -1078,7 +1089,9 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             session.title = items[index].file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let video = items[index].clone();
             session.video = video.clone();
+            session.span = loops::get(&video);
             let video = &video;
+            let begin = begin_at(start, video);
             let opened = match provider.take() {
                 Some(p) => Ok(p),
                 None => {
@@ -1105,7 +1118,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
                         matte: &matte,
                         width: args.width,
                         size: fixed.or(Some(size)),
-                        start,
+                        start: begin,
                         matter: matter.take(),
                         gpu_edges: true,
                         hwdec: hwdec.clone(),
@@ -1124,7 +1137,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             let outcome = opened.and_then(|mut p| {
                 log::info!("playing {} ({} of {})", video.display(), index + 1, items.len());
                 let audio =
-                    cameo_audio::Audio::open(video, None, start, session.volume, session.muted).unwrap_or_else(|e| {
+                    cameo_audio::Audio::open(video, None, begin, session.volume, session.muted).unwrap_or_else(|e| {
                         log::warn!("playing without sound: {e:#}");
                         None
                     });
@@ -1428,17 +1441,21 @@ fn prepare(args: PrepareArgs) -> anyhow::Result<()> {
         }
         let start = Instant::now();
         let result = (|| -> anyhow::Result<()> {
-            // As playing would, so it's the same matte.
+            // As playing would, so it's the same matte: only its loop, for one on a loop.
+            let span = loops::get(video);
             let opts = OpenOptions {
                 matte: &matte,
                 width: args.width,
                 size: None,
-                start: 0.0,
+                start: span.map_or(0.0, |l| l.start),
                 matter: None,
                 gpu_edges: true,
                 hwdec: hwdec(&Settings::load()),
             };
-            let provider = open(video, opts)?;
+            let mut provider = open(video, opts)?;
+            if let Some(l) = span {
+                provider.set_loop(Some(l.frames(provider.info().fps)));
+            }
             let mut last = None;
             loop {
                 let Some(p) = provider.prepared()? else {

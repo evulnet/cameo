@@ -79,6 +79,8 @@ struct Shared {
 struct State {
     /// Where the player wants frames from (set on seek); taken by the producer.
     request: Option<u64>,
+    /// The part played on a loop: matting stops at its end, rather than the video's.
+    span: Option<(u64, u64)>,
     loading: bool,
     /// Since when `loading` has been set.
     loading_since: Option<Instant>,
@@ -252,11 +254,17 @@ impl Provider for Buffered {
         self.source.position()
     }
 
+    fn set_loop(&mut self, span: Option<(u64, u64)>) {
+        self.source.set_loop(span);
+        self.shared.state.lock().unwrap().span = span;
+        self.shared.wake.notify_all();
+    }
+
     fn readiness(&mut self, index: u64, lead: bool) -> anyhow::Result<Readiness> {
-        let (rate, waiting_rate, loading, error, end, refining) = {
+        let (rate, waiting_rate, loading, error, end, refining, span) = {
             let st = self.shared.state.lock().unwrap();
             let loading = st.loading.then(|| st.loading_since.map_or(Duration::ZERO, |t| t.elapsed()));
-            (st.planning_rate(), st.rate.fps(), loading, st.error.clone(), st.end, st.refining.clone())
+            (st.planning_rate(), st.rate.fps(), loading, st.error.clone(), st.end, st.refining.clone(), st.span)
         };
         self.waiting_for = None;
         if end.is_some_and(|e| index >= e) {
@@ -269,7 +277,12 @@ impl Provider for Buffered {
         {
             have = have.min(r.start.saturating_sub(index));
         }
-        let remaining = end.or(self.shared.total).map(|t| t.saturating_sub(index));
+        // On a loop, to its end: it goes round, already matted, after that.
+        let end_here = match span {
+            Some((_, b)) if index < b => Some(end.map_or(b, |e| e.min(b))),
+            _ => end.or(self.shared.total),
+        };
+        let remaining = end_here.map(|t| t.saturating_sub(index));
         if let Some(e) = error {
             // Without the producer, only what's cached can play.
             if have == 0 && remaining != Some(0) {
@@ -394,6 +407,18 @@ impl Provider for Buffered {
 
     fn prepared(&self) -> anyhow::Result<Option<Prepared>> {
         let st = self.shared.state.lock().unwrap();
+        if let Some((a, b)) = st.span {
+            // Only the loop: done once it's all matted, and gone back over.
+            let b = st.end.map_or(b, |e| e.min(b));
+            let frames = self.shared.cache.first_missing(a).min(b).saturating_sub(a);
+            let done = frames >= b.saturating_sub(a) && st.refining.is_none();
+            if let Some(e) = &st.error
+                && !done
+            {
+                anyhow::bail!("MatAnyone 2 failed: {e}");
+            }
+            return Ok(Some(Prepared { frames, total: Some(b.saturating_sub(a)), done }));
+        }
         // The producer always decodes to the end, so `end` is known once it's got there.
         let total = st.end.or(self.shared.total);
         let frames = self.shared.cache.len().min(total.unwrap_or(u64::MAX));
@@ -850,13 +875,23 @@ fn produce(
         }
         let Some(index) = next else { continue };
         let lead_in = index < warm_until;
-        if shared.state.lock().unwrap().end.is_some_and(|e| index >= e) {
+        let (end, span) = {
+            let st = shared.state.lock().unwrap();
+            (st.end, st.span)
+        };
+        let past_loop = span.is_some_and(|(_, b)| index >= b && !lead_in);
+        if end.is_some_and(|e| index >= e) || past_loop {
             if let Err(e) = flush(&mut running, &mut skipped, &mut rgb, &mut run_sent, to_refine)
                 .and_then(|_| finish(&mut running, &mut to_refine, run_start, &mut run_sent))
             {
                 break Err(e);
             }
-            next = None;
+            // On a loop, what of it is still to matte (playing round to it asks anyway).
+            next = span
+                .map(|(a, b)| (shared.cache.first_missing(a), b))
+                .filter(|(m, b)| m < b && end.is_none_or(|e| *m < e))
+                .map(|(m, _)| m);
+            seeded = false;
             continue;
         }
         let matted = |i: u64| shared.cache.contains(i) && !redo.contains(&i);
@@ -872,7 +907,10 @@ fn produce(
             continue;
         }
         if !seeded && !lead_in && refine_len > 0 && index > 0 {
-            let end = shared.state.lock().unwrap().end.or(shared.total);
+            let end = end.or(shared.total).map(|e| match span {
+                Some((_, b)) if index < b => e.min(b),
+                _ => e,
+            });
             let gap =
                 (index..index + refine_len).take_while(|i| end.is_none_or(|e| *i < e) && !matted(*i)).count() as u64;
             if gap < refine_len {
@@ -1486,11 +1524,12 @@ impl Matted {
     }
 }
 
-/// How much of `video` is matted, as it would be played on its own (frames of its own
-/// size). `Ok(None)` for none; an error if the cache is in use (by playback, or matting
-/// ahead) or the video can't be read.
+/// How much of `video` (or of its loop, `span`, played on one) is matted, as it would be
+/// played on its own (frames of its own size). `Ok(None)` for none; an error if the cache
+/// is in use (by playback, or matting ahead) or the video can't be read.
 pub fn matted(
     video: &Path,
+    span: Option<crate::loops::Loop>,
     cache_root: &Path,
     max_size: u32,
     half_rate: bool,
@@ -1502,17 +1541,27 @@ pub fn matted(
     let key =
         cache_key(video, &info, probe.retimed, max_size, half_rate && info.fps > HALF_RATE_ABOVE, memory, recover)?;
     let mut file = cache_root.join(key).join("alpha.cache");
-    let mut frames = cache::count(&file, info.width, info.height)?;
+    let range = span.map_or(0..u64::MAX, |l| {
+        let (a, b) = l.frames(info.fps);
+        a..b
+    });
+    let mut frames = cache::count_in(&file, info.width, info.height, range.clone())?;
     let half = half_rate && info.fps > HALF_RATE_ABOVE;
     if recover
         && frames.unwrap_or(0) == 0
         && let Some(plain) = finished_without_recover(video, &info, probe.retimed, max_size, half, memory, cache_root)?
     {
-        frames = cache::count(&plain, info.width, info.height)?;
+        frames = cache::count_in(&plain, info.width, info.height, range.clone())?;
         file = plain;
     }
     let Some(frames) = frames else { return Ok(None) };
-    Ok(Some(Matted { frames, total: read_end(&file).or(info.frames) }))
+    let total = read_end(&file).or(info.frames);
+    // On a loop, how many frames it has (up to where the video ends).
+    let total = match span {
+        Some(_) => Some(total.map_or(range.end, |t| t.min(range.end)).saturating_sub(range.start)),
+        None => total,
+    };
+    Ok(Some(Matted { frames, total }))
 }
 
 /// The per-user cache directory: `$CAMEO_CACHE`, or the platform's usual place.
@@ -1786,7 +1835,7 @@ mod tests {
         let file = cache_root.join(key).join("alpha.cache");
         let total = 25;
         let alpha = vec![0; w as usize * h as usize];
-        let matted = |recover| matted(&clip, &cache_root, 720, false, Memory::default(), recover).unwrap();
+        let matted = |recover| matted(&clip, None, &cache_root, 720, false, Memory::default(), recover).unwrap();
         {
             let cache = AlphaCache::open(&file, w, h).unwrap();
             for i in 0..total - 1 {

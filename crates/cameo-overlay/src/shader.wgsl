@@ -62,6 +62,9 @@ struct Params {
     text_box: vec3<f32>,
     // How much to sharpen the video after scaling it (`sharpened`), 0 (not at all) to 1.
     sharpen: f32,
+    // A loop's start and end on the seek bar (fractions; x < 0 for none), and its start
+    // alone while the end is still to be marked (negative for none).
+    loop_span: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -170,6 +173,7 @@ fn rounded_box(p: vec2<f32>, r: vec4<f32>, radius: f32) -> f32 {
 
 const ACCENT = vec3<f32>(0.45, 0.8, 1.0);
 const AMBER = vec3<f32>(1.0, 0.75, 0.3);
+const LOOP = vec3<f32>(0.45, 0.9, 0.55);
 
 // The seek bar on a dark backdrop: track, ready (matted) slices, played part, playhead,
 // and to its left a pause icon or a ring that fills up while buffering. Premultiplied.
@@ -201,6 +205,24 @@ fn seek_bar(p: vec2<f32>) -> vec4<f32> {
         c = over(rgba(vec3<f32>(1.0), 0.2 + 0.35 * ready), c);
         if t <= params.progress {
             c = over(rgba(accent, 0.95), c);
+        }
+        let span = params.loop_span;
+        if span.x >= 0.0 && t >= span.x && t <= span.y {
+            c = over(rgba(LOOP, 0.45), c);
+        }
+    }
+    {
+        // The loop's ends (or its start, marked): handles reaching above and below.
+        let span = params.loop_span;
+        let at = vec3<f32>(span.x, span.y, span.z);
+        let on = vec3<f32>(f32(span.x >= 0.0), f32(span.x >= 0.0), f32(span.z >= 0.0));
+        for (var i = 0; i < 3; i++) {
+            if on[i] > 0.5 {
+                let x = mix(b.x, b.z, clamp(at[i], 0.0, 1.0));
+                let handle = vec4<f32>(x - h * 0.3, b.y - h * 0.9, x + h * 0.3, b.w + h * 0.9);
+                let d = rounded_box(p, handle, h * 0.3);
+                c = over(rgba(LOOP, 1.0 - smoothstep(-0.5, 0.5, d)), c);
+            }
         }
     }
     {

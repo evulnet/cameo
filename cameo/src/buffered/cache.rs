@@ -214,6 +214,11 @@ impl Inner {
 /// there's none for frames of this size. An error if it's in use (on Windows, where the
 /// lock keeps others from reading).
 pub fn count(path: &Path, width: u32, height: u32) -> anyhow::Result<Option<u64>> {
+    count_in(path, width, height, 0..u64::MAX)
+}
+
+/// How many of frames `range` are in the cache at `path` (see [`count`]).
+pub fn count_in(path: &Path, width: u32, height: u32, range: std::ops::Range<u64>) -> anyhow::Result<Option<u64>> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -241,7 +246,7 @@ pub fn count(path: &Path, width: u32, height: u32) -> anyhow::Result<Option<u64>
         if i >= seen.len() {
             seen.resize(i + 1, false);
         }
-        if !std::mem::replace(&mut seen[i], true) {
+        if !std::mem::replace(&mut seen[i], true) && range.contains(&frame) {
             n += 1;
         }
         reader.seek_relative(len as i64)?;

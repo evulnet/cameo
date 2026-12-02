@@ -107,6 +107,9 @@ struct Launcher {
     /// What's playing (from whichever player), as of when it was last looked at.
     now_playing: Option<crate::now_playing::NowPlaying>,
     now_playing_at: Instant,
+    /// Videos' loops (see `loops`), and when loops.toml was changed, to see it change.
+    loops: std::collections::BTreeMap<PathBuf, crate::loops::Loop>,
+    loops_changed: Option<std::time::SystemTime>,
     /// How tall what's under the playlist was, last frame.
     below_list: f32,
     about: About,
@@ -204,12 +207,14 @@ impl MatteStatus {
                             st.of = of;
                         }
                     }
+                    let loops = crate::loops::all();
                     for entry in &job.entries {
                         let videos = playlist::expand(std::slice::from_ref(entry)).unwrap_or_default();
                         s.lock().unwrap().videos.insert(entry.clone(), videos.clone());
                         for v in videos {
                             let (size, half, memory, recover) = (job.max_size, job.half_rate, job.memory, job.recover);
-                            if let Ok(m) = buffered::matted(&v, &job.cache_root, size, half, memory, recover) {
+                            let span = loops.get(&v).copied();
+                            if let Ok(m) = buffered::matted(&v, span, &job.cache_root, size, half, memory, recover) {
                                 s.lock().unwrap().matted.insert(v, m);
                             }
                         }
@@ -377,6 +382,8 @@ impl Launcher {
             // Known from the start: matting ahead mustn't start on what's playing elsewhere.
             now_playing: crate::now_playing::read(),
             now_playing_at: Instant::now(),
+            loops: crate::loops::all(),
+            loops_changed: loops_changed(),
             guide: first.then(|| guide::Guide::new(MatteKind::Rvm, playlist_empty, false)),
             below_list: 60.0,
             about: About::default(),
@@ -557,6 +564,13 @@ impl Launcher {
     }
 
     /// Where matting ahead has got: the video it's on, and how much of that is done.
+    /// Reads the videos' loops again, and how much of each is matted (only the loop is).
+    fn reload_loops(&mut self) {
+        self.loops_changed = loops_changed();
+        self.loops = crate::loops::all();
+        self.status.refresh();
+    }
+
     fn live_progress(&self) -> Option<(PathBuf, Matted)> {
         let render = self.render.as_ref().filter(|r| r.output.is_none())?;
         let [n, total, item, _] = *render.progress.lock().unwrap();
@@ -688,7 +702,11 @@ impl Launcher {
                             path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
                         let name = if path.is_dir() { format!("📁 {name}") } else { name };
                         let video = path.is_file() && is_video(path);
-                        let row = RowInfo { i, video, ma2, ma2_ready, busy, playing };
+                        let looped = self.loops.get(path).copied().filter(|_| video);
+                        let playing_this =
+                            self.now_playing.as_ref().is_some_and(|np| np.video.as_deref() == Some(path.as_path()));
+                        let row =
+                            RowInfo { i, video, ma2, ma2_ready, busy, playing, looped: looped.is_some(), playing_this };
                         // The buttons and status on the right; the name has the rest.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("🗙").on_hover_text("Remove from the list").clicked() {
@@ -705,6 +723,13 @@ impl Launcher {
                             if ma2 {
                                 let live = live.as_ref().map(|(v, m)| (v.as_path(), *m));
                                 status_ui(ui, self.status.entry(path, live));
+                            }
+                            if let Some(l) = looped {
+                                let (a, b) = (crate::player::format_time(l.start), crate::player::format_time(l.end));
+                                ui.weak(format!("🔁 {a}–{b}")).on_hover_text(format!(
+                                    "Plays {a} to {b} on a loop. B in the player stops it (or sets another); the ☰ \
+                                     menu clears it"
+                                ));
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let response = ui
@@ -775,6 +800,10 @@ impl Launcher {
                 self.start_render(&entry);
             }
             RowAction::ShowInFolder => show_in_folder(&entry),
+            RowAction::ClearLoop => {
+                crate::loops::set(&entry, None);
+                self.reload_loops();
+            }
         }
     }
 
@@ -793,6 +822,16 @@ impl Launcher {
 
             ui.label("Repeat");
             ui.checkbox(&mut s.looping, "Start again at the end");
+            ui.end_row();
+
+            ui.label("Loops");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.loop_quiet, "Without sound")
+                    .on_hover_text("A loop (B in the player, at its start and again at its end) plays muted until you unmute it (M)");
+                ui.checkbox(&mut s.loop_fade, "Fade round").on_hover_text(
+                    "Fade the end of a loop into its start, rather than cut (it ends where it looks most like its start anyway)",
+                );
+            });
             ui.end_row();
 
             ui.label("Stands");
@@ -2058,6 +2097,7 @@ enum RowAction {
     MatteAhead,
     Save,
     ShowInFolder,
+    ClearLoop,
 }
 
 /// What a row's menu needs to know.
@@ -2070,6 +2110,14 @@ struct RowInfo {
     /// Saving or matting ahead already.
     busy: bool,
     playing: bool,
+    /// It plays part of itself on a loop; it's what's playing.
+    looped: bool,
+    playing_this: bool,
+}
+
+/// When loops.toml last changed.
+fn loops_changed() -> Option<std::time::SystemTime> {
+    std::fs::metadata(crate::loops::path()).and_then(|m| m.modified()).ok()
 }
 
 /// A playlist row's menu (its ⋯ button, and right-click).
@@ -2107,6 +2155,15 @@ fn row_menu(ui: &mut egui::Ui, row: &RowInfo, action: &mut Option<(usize, RowAct
         .clicked()
     {
         pick(RowAction::Save);
+    }
+    if row.looped
+        && ui
+            .add_enabled(!row.playing_this, egui::Button::new("🔁  Clear loop"))
+            .on_hover_text("Play the whole video again, not just its loop")
+            .on_disabled_hover_text("It's playing: press B in the player to stop looping")
+            .clicked()
+    {
+        pick(RowAction::ClearLoop);
     }
     ui.separator();
     if ui.button("Show in folder").clicked() {
@@ -2323,6 +2380,10 @@ impl eframe::App for Launcher {
         if self.now_playing_at.elapsed() >= Duration::from_millis(500) {
             self.now_playing = crate::now_playing::read();
             self.now_playing_at = Instant::now();
+            // A loop set or cleared while playing.
+            if loops_changed() != self.loops_changed {
+                self.reload_loops();
+            }
         }
         self.poll_setup();
         self.start_queued_setup();

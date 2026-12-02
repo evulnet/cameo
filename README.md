@@ -139,6 +139,8 @@ it plays.
 | Up / Down, or Ctrl + wheel | Make the subject bigger / smaller; remembered, as Size in the launcher |
 | M | Mute |
 | R, or click the repeat icon | Repeat on / off |
+| B | Loop part of the video (A-B repeat): press at its start, again at its end, and again to stop looping (see below) |
+| Drag either end of the loop on the seek bar | Move it |
 | N / P, or the media keys | Next / previous video (P restarts the video if it's past 3 s) |
 | S | Save a screengrab of the subject: a PNG with transparency, cropped to them, in Pictures/Cameo (`--snapshot-dir`, or Screengrabs in the launcher) |
 | Double-click the subject | Show the seek bar and volume for a few seconds (they stay up while the mouse is over them) |
@@ -148,6 +150,20 @@ it plays.
 | Esc or the hotkey, or click anywhere else | Unfocus |
 | O, or ⚙ at the end of the seek bar | Bring up the launcher: the open one, or a new one (only one is open at a time; opening it again brings that one to the front) |
 | Q | Quit (or Ctrl+C in the terminal) |
+
+### Loop part of a video
+
+Press **B** where the part you want starts and again where it ends (half a second at least):
+from then on only that part plays, round and round, so a few seconds of someone waving
+becomes a companion that idles on your desktop. The seek bar shows the loop in green, with
+handles at its ends to drag. Its end moves (by up to half a second) to the frame that looks
+most like its start, and the end fades into the start (**Fade round**, in Options >
+Playback), so going round is smooth. It plays without sound until you press **M**
+(**Without sound**, there too). Each video remembers its loop, and starts on it next time.
+In the launcher it shows as 🔁 with its times, and its ☰ menu has **Clear loop**; press B
+again while it plays to stop it. With MatAnyone 2 only the loop is matted, matting ahead
+too. Repeat doesn't apply while a video loops part of itself; **Next** goes on to the next
+video as usual.
 
 `--interactive` makes the whole window take the mouse instead. `--start 1:30` starts part-way
 in, and `--volume 50` / `--mute` set the sound.
@@ -550,6 +566,7 @@ playback reads them from there.
 - [x] Decoded frames straight into the overlay's GPU memory (NVDEC, VideoToolbox), and into RVM (NVDEC)
 - [ ] The same on Linux (VA-API)
 - [x] Multi-monitor placement and per-monitor DPI
+- [x] Loop part of a video (A-B repeat), with a smooth way round
 
 ## License
 

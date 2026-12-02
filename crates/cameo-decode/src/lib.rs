@@ -254,6 +254,9 @@ pub struct FfmpegSource {
     standby: Option<(u64, Decoding)>,
     /// Gave the end (its reader is gone), so gives it again until a seek.
     ended: bool,
+    /// The part of the video played on a loop (frames `.0..1`): its start is decoded
+    /// ahead near its end, as the beginning is with `loop_ahead`.
+    span: Option<(u64, u64)>,
 }
 
 /// Whether a video has its own alpha channel, and the decoder that keeps it.
@@ -346,6 +349,7 @@ impl FfmpegSource {
             on_nvdec,
             switched: false,
             standby: None,
+            span: None,
             ended: false,
         })
     }
@@ -424,19 +428,40 @@ impl FfmpegSource {
         false
     }
 
-    /// With `loop_ahead`, starts ffmpeg from the first frame once the end is near.
-    fn ready_to_loop(&mut self) {
-        let near = |total: u64| self.frame_index + (self.info.fps * LOOP_AHEAD_SECS) as u64 >= total;
-        if !self.opts.loop_ahead
-            || self.standby.is_some()
-            || self.frame_index == 0
-            || !self.info.frames.is_some_and(near)
-        {
+    /// Plays frames `span.0..span.1` on a loop (or, with `None`, the whole video): going
+    /// back to its start from near its end is instant, with `loop_ahead`.
+    pub fn set_loop(&mut self, span: Option<(u64, u64)>) {
+        if span == self.span {
             return;
         }
-        match spawn(&self.path, &self.opts, &self.info, 0, &self.plan) {
-            Ok(ready) => self.standby = Some((0, ready)),
-            Err(e) => log::debug!("couldn't start decoding the beginning ahead: {e}"),
+        self.span = span;
+        // What was started ahead to go back to (behind here; NVDEC's is ahead) is for the old one.
+        if let Some((at, _)) = &self.standby
+            && *at < self.frame_index
+            && let Some((_, mut d)) = self.standby.take()
+        {
+            d.stop();
+        }
+    }
+
+    /// With `loop_ahead`, starts ffmpeg from the first frame (or the loop's start) once
+    /// the end (or the loop's) is near.
+    fn ready_to_loop(&mut self) {
+        let (back, end) = match self.span {
+            Some((a, b)) => (a, Some(b)),
+            None => (0, self.info.frames),
+        };
+        let near = |end: u64| {
+            self.frame_index > back
+                && self.frame_index < end
+                && self.frame_index + (self.info.fps * LOOP_AHEAD_SECS) as u64 >= end
+        };
+        if !self.opts.loop_ahead || self.standby.is_some() || !end.is_some_and(near) {
+            return;
+        }
+        match spawn(&self.path, &self.opts, &self.info, back, &self.plan) {
+            Ok(ready) => self.standby = Some((back, ready)),
+            Err(e) => log::debug!("couldn't start decoding ahead to go back to: {e}"),
         }
     }
 }
@@ -1628,7 +1653,16 @@ mod tests {
             // Elsewhere, it's started afresh.
             src.seek(5).unwrap();
             assert_eq!(src.position(), 5);
-            assert!(src.next_frame().unwrap().is_some());
+            let loop_start = pixels(src.next_frame().unwrap().unwrap());
+            // On a loop (frames 5..15), its start is started ahead near its end instead.
+            src.set_loop(Some((5, 15)));
+            while src.position() < 15 {
+                src.next_frame().unwrap().unwrap();
+            }
+            assert!(matches!(src.standby, Some((5, _))), "the loop's start wasn't started ahead");
+            src.seek(5).unwrap();
+            assert!(src.standby.is_none());
+            assert!(pixels(src.next_frame().unwrap().unwrap()) == loop_start, "not the loop's start");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

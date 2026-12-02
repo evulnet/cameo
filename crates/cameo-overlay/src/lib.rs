@@ -15,6 +15,7 @@ mod cursor;
 mod desktop;
 pub use desktop::{Screen, screens};
 mod edges;
+mod fade;
 pub use edges::EdgeOptions;
 mod gpu;
 mod shadow;
@@ -198,6 +199,10 @@ pub enum Control {
     Moved(i32, i32),
     /// Bring up the launcher (the ⚙ by the seek bar, or O).
     OpenLauncher,
+    /// B: mark where a loop starts, then where it ends; again to stop looping.
+    MarkLoop,
+    /// A loop's ends dragged on the seek bar: its start and end, as fractions of the video.
+    SetLoop(f64, f64),
 }
 
 /// Playback state shown in the seek bar.
@@ -221,6 +226,10 @@ pub struct PlaybackStatus {
     pub seconds: f64,
     /// What buffering is waiting for, shown with the spinner or seek bar while it does.
     pub message: Option<String>,
+    /// The loop playback keeps to: its start and end, as fractions of the video.
+    pub loop_span: Option<(f32, f32)>,
+    /// A loop's start, marked, while its end is still to be.
+    pub loop_mark: Option<f32>,
 }
 
 pub enum OverlayEvent {
@@ -387,6 +396,9 @@ const VOLUME_STEP: f32 = 0.05;
 enum Drag {
     Seek,
     Volume,
+    /// A loop's start or end, on the seek bar.
+    LoopStart,
+    LoopEnd,
 }
 
 struct App {
@@ -1230,6 +1242,8 @@ impl App {
             flash: self.flash_until.is_some_and(|t| Instant::now() < t),
             feet: self.feet,
             video: self.window.as_ref().map_or([0.0; 4], |w| video_rect(w.inner_size(), self.pad)),
+            loop_span: self.status.loop_span,
+            loop_mark: self.status.loop_mark,
         };
         if ui != self.ui {
             self.ui = ui;
@@ -1289,6 +1303,7 @@ impl App {
             }
             Key::Character(c) if c.eq_ignore_ascii_case("m") => Control::ToggleMute,
             Key::Character(c) if c.eq_ignore_ascii_case("r") => Control::ToggleLoop,
+            Key::Character(c) if c.eq_ignore_ascii_case("b") => Control::MarkLoop,
             Key::Character(c) if c.eq_ignore_ascii_case("o") => Control::OpenLauncher,
             Key::Character(c) if c.eq_ignore_ascii_case("n") => Control::Next,
             Key::Character(c) if c.eq_ignore_ascii_case("p") => Control::Previous,
@@ -1335,7 +1350,9 @@ impl App {
                 self.status.looping = !self.status.looping;
                 self.seek_until = Some(now + SEEK_LINGER);
             }
-            Control::Next | Control::Previous => self.seek_until = Some(now + SEEK_LINGER),
+            Control::Next | Control::Previous | Control::MarkLoop | Control::SetLoop(..) => {
+                self.seek_until = Some(now + SEEK_LINGER)
+            }
             Control::TogglePause | Control::Resized(_) | Control::Moved(..) | Control::OpenLauncher => {}
         }
         (self.controls)(c);
@@ -1498,6 +1515,10 @@ impl App {
         match cursor {
             Some(p) if self.on_cog(p) => self.control(Control::OpenLauncher),
             Some(p) if self.on_loop_icon(p) => self.control(Control::ToggleLoop),
+            Some(p) if let Some(end) = self.on_loop_handle(p) => {
+                self.drag = Some(end);
+                self.preview_loop(p);
+            }
             Some(p) if self.on_bar(p) => {
                 self.drag = Some(Drag::Seek);
                 self.preview_seek(p);
@@ -1553,6 +1574,39 @@ impl App {
     /// Move the playhead under the mouse while scrubbing; seek on release.
     fn preview_seek(&mut self, p: PhysicalPosition<f64>) {
         self.status.progress = self.bar_fraction(p) as f32;
+        self.refresh_ui();
+    }
+
+    /// Which end of the loop (if any) a press at `p` takes hold of: one within a bar's
+    /// height or so of it, on the seek bar.
+    fn on_loop_handle(&self, p: PhysicalPosition<f64>) -> Option<Drag> {
+        let (start, end) = self.status.loop_span?;
+        if !self.on_bar(p) {
+            return None;
+        }
+        let [x0, y0, x1, y1] = self.bar_rect();
+        let x = |f: f32| x0 + (x1 - x0) * f;
+        let reach = (y1 - y0) * 1.5;
+        let (ds, de) = ((p.x as f32 - x(start)).abs(), (p.x as f32 - x(end)).abs());
+        match (ds <= reach, de <= reach) {
+            (true, true) => Some(if ds <= de { Drag::LoopStart } else { Drag::LoopEnd }),
+            (true, false) => Some(Drag::LoopStart),
+            (false, true) => Some(Drag::LoopEnd),
+            _ => None,
+        }
+    }
+
+    /// Moves the end of the loop being dragged to `p`, to show (it's set when let go). The
+    /// ends keep a little apart.
+    fn preview_loop(&mut self, p: PhysicalPosition<f64>) {
+        let Some((start, end)) = self.status.loop_span else { return };
+        let f = self.bar_fraction(p) as f32;
+        let gap = 0.002;
+        self.status.loop_span = Some(match self.drag {
+            Some(Drag::LoopStart) => (f.min(end - gap).max(0.0), end),
+            Some(Drag::LoopEnd) => (start, f.max(start + gap).min(1.0)),
+            _ => return,
+        });
         self.refresh_ui();
     }
 }
@@ -1614,10 +1668,12 @@ impl ApplicationHandler<OverlayEvent> for App {
                     (_, false) => self.buffering_since = None,
                     _ => {}
                 }
+                let span = self.status.loop_span;
                 self.status = status;
                 match self.drag {
                     Some(Drag::Seek) => self.status.progress = progress,
                     Some(Drag::Volume) => self.status.volume = volume,
+                    Some(Drag::LoopStart | Drag::LoopEnd) => self.status.loop_span = span,
                     None => {}
                 }
                 self.refresh_ui();
@@ -1664,6 +1720,7 @@ impl ApplicationHandler<OverlayEvent> for App {
                 self.cursor = Some(position);
                 match self.drag {
                     Some(Drag::Seek) => self.preview_seek(position),
+                    Some(Drag::LoopStart | Drag::LoopEnd) => self.preview_loop(position),
                     Some(Drag::Volume) => {
                         self.control(Control::SetVolume(fraction(self.volume_rect(), position) as f32))
                     }
@@ -1687,11 +1744,15 @@ impl ApplicationHandler<OverlayEvent> for App {
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => self.mouse_down(),
                 ElementState::Released if self.drag.is_some() => {
-                    if self.drag.take() == Some(Drag::Seek)
-                        && let Some(p) = self.cursor
-                    {
-                        let fraction = self.bar_fraction(p);
-                        self.control(Control::SeekTo(fraction));
+                    match self.drag.take() {
+                        Some(Drag::Seek) if let Some(p) = self.cursor => {
+                            let fraction = self.bar_fraction(p);
+                            self.control(Control::SeekTo(fraction));
+                        }
+                        Some(Drag::LoopStart | Drag::LoopEnd) if let Some((a, b)) = self.status.loop_span => {
+                            self.control(Control::SetLoop(a as f64, b as f64));
+                        }
+                        _ => {}
                     }
                     self.poll_cursor();
                 }
@@ -1775,6 +1836,8 @@ fn help_rows(hotkey: Option<&str>) -> Vec<(String, String)> {
         ("Up / Down, Ctrl + wheel", "Bigger / smaller (remembered)"),
         ("M", "Mute"),
         ("R", "Repeat on / off"),
+        ("B", "Loop part (A-B): at its start, again at its end; again to stop"),
+        ("Drag a loop's end", "Move it"),
         ("N / P", "Next / previous video"),
         ("S", "Save a screengrab"),
         ("O or ⚙", "Open the launcher (settings, playlist)"),
