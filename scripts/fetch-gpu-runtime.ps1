@@ -1,6 +1,7 @@
 # Downloads the NVIDIA runtime DLLs that ONNX Runtime's CUDA and TensorRT providers need
 # (CUDA 13, cuDNN 9, TensorRT 10) into .\gpu-runtime, without installing anything system-wide.
-# cameo looks for that folder next to cameo.exe or in the current directory.
+# cameo looks for that folder next to cameo.exe, in the current directory or in its data
+# folder (%LOCALAPPDATA%\cameo, where the launcher's "Get NVIDIA libraries" puts it).
 #
 # The DLLs come from NVIDIA's official Python wheels (zip files), from PyPI and pypi.nvidia.com.
 # About 2.8 GB to download. NVIDIA's licenses apply to these files; don't redistribute them.
@@ -17,7 +18,6 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 # Versions matching the ONNX Runtime 1.31 build that the ort crate downloads.
 $packages = @(
-    @{ Name = "nvidia-cuda-runtime"; Version = "13.5.37" },
     @{ Name = "nvidia-cublas"; Version = "13.10.0.20" },
     @{ Name = "nvidia-cufft"; Version = "12.5.0.14" },
     @{ Name = "nvidia-curand"; Version = "10.4.5.25" },
@@ -27,6 +27,8 @@ $packages = @(
 if (-not $NoTensorRT) {
     $packages += @{ Name = "tensorrt-cu13-libs"; Version = "10.16.1.11"; Index = "https://pypi.nvidia.com" }
 }
+# Last: cameo takes the folder to be complete once cudart64_13.dll is there.
+$packages += @{ Name = "nvidia-cuda-runtime"; Version = "13.5.37" }
 
 function Get-Wheel($pkg) {
     if ($pkg.Index) {

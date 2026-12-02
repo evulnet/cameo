@@ -177,7 +177,10 @@ target/release/cameo bench my-video.mp4 --accel tensorrt --model models/<special
 ### NVIDIA libraries on Windows
 
 CUDA and TensorRT need CUDA 13, cuDNN 9 and TensorRT 10 DLLs. Rather than installing
-the CUDA toolkit, fetch just the DLLs (~2.8 GB, from NVIDIA's official Python wheels):
+the CUDA toolkit, cameo fetches just the DLLs (~2.8 GB, from NVIDIA's official Python
+wheels): on a PC with an NVIDIA card and without them, the launcher shows **Get NVIDIA
+libraries** under the matting options, which puts them in `%LOCALAPPDATA%\cameo\gpu-runtime`.
+New videos then play with TensorRT (or CUDA). By hand, or when building:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\fetch-gpu-runtime.ps1
@@ -186,9 +189,9 @@ cargo build --release --features tensorrt,cuda,directml
 ```
 
 That creates `gpu-runtime\`. Cameo finds it in the current directory, next to `cameo.exe`
-or in its data folder (`%LOCALAPPDATA%\cameo\gpu-runtime`, for the Store version: add
-`-Dest "$env:LOCALAPPDATA\cameo\gpu-runtime"`), or set `CAMEO_GPU_RUNTIME`. RTX 50-series (Blackwell) cards need CUDA 12.8 or newer, so
-older system-wide CUDA installs won't do.
+or in its data folder (`%LOCALAPPDATA%\cameo\gpu-runtime`, where the launcher puts it), or
+set `CAMEO_GPU_RUNTIME`. RTX 50-series (Blackwell) cards need CUDA 12.8 or newer, so older
+system-wide CUDA installs won't do.
 
 ### Microsoft Store build
 

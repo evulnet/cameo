@@ -24,8 +24,8 @@ Only to download software you ask for, or to check for a new version:
   of Cameo is the newest. You can turn this off in About.
 - **Videos from websites** (not in Cameo Player). If you paste a link, Cameo downloads that
   video with yt-dlp, which it first downloads from GitHub with Deno.
-- **NVIDIA libraries** (optional). `scripts/fetch-gpu-runtime.ps1`, which you run yourself,
-  downloads them from pypi.org and pypi.nvidia.com.
+- **NVIDIA libraries** (optional, Windows). "Get NVIDIA libraries" in the launcher (or
+  `scripts/fetch-gpu-runtime.ps1`) downloads them from pypi.org and pypi.nvidia.com.
 
 These are ordinary downloads. Those sites see what any download sends them, such as your IP
 address, and their own privacy policies apply. Cameo sends them nothing else.

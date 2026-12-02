@@ -62,8 +62,8 @@ struct Launcher {
     status: MatteStatus,
     /// What the MatAnyone 2 environment has to run faster with, for its Python.
     speedups: Option<(PathBuf, ma2::Speedups)>,
-    /// Setting up only TensorRT (for an environment that's set up already).
-    setup_tensorrt: bool,
+    /// Whether to offer the NVIDIA libraries (looked at once, and after getting them).
+    gpu_runtime_missing: Option<bool>,
     /// How tall what's under the playlist was, last frame.
     below_list: f32,
     about: About,
@@ -247,15 +247,36 @@ fn render_log() -> PathBuf {
     settings::config_dir().join("save-transparent.log")
 }
 
-/// A running `setup-matanyone2`, and what it has printed.
+/// A running setup script, and what it has printed.
 struct Setup {
+    kind: SetupKind,
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
     started: Instant,
 }
 
-fn setup_log() -> PathBuf {
-    settings::config_dir().join("setup-matanyone2.log")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupKind {
+    Matanyone2,
+    /// Only TensorRT, for a MatAnyone 2 environment that's set up already.
+    Ma2Tensorrt,
+    /// The NVIDIA libraries for RVM's CUDA and TensorRT (scripts/fetch-gpu-runtime.ps1).
+    GpuRuntime,
+}
+
+impl SetupKind {
+    fn doing(self) -> &'static str {
+        match self {
+            Self::Matanyone2 => "Setting up MatAnyone 2",
+            Self::Ma2Tensorrt => "Adding TensorRT",
+            Self::GpuRuntime => "Getting the NVIDIA libraries",
+        }
+    }
+
+    fn log(self) -> PathBuf {
+        let name = if self == Self::GpuRuntime { "fetch-gpu-runtime.log" } else { "setup-matanyone2.log" };
+        settings::config_dir().join(name)
+    }
 }
 
 const STANDS: &[(&str, &str)] = &[
@@ -285,7 +306,7 @@ impl Launcher {
             saved_video: None,
             status: MatteStatus::new(ctx),
             speedups: None,
-            setup_tensorrt: false,
+            gpu_runtime_missing: None,
             below_list: 60.0,
             about: About::default(),
             // The Store keeps its version up to date.
@@ -766,8 +787,15 @@ impl Launcher {
     }
 
     /// Sets up MatAnyone 2 (carrying on from where it got to), adding TensorRT with `tensorrt`.
-    fn start_setup(&mut self, tensorrt: bool) {
-        let mut command = match ma2::setup_command(None) {
+    fn start_setup(&mut self, kind: SetupKind) {
+        if self.setup.is_some() {
+            return;
+        }
+        let command = match kind {
+            SetupKind::GpuRuntime => crate::fetch_gpu_runtime_command(),
+            _ => ma2::setup_command(None),
+        };
+        let mut command = match command {
             Ok(c) => c,
             Err(e) => {
                 self.message = Some((format!("{e:#}"), true));
@@ -775,7 +803,7 @@ impl Launcher {
             }
         };
         cameo_core::no_console(&mut command);
-        if tensorrt {
+        if kind == SetupKind::Ma2Tensorrt {
             command.env("CAMEO_SETUP_TENSORRT", "1");
         }
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -798,8 +826,7 @@ impl Launcher {
             });
         }
         self.message = None;
-        self.setup_tensorrt = tensorrt;
-        self.setup = Some(Setup { child, lines, started: Instant::now() });
+        self.setup = Some(Setup { kind, child, lines, started: Instant::now() });
     }
 
     /// Asks where to save `video` with its background removed, and starts on it.
@@ -1126,39 +1153,36 @@ impl Launcher {
         // Give the readers a moment to get the last lines.
         std::thread::sleep(Duration::from_millis(100));
         let lines = setup.lines.lock().unwrap().join("\n");
-        let _ = std::fs::write(setup_log(), &lines);
-        let what = if self.setup_tensorrt { "Adding TensorRT" } else { "Setting up MatAnyone 2" };
+        let kind = setup.kind;
+        let _ = std::fs::write(kind.log(), &lines);
         self.message = Some(if status.is_some_and(|s| s.success()) {
-            let done = if self.setup_tensorrt {
-                "TensorRT is added: for each new video size, it builds what it needs in the background for a few minutes, then plays fastest."
-            } else {
-                "MatAnyone 2 is set up."
+            let done = match kind {
+                SetupKind::Ma2Tensorrt => {
+                    "TensorRT is added: for each new video size, it builds what it needs in the background for a few minutes, then plays fastest."
+                }
+                SetupKind::Matanyone2 => "MatAnyone 2 is set up.",
+                SetupKind::GpuRuntime => {
+                    "The NVIDIA libraries are in place: Automatic now uses TensorRT (or CUDA). The first video of each size takes a little longer to start."
+                }
             };
             (done.into(), false)
         } else {
-            (format!("{what} failed; see {}", setup_log().display()), true)
+            (format!("{} failed; see {}", kind.doing(), kind.log().display()), true)
         });
         self.setup = None;
         // Look again at what it has.
         self.speedups = None;
+        self.gpu_runtime_missing = None;
     }
 
     /// Setting up MatAnyone 2, or that it's ready.
     fn ma2_setup_ui(&mut self, ui: &mut egui::Ui) {
-        if let Some(setup) = &mut self.setup {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                let secs = setup.started.elapsed().as_secs();
-                let what = if self.setup_tensorrt { "Adding TensorRT" } else { "Setting up MatAnyone 2" };
-                ui.label(format!("{what}… {}:{:02}", secs / 60, secs % 60));
-                if ui.button("Cancel").clicked() {
-                    kill_tree(&mut setup.child);
-                }
-            });
-            let last = setup.lines.lock().unwrap().last().cloned().unwrap_or_default();
-            ui.add(egui::Label::new(egui::RichText::new(last).weak().small()).truncate());
+        if self.setup.as_ref().is_some_and(|s| s.kind != SetupKind::GpuRuntime) {
+            self.setup_progress_ui(ui);
             return;
         }
+        // Not while it's getting the NVIDIA libraries.
+        let idle = self.setup.is_none();
         let s = &self.settings;
         if let Some(env) = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()) {
             let ours = s.ma2_python.is_none();
@@ -1176,14 +1200,14 @@ impl Launcher {
             if ours && speedups.cuda && !speedups.tensorrt && !cfg!(target_os = "macos") {
                 ui.horizontal(|ui| {
                     if ui
-                        .button("Add TensorRT")
+                        .add_enabled(idle, egui::Button::new("Add TensorRT"))
                         .on_hover_text(
                             "Downloads NVIDIA TensorRT (about 3 GB) so MatAnyone 2 runs fastest: about a third faster than compiled. \
                              The first video of each size takes a minute or two to get ready; after that it starts in seconds.",
                         )
                         .clicked()
                     {
-                        self.start_setup(true);
+                        self.start_setup(SetupKind::Ma2Tensorrt);
                     }
                     ui.label(egui::RichText::new("about 3 GB, for the most speed").weak().small());
                 });
@@ -1191,14 +1215,55 @@ impl Launcher {
             return;
         }
         ui.horizontal(|ui| {
-            let button = ui.button("Set up MatAnyone 2").on_hover_text(format!(
+            let button = ui.add_enabled(idle, egui::Button::new("Set up MatAnyone 2")).on_hover_text(format!(
                 "Downloads Python, PyTorch, MatAnyone 2 and its weights (about 6 GB) into {}. \
                  MatAnyone 2 is for non-commercial use only (NTU S-Lab License 1.0).",
                 ma2::default_dir().display()
             ));
             ui.label(egui::RichText::new("Not set up yet (about 6 GB); until then RVM plays instead.").weak().small());
             if button.clicked() {
-                self.start_setup(false);
+                self.start_setup(SetupKind::Matanyone2);
+            }
+        });
+    }
+
+    /// How the running setup is getting on, with a button to stop it.
+    fn setup_progress_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(setup) = &mut self.setup else { return };
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let secs = setup.started.elapsed().as_secs();
+            ui.label(format!("{}… {}:{:02}", setup.kind.doing(), secs / 60, secs % 60));
+            if ui.button("Cancel").clicked() {
+                kill_tree(&mut setup.child);
+            }
+        });
+        let last = setup.lines.lock().unwrap().last().cloned().unwrap_or_default();
+        ui.add(egui::Label::new(egui::RichText::new(last).weak().small()).truncate());
+    }
+
+    /// Getting the NVIDIA libraries RVM's CUDA and TensorRT need, if they're missing.
+    fn gpu_runtime_ui(&mut self, ui: &mut egui::Ui) {
+        if self.setup.as_ref().is_some_and(|s| s.kind == SetupKind::GpuRuntime) {
+            self.setup_progress_ui(ui);
+            return;
+        }
+        if !*self.gpu_runtime_missing.get_or_insert_with(crate::gpu_runtime_missing)
+            || !matches!(self.settings.accel, Accel::Auto | Accel::Cuda | Accel::Tensorrt)
+        {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let button =
+                ui.add_enabled(self.setup.is_none(), egui::Button::new("Get NVIDIA libraries")).on_hover_text(format!(
+                    "Downloads NVIDIA's CUDA, cuDNN and TensorRT libraries (about 2.8 GB) from pypi.org and \
+                     pypi.nvidia.com into {}, so RVM runs on CUDA or TensorRT: several times faster than DirectML \
+                     with the models made for 1080p and 720p. NVIDIA's licenses apply to them.",
+                    crate::gpu_runtime_default_dir().display()
+                ));
+            ui.label(egui::RichText::new("about 2.8 GB; until then DirectML plays").weak().small());
+            if button.clicked() {
+                self.start_setup(SetupKind::GpuRuntime);
             }
         });
     }
@@ -1284,6 +1349,10 @@ impl Launcher {
             ui.add_space(4.0);
             self.ma2_setup_ui(ui);
         }
+        if self.settings.matte == MatteKind::Rvm {
+            ui.add_space(4.0);
+            self.gpu_runtime_ui(ui);
+        }
     }
 
     /// What most people never need to change.
@@ -1343,7 +1412,7 @@ impl Launcher {
             if s.accel == Accel::Tensorrt && !made_for_one_size(&s.model) {
                 ui.label("");
                 ui.label(
-                    egui::RichText::new("TensorRT needs a model made for one resolution (scripts/prepare_model.py).")
+                    egui::RichText::new("TensorRT needs a model made for one resolution: cameo has ones for 1080p and 720p videos (scripts/prepare_model.py makes others).")
                         .weak()
                         .small(),
                 );
@@ -2005,6 +2074,10 @@ impl eframe::App for Launcher {
                             ui.add_space(4.0);
                             self.ma2_setup_ui(ui);
                         }
+                    }
+                    if self.settings.matte == MatteKind::Rvm {
+                        ui.add_space(4.0);
+                        self.gpu_runtime_ui(ui);
                     }
                 }
                 let below = ui.cursor().top() - after_list;

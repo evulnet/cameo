@@ -742,18 +742,58 @@ fn show_error(message: &str) {
         .show();
 }
 
-/// Puts the NVIDIA DLLs from scripts/fetch-gpu-runtime.ps1 on PATH, so the CUDA and
-/// TensorRT providers can load them. Looks in `$CAMEO_GPU_RUNTIME`, then `gpu-runtime`
-/// in the current directory or next to the executable, then in the data folder.
+/// The folder with the NVIDIA DLLs from scripts/fetch-gpu-runtime.ps1: `$CAMEO_GPU_RUNTIME`,
+/// then `gpu-runtime` in the current directory or next to the executable, then in the data
+/// folder (where the launcher's "Get NVIDIA libraries" puts it).
 #[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
-fn add_gpu_runtime_to_path() {
+fn gpu_runtime_dir() -> Option<PathBuf> {
     let candidates = [
         std::env::var_os("CAMEO_GPU_RUNTIME").map(PathBuf::from),
         Some(find_resource(Path::new("gpu-runtime"))),
-        // Where scripts/fetch-gpu-runtime.ps1 puts it for a Store install.
         Some(settings::data_dir().join("gpu-runtime")),
     ];
-    let Some(dir) = candidates.into_iter().flatten().find(|d| d.join("cudart64_13.dll").exists()) else {
+    // The script fetches this one last, so it's there only once the rest are.
+    candidates.into_iter().flatten().find(|d| d.join("cudart64_13.dll").exists())
+}
+
+/// Whether to offer to get the NVIDIA libraries: a Windows build with CUDA, on a PC with an
+/// NVIDIA driver (its nvcuda.dll), that doesn't have them yet.
+pub(crate) fn gpu_runtime_missing() -> bool {
+    #[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
+    {
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        system.join(r"System32\nvcuda.dll").exists() && gpu_runtime_dir().is_none()
+    }
+    #[cfg(not(all(windows, any(feature = "cuda", feature = "tensorrt"))))]
+    false
+}
+
+/// Where the launcher puts the NVIDIA libraries.
+pub(crate) fn gpu_runtime_default_dir() -> PathBuf {
+    settings::data_dir().join("gpu-runtime")
+}
+
+/// The command that downloads the NVIDIA libraries into [`gpu_runtime_default_dir`],
+/// writing scripts/fetch-gpu-runtime.ps1 out first.
+pub(crate) fn fetch_gpu_runtime_command() -> anyhow::Result<std::process::Command> {
+    const SCRIPT: &str = include_str!("../../scripts/fetch-gpu-runtime.ps1");
+    let dir = settings::data_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
+    let script = dir.join("fetch-gpu-runtime.ps1");
+    std::fs::write(&script, SCRIPT).with_context(|| format!("writing {}", script.display()))?;
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg("-Dest")
+        .arg(gpu_runtime_default_dir());
+    Ok(c)
+}
+
+/// Puts the NVIDIA DLLs on PATH (see [`gpu_runtime_dir`]), so the CUDA and TensorRT
+/// providers can load them.
+#[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
+fn add_gpu_runtime_to_path() {
+    let Some(dir) = gpu_runtime_dir() else {
         log::debug!("no gpu-runtime folder found; relying on PATH for the NVIDIA DLLs");
         return;
     };
