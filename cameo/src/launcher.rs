@@ -110,7 +110,7 @@ struct MatteStatus {
 #[derive(Default)]
 struct StatusShared {
     /// For which cache and size `matted` is.
-    of: Option<(PathBuf, u32, bool, buffered::Memory)>,
+    of: Option<(PathBuf, u32, bool, buffered::Memory, bool)>,
     /// Each playlist entry's videos (a folder's, a playlist's).
     videos: HashMap<PathBuf, Vec<PathBuf>>,
     /// `None`: nothing matted. Videos whose cache was in use, or that couldn't be read,
@@ -125,6 +125,7 @@ struct StatusJob {
     max_size: u32,
     half_rate: bool,
     memory: buffered::Memory,
+    recover: bool,
 }
 
 /// How much of a playlist entry is matted.
@@ -152,7 +153,7 @@ impl MatteStatus {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
-                    let of = Some((job.cache_root.clone(), job.max_size, job.half_rate, job.memory));
+                    let of = Some((job.cache_root.clone(), job.max_size, job.half_rate, job.memory, job.recover));
                     {
                         let mut st = s.lock().unwrap();
                         if st.of != of {
@@ -164,9 +165,8 @@ impl MatteStatus {
                         let videos = playlist::expand(std::slice::from_ref(entry)).unwrap_or_default();
                         s.lock().unwrap().videos.insert(entry.clone(), videos.clone());
                         for v in videos {
-                            if let Ok(m) =
-                                buffered::matted(&v, &job.cache_root, job.max_size, job.half_rate, job.memory)
-                            {
+                            let (size, half, memory, recover) = (job.max_size, job.half_rate, job.memory, job.recover);
+                            if let Ok(m) = buffered::matted(&v, &job.cache_root, size, half, memory, recover) {
                                 s.lock().unwrap().matted.insert(v, m);
                             }
                         }
@@ -427,6 +427,7 @@ impl Launcher {
             max_size: self.settings.ma2_size,
             half_rate: self.settings.ma2_half_rate,
             memory: self.settings.ma2_memory(),
+            recover: self.settings.ma2_recover,
         };
         // While matting ahead, the video it's on is followed live; the rest now and then.
         let again = self.render.as_ref().is_some_and(|r| r.output.is_none())
@@ -1374,6 +1375,14 @@ impl Launcher {
                     (s.ma2_memory_frames, s.ma2_memory_every) = default;
                 }
             });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut s.ma2_recover, "Recover with RVM").on_hover_text(
+                "RVM watches every third frame too, and when MatAnyone 2 loses part of the subject RVM still sees (a \
+                 face, after something passed in front of it), MatAnyone 2 starts again from there with RVM's mask, as \
+                 after a seek. A little slower; someone else coming into view next to the subject can start it too. \
+                 Videos are matted again with it on.",
+            );
             ui.end_row();
             ui.label("Matting ahead");
             ui.horizontal(|ui| {

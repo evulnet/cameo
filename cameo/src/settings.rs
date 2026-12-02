@@ -28,6 +28,9 @@ pub struct Settings {
     /// How MatAnyone 2 remembers the subject (see `cameo play --help`, `--ma2-memory`).
     pub ma2_memory_frames: u32,
     pub ma2_memory_every: u32,
+    /// Start again from RVM's mask when MatAnyone 2 loses part of the subject (see
+    /// `cameo play --help`, `--ma2-recover`).
+    pub ma2_recover: bool,
     /// Start playing after matting ahead this many seconds at most (see `--buffer-max`).
     pub buffer_max: Option<f64>,
     pub cache_dir: Option<PathBuf>,
@@ -96,6 +99,7 @@ impl Default for Settings {
             ma2_half_rate: false,
             ma2_memory_frames: 5,
             ma2_memory_every: 5,
+            ma2_recover: false,
             buffer_max: None,
             cache_dir: None,
             cache_limit_gb: 10.0,

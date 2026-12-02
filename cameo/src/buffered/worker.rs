@@ -21,6 +21,9 @@ pub struct WorkerConfig {
     /// Shorter side of the frames the model sees.
     pub max_size: u32,
     pub memory: Memory,
+    /// Watch with RVM, and start again from its mask when MatAnyone 2 loses part of the
+    /// subject (see `--ma2-recover`). Not the worker's, but part of how the matte is made.
+    pub recover: bool,
     /// Where to write the worker script.
     pub script_dir: PathBuf,
     /// Run this script instead of the built-in worker (tests use a fake one).

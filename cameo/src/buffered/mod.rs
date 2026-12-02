@@ -103,15 +103,21 @@ struct State {
     refined: u64,
     /// Lead-in frames matted so far (see `warm_until`).
     led_in: u64,
+    /// The run (by its first frame) in which MatAnyone 2 lost part of the subject RVM
+    /// sees, and the frame where that was noticed: set by the reader, for the producer to
+    /// start a new run (`recover`).
+    lost: Option<(u64, u64)>,
 }
 
 impl Buffered {
     /// `seed` gives a rough first-frame mask for each run (RVM). `decode` must give frames
-    /// of the size `seed` accepts.
+    /// of the size `seed` accepts. `watch` (RVM too, on small frames) is for
+    /// `WorkerConfig::recover`.
     pub fn new(
         video: &Path,
         decode: DecodeOptions,
         seed: Box<dyn Matter>,
+        watch: Option<Box<dyn Matter>>,
         opts: BufferOptions,
     ) -> anyhow::Result<Self> {
         // Played frames go to the overlay, which can convert them from YUV itself. The
@@ -125,7 +131,15 @@ impl Buffered {
         if half {
             log::info!("matting at half the frame rate ({:.0} fps)", info.fps / 2.0);
         }
-        let key = cache_key(video, &info, source.retimed(), opts.worker.max_size, half, opts.worker.memory)?;
+        let key = cache_key(
+            video,
+            &info,
+            source.retimed(),
+            opts.worker.max_size,
+            half,
+            opts.worker.memory,
+            opts.worker.recover,
+        )?;
         let path = opts.cache_root.join(key).join("alpha.cache");
         let cache = AlphaCache::open(&path, info.width, info.height)?;
         housekeeping::touch(&path);
@@ -162,7 +176,7 @@ impl Buffered {
             let video = video.to_path_buf();
             let worker = opts.worker.clone();
             std::thread::Builder::new().name("matanyone2".into()).spawn(move || {
-                let result = produce(&shared, &video, decode, seed, &worker, half);
+                let result = produce(&shared, &video, decode, seed, watch, &worker, half);
                 let mut st = shared.state.lock().unwrap();
                 st.loading = false;
                 if let Err(e) = result {
@@ -506,7 +520,8 @@ const MA2_MIN_SIDE: u32 = 72;
 enum Sent {
     /// A frame of the run; with `fill`, the one before it was skipped (half rate), and gets
     /// the average of this one's matte and the one before that.
-    Frame { index: u64, fill: bool },
+    /// `watch`: RVM's view of the frame, to compare with MatAnyone 2's (`recover`).
+    Frame { index: u64, fill: bool, watch: Option<Watch> },
     /// A frame before the gap a run is for, sent only to settle the model (see `warm_until`).
     LeadIn,
     /// A frame of the start of the run from `run`, gone back over; `run` itself comes last.
@@ -538,12 +553,14 @@ fn produce(
     video: &Path,
     decode: DecodeOptions,
     mut seed: Box<dyn Matter>,
+    watcher: Option<Box<dyn Matter>>,
     cfg: &WorkerConfig,
     half: bool,
 ) -> anyhow::Result<()> {
     let mut source = FfmpegSource::open(video, decode)?;
     let info = source.info();
     let (w, h) = (info.width, info.height);
+    let fps = info.fps;
     if w.min(h) < MA2_MIN_SIDE {
         anyhow::bail!(
             "the video is too small for MatAnyone 2 ({w}x{h}; it needs at least {MA2_MIN_SIDE} pixels each way): \
@@ -554,6 +571,11 @@ fn produce(
     let refine_len = match std::env::var_os("CAMEO_MA2_NO_REFINE") {
         Some(_) => 0,
         None => ((REFINE_SECONDS * info.fps).round() as u64).clamp(REFINE_MIN, REFINE_MAX),
+    };
+    // RVM watching, on a thread of its own so it runs alongside (`recover`).
+    let watch_tx = match watcher.filter(|_| cfg.recover) {
+        Some(watcher) => Some(spawn_watcher(watcher)?),
+        None => None,
     };
     // Started when there's something to matte (not at all for a video matted already).
     shared.state.lock().unwrap().loading = false;
@@ -575,17 +597,27 @@ fn produce(
             let read = || -> anyhow::Result<()> {
                 let mut alpha = vec![0; w as usize * h as usize];
                 let mut scratch = alpha.clone();
+                let mut detector = Detector::new(w, h, fps);
                 for sent in sent_rx {
                     if !output.read(&mut alpha) {
                         anyhow::bail!("the MatAnyone 2 worker stopped; see its messages above");
                     }
                     match sent {
-                        Sent::Frame { index, fill } => {
+                        Sent::Frame { index, fill, watch } => {
                             if fill {
                                 fill_between(&shared.cache, index - 1, index - 2, &alpha, &mut scratch)?;
                             }
                             shared.cache.insert(index, &alpha)?;
+                            // (Nothing if RVM failed: matting carries on without it.)
+                            let lost = watch
+                                .and_then(|watch| Some((watch.run, watch.view.recv().ok()?)))
+                                .filter(|(run, view)| detector.lost(index, *run, view, &alpha))
+                                .map(|(run, _)| run);
                             let mut st = shared.state.lock().unwrap();
+                            if let Some(run) = lost {
+                                st.lost = Some((run, index));
+                                shared.wake.notify_all();
+                            }
                             // In frames of the video, so it compares with its frame rate.
                             st.matted(Instant::now());
                             if fill {
@@ -643,8 +675,13 @@ fn produce(
     // aren't gone back over). A run going back over its start needs more frames than a
     // short gap has.
     let mut warm_until = 0;
+    // Frames of a run lost track of (`recover`), matted again by the one started after:
+    // in the cache (or on their way to it), but not to be carried on after.
+    let mut redo = 0..0;
     // The frames of the run sent so far, while its start is still to be gone back over.
     let mut run_sent: Vec<u64> = Vec::new();
+    // Frames of the run sent (not counting lead-ins), for watching every few (`recover`).
+    let mut run_frames = 0u64;
     // At half rate, a frame of the run skipped, until the next one's sent; sent itself if
     // the run ends first (so it doesn't end in a gap).
     let mut skipped: Option<(u64, Frame)> = None;
@@ -707,7 +744,7 @@ fn produce(
         let Some((index, frame)) = skipped.take() else { return Ok(()) };
         let Some(Running { input, sent_tx, .. }) = running else { return Ok(()) };
         send(input, rgb, &frame)?;
-        sent_tx.send(Sent::Frame { index, fill: false }).map_err(|_| lost())?;
+        sent_tx.send(Sent::Frame { index, fill: false, watch: None }).map_err(|_| lost())?;
         if to_refine {
             run_sent.push(index);
         }
@@ -761,7 +798,33 @@ fn produce(
                 next = Some(start);
                 seeded = false;
                 warm_until = 0;
+                redo = 0..0;
             }
+        }
+        // MatAnyone 2 lost part of the subject in this run: start a new one there, from
+        // RVM's mask. The frames sent after are matted again (they come back from the
+        // worker first, so the new run's replace them).
+        let lost_at = shared.state.lock().unwrap().lost.take();
+        if let Some((run, at)) = lost_at
+            && seeded
+            && run == run_start
+            && let Some(sent) = next
+            && sent >= warm_until
+            && at < sent
+        {
+            log::info!(
+                "MatAnyone 2 is missing part of the subject RVM sees at {}: starting again from there",
+                format_time(at as f64 / fps)
+            );
+            if let Err(e) = flush(&mut running, &mut skipped, &mut rgb, &mut run_sent, to_refine)
+                .and_then(|_| finish(&mut running, &mut to_refine, run_start, &mut run_sent))
+            {
+                break Err(e);
+            }
+            redo = at + 1..sent;
+            next = Some(at + 1);
+            seeded = false;
+            continue;
         }
         let Some(index) = next else { continue };
         let lead_in = index < warm_until;
@@ -774,7 +837,8 @@ fn produce(
             next = None;
             continue;
         }
-        if !lead_in && shared.cache.contains(index) {
+        let matted = |i: u64| shared.cache.contains(i) && !redo.contains(&i);
+        if !lead_in && matted(index) {
             // Ran into frames matted earlier: carry on after them.
             if let Err(e) = flush(&mut running, &mut skipped, &mut rgb, &mut run_sent, to_refine)
                 .and_then(|_| finish(&mut running, &mut to_refine, run_start, &mut run_sent))
@@ -787,9 +851,8 @@ fn produce(
         }
         if !seeded && !lead_in && refine_len > 0 && index > 0 {
             let end = shared.state.lock().unwrap().end.or(shared.total);
-            let gap = (index..index + refine_len)
-                .take_while(|i| end.is_none_or(|e| *i < e) && !shared.cache.contains(*i))
-                .count() as u64;
+            let gap =
+                (index..index + refine_len).take_while(|i| end.is_none_or(|e| *i < e) && !matted(*i)).count() as u64;
             if gap < refine_len {
                 log::debug!("a short gap at {}: leading in to it", format_time(index as f64 / info.fps));
                 warm_until = index;
@@ -842,6 +905,11 @@ fn produce(
             drop(st);
             seeded = true;
             run_start = index;
+            run_frames = 0;
+            // It settles on the run as it goes (it isn't checked against at first).
+            if let Some(tx) = &watch_tx {
+                let _ = tx.send(WatchJob::Reset);
+            }
             run_sent.clear();
             skipped = None;
         }
@@ -858,7 +926,14 @@ fn produce(
             break Err(e);
         }
         let fill = skipped.take().is_some_and(|(s, _)| s + 1 == index);
-        if sent_tx.send(if lead_in { Sent::LeadIn } else { Sent::Frame { index, fill } }).is_err() {
+        let watch = watch_tx.as_ref().filter(|_| !lead_in && run_frames.is_multiple_of(WATCH_EVERY)).and_then(|tx| {
+            let (view_tx, view) = std::sync::mpsc::channel();
+            tx.send(WatchJob::Look(frame, view_tx)).ok().map(|_| Watch { run: run_start, view })
+        });
+        if !lead_in {
+            run_frames += 1;
+        }
+        if sent_tx.send(if lead_in { Sent::LeadIn } else { Sent::Frame { index, fill, watch } }).is_err() {
             break Err(lost());
         }
         if to_refine && !lead_in {
@@ -897,18 +972,12 @@ struct Running {
 /// A model made for one size gets the frame scaled to it, and the mask scaled back.
 fn seed_mask(seed: &mut dyn Matter, frame: &Frame) -> anyhow::Result<Vec<u8>> {
     seed.reset();
-    let mut input = frame.clone();
-    input.gpu = None;
-    if let Some(yuv) = input.yuv.take() {
-        input.rgba = yuv.to_rgba(input.width, input.height);
-    }
+    let mut input = rvm_input(seed, frame);
     let mut f = input.clone();
     for i in 0..6 {
         // Only known once it's loaded (for the first frame).
-        if let Some((w, h)) = seed.fixed_size()
-            && (w, h) != (input.width, input.height)
-        {
-            input = scaled(frame, w, h);
+        if seed.fixed_size().is_some_and(|s| s != (input.width, input.height)) {
+            input = rvm_input(seed, frame);
         }
         f = input.clone();
         if let Err(e) = seed.process(&mut f) {
@@ -924,6 +993,322 @@ fn seed_mask(seed: &mut dyn Matter, frame: &Frame) -> anyhow::Result<Vec<u8>> {
         return Ok(mask);
     }
     Ok(scale_plane(&mask, f.width, f.height, frame.width, frame.height))
+}
+
+/// With `recover`, RVM looks at every this many frames of a run, to compare with
+/// MatAnyone 2.
+const WATCH_EVERY: u64 = 3;
+/// The width of the grid the two are compared on (each cell a few pixels square).
+const WATCH_WIDTH: u32 = 160;
+/// How many checks in a row have to find part of the subject missing before a new run is
+/// started: a hand moving fast can be missed by one model or the other for a frame or two.
+const WATCH_STRIKES: u32 = 3;
+/// A run isn't checked for this long after it starts, while MatAnyone 2 settles.
+const WATCH_SETTLE_SECONDS: f64 = 3.0;
+
+/// RVM's view of a frame of the run from `run`, on its way.
+struct Watch {
+    run: u64,
+    view: std::sync::mpsc::Receiver<View>,
+}
+
+/// A frame on the comparison grid: where RVM has the subject, and each cell's colour.
+struct View {
+    mask: Vec<bool>,
+    colour: Vec<[u8; 3]>,
+}
+
+enum WatchJob {
+    /// A new run: forget the frames before.
+    Reset,
+    Look(Frame, std::sync::mpsc::Sender<View>),
+}
+
+/// Starts RVM watching on a thread of its own. If it fails, it stops watching, and says so.
+fn spawn_watcher(mut watcher: Box<dyn Matter>) -> anyhow::Result<std::sync::mpsc::Sender<WatchJob>> {
+    let (tx, rx) = std::sync::mpsc::channel::<WatchJob>();
+    std::thread::Builder::new().name("rvm-watch".into()).spawn(move || {
+        let mut failed = false;
+        for job in rx {
+            match job {
+                WatchJob::Reset => watcher.reset(),
+                WatchJob::Look(..) if failed => {}
+                WatchJob::Look(frame, out) => match watch_mask(watcher.as_mut(), &frame) {
+                    Ok(view) => {
+                        let _ = out.send(view);
+                    }
+                    Err(e) => {
+                        log::warn!("RVM can't watch MatAnyone 2, so lost subjects won't be recovered: {e:#}");
+                        failed = true;
+                    }
+                },
+            }
+        }
+    })?;
+    Ok(tx)
+}
+
+/// The size of the comparison grid for frames of `w` x `h`.
+fn watch_grid(w: u32, h: u32) -> (usize, usize) {
+    let gw = WATCH_WIDTH.min(w).max(1);
+    (gw as usize, (h * gw / w).max(1) as usize)
+}
+
+/// Where a plane of `w` x `h` is mostly over half (`value(i)` for pixel `i`), on a grid of
+/// `gw` x `gh` cells.
+fn on_grid(w: u32, h: u32, gw: usize, gh: usize, value: impl Fn(usize) -> u8) -> Vec<bool> {
+    let (w, h) = (w as usize, h as usize);
+    let mut sums = vec![(0u32, 0u32); gw * gh];
+    for y in 0..h {
+        let row = (y * gh / h) * gw;
+        for x in 0..w {
+            let cell = &mut sums[row + x * gw / w];
+            cell.0 += value(y * w + x) as u32;
+            cell.1 += 1;
+        }
+    }
+    sums.iter().map(|(sum, n)| *n > 0 && *sum > *n * 128).collect()
+}
+
+/// The longer side of the frames RVM watches: enough for the comparison grid, and cheap.
+const WATCH_SIDE: u32 = 512;
+
+/// RVM's view of `frame`, carrying on from the frames before (its state isn't reset).
+fn watch_mask(watcher: &mut dyn Matter, frame: &Frame) -> anyhow::Result<View> {
+    let (w, h) = watcher.fixed_size().unwrap_or_else(|| {
+        let scale = (WATCH_SIDE as f64 / frame.width.max(frame.height) as f64).min(1.0);
+        let side = |s: u32| ((s as f64 * scale).round() as u32).max(16);
+        (side(frame.width), side(frame.height))
+    });
+    let mut f = small_rgba(frame, w, h);
+    let (gw, gh) = watch_grid(frame.width, frame.height);
+    let colour = grid_colours(&f, gw, gh);
+    watcher.process(&mut f)?;
+    let rgba = &f.rgba;
+    Ok(View { mask: on_grid(f.width, f.height, gw, gh, |i| rgba[i * 4 + 3]), colour })
+}
+
+/// The average colour of each cell of a `gw` x `gh` grid over `frame` (RGBA).
+fn grid_colours(frame: &Frame, gw: usize, gh: usize) -> Vec<[u8; 3]> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let mut sums = vec![([0u32; 3], 0u32); gw * gh];
+    for y in 0..h {
+        let row = (y * gh / h) * gw;
+        for x in 0..w {
+            let (sum, n) = &mut sums[row + x * gw / w];
+            let px = &frame.rgba[(y * w + x) * 4..][..3];
+            for c in 0..3 {
+                sum[c] += px[c] as u32;
+            }
+            *n += 1;
+        }
+    }
+    sums.iter().map(|(sum, n)| sum.map(|s| (s / (*n).max(1)) as u8)).collect()
+}
+
+/// `frame` at `w` x `h` as RGBA on the CPU (nearest pixel, converting only the pixels
+/// kept from YUV).
+fn small_rgba(frame: &Frame, w: u32, h: u32) -> Frame {
+    let Some(yuv) = frame.yuv.as_ref().filter(|y| !y.planes.is_empty()) else {
+        let mut f = frame.clone();
+        f.gpu = None;
+        return if (w, h) == (f.width, f.height) { f } else { scaled(&f, w, h) };
+    };
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let (cw, ch) = cameo_core::Yuv::chroma_size(frame.width, frame.height);
+    let (cw, ch) = (cw as usize, ch as usize);
+    let (m, o) = yuv.colour.to_rgb();
+    let mut out = Frame::new(w, h, frame.pts);
+    for y in 0..h as usize {
+        let sy = y * fh / h as usize;
+        let cy = (sy / 2).min(ch - 1);
+        for x in 0..w as usize {
+            let sx = x * fw / w as usize;
+            let cx = (sx / 2).min(cw - 1);
+            let (u, v) = if yuv.nv12 {
+                let i = fw * fh + 2 * (cy * cw + cx);
+                (yuv.planes[i], yuv.planes[i + 1])
+            } else {
+                let i = fw * fh + cy * cw + cx;
+                (yuv.planes[i], yuv.planes[i + cw * ch])
+            };
+            let yuv = [yuv.planes[sy * fw + sx], u, v].map(|c| c as f32 / 255.0);
+            let px = &mut out.rgba[(y * w as usize + x) * 4..][..4];
+            for i in 0..3 {
+                let c = m[i][0] * yuv[0] + m[i][1] * yuv[1] + m[i][2] * yuv[2] + o[i];
+                px[i] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            px[3] = 255;
+        }
+    }
+    out
+}
+
+/// `frame` as RVM takes it: RGBA on the CPU, scaled to its size if it has one.
+fn rvm_input(seed: &dyn Matter, frame: &Frame) -> Frame {
+    let mut input = frame.clone();
+    input.gpu = None;
+    if let Some(yuv) = input.yuv.take() {
+        input.rgba = yuv.to_rgba(input.width, input.height);
+    }
+    match seed.fixed_size() {
+        Some((w, h)) if (w, h) != (input.width, input.height) => scaled(&input, w, h),
+        _ => input,
+    }
+}
+
+/// Tells when MatAnyone 2 has lost part of the subject that RVM still sees (a face, after
+/// something passed in front of it): a sizeable patch RVM has as the subject, touching
+/// what MatAnyone 2 has, for a few checks in a row. Patches apart from what MatAnyone 2
+/// has, like someone else in the background, don't count: it follows whoever it started
+/// with. Nor do cells that look different from when MatAnyone 2 last had them: something
+/// in front of the subject, which RVM often takes as part of it.
+///
+/// Where the two keep disagreeing however often it starts again (RVM taking in something
+/// the subject holds, say), each new start in a row waits twice as long to be checked.
+struct Detector {
+    w: u32,
+    h: u32,
+    gw: usize,
+    gh: usize,
+    /// `WATCH_SETTLE_SECONDS` and `WATCH_CLEAR_SECONDS` in frames.
+    settle: u64,
+    clear: u64,
+    run: Option<u64>,
+    strikes: u32,
+    /// New starts in a row, each from a run that hadn't stayed clear long.
+    restarts: u32,
+    /// Each cell's colour when both last had it as the subject.
+    remembered: Vec<Option<[u8; 3]>>,
+}
+
+/// How far a cell's colour (summed over red, green and blue, 0 to 765) can be from the one
+/// remembered and still look like the same part of the subject.
+const WATCH_SAME_COLOUR: u32 = 30;
+
+/// A run that goes this long after settling with nothing missing ends a series of new
+/// starts (see `Detector`).
+const WATCH_CLEAR_SECONDS: f64 = 20.0;
+
+impl Detector {
+    fn new(w: u32, h: u32, fps: f64) -> Self {
+        let (gw, gh) = watch_grid(w, h);
+        let frames = |s: f64| (s * fps).round() as u64;
+        let (settle, clear) = (frames(WATCH_SETTLE_SECONDS), frames(WATCH_CLEAR_SECONDS));
+        let remembered = vec![None; gw * gh];
+        Detector { w, h, gw, gh, settle, clear, run: None, strikes: 0, restarts: 0, remembered }
+    }
+
+    /// Whether to start a new run, given RVM's `view` and MatAnyone 2's `alpha` of frame
+    /// `index`, of the run from `run`.
+    fn lost(&mut self, index: u64, run: u64, view: &View, alpha: &[u8]) -> bool {
+        if self.run != Some(run) {
+            self.run = Some(run);
+            self.strikes = 0;
+        }
+        let rvm = &view.mask;
+        if rvm.len() != self.remembered.len() || view.colour.len() != rvm.len() {
+            return false;
+        }
+        let ma2 = on_grid(self.w, self.h, self.gw, self.gh, |i| alpha[i]);
+        let missing = missing_cells(rvm, &ma2, self.gw, self.gh);
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>();
+        let patch = missing.iter().filter(|m| **m).count();
+        // Like the cell, or one next to it (the subject moves a little), as remembered.
+        let (gw, gh) = (self.gw, self.gh);
+        let familiar = (0..rvm.len())
+            .filter(|&i| {
+                let (x, y) = (i % gw, i / gw);
+                missing[i]
+                    && (y.saturating_sub(1)..(y + 2).min(gh)).any(|y| {
+                        (x.saturating_sub(1)..(x + 2).min(gw)).any(|x| {
+                            self.remembered[y * gw + x].is_some_and(|c| near(c, view.colour[i]) <= WATCH_SAME_COLOUR)
+                        })
+                    })
+            })
+            .count();
+        for i in 0..rvm.len() {
+            if rvm[i] && ma2[i] {
+                self.remembered[i] = Some(view.colour[i]);
+            }
+        }
+        let settle = self.settle << self.restarts.min(4);
+        if index < run + settle {
+            return false;
+        }
+        let has = ma2.iter().filter(|m| **m).count();
+        let sees = rvm.iter().filter(|m| **m).count();
+        let cells = ma2.len();
+        let lost = if has * 500 < cells {
+            // MatAnyone 2 has (next to) nothing.
+            sees * 100 >= cells
+        } else {
+            // Something in front looks different in nearly all of it; the subject, even
+            // moving, the same in most of it.
+            familiar >= 16 && familiar * 100 >= has * 4 && familiar * 2 >= patch
+        };
+        if patch >= 16 {
+            log::trace!("frame {index}: {patch} cells missing, {familiar} as before (of {has})");
+        }
+        if !lost {
+            self.strikes = 0;
+            if index >= run + settle + self.clear {
+                self.restarts = 0;
+            }
+            return false;
+        }
+        self.strikes += 1;
+        log::debug!("frame {index}: MatAnyone 2 is missing {familiar} cells of {sees} RVM sees (it has {has})");
+        if self.strikes < WATCH_STRIKES {
+            return false;
+        }
+        self.strikes = 0;
+        self.restarts += 1;
+        true
+    }
+}
+
+/// The cells RVM has as the subject (`rvm`) and MatAnyone 2 doesn't (`ma2`), in patches
+/// touching what MatAnyone 2 has. A cell or so of difference along the edges, where the
+/// two often disagree, doesn't count.
+fn missing_cells(rvm: &[bool], ma2: &[bool], gw: usize, gh: usize) -> Vec<bool> {
+    let neighbours = |i: usize| {
+        let (x, y) = (i % gw, i / gw);
+        [(x > 0).then(|| i - 1), (x + 1 < gw).then(|| i + 1), (y > 0).then(|| i - gw), (y + 1 < gh).then(|| i + gw)]
+            .into_iter()
+            .flatten()
+    };
+    let near_ma2: Vec<bool> = (0..ma2.len()).map(|i| ma2[i] || neighbours(i).any(|n| ma2[n])).collect();
+    let inside_rvm: Vec<bool> = (0..rvm.len()).map(|i| rvm[i] && neighbours(i).all(|n| rvm[n])).collect();
+    let mut patch: Vec<bool> = (0..rvm.len()).map(|i| inside_rvm[i] && !near_ma2[i]).collect();
+    let mut missing = vec![false; patch.len()];
+    let (mut stack, mut cells) = (Vec::new(), Vec::new());
+    for start in 0..patch.len() {
+        if !patch[start] {
+            continue;
+        }
+        patch[start] = false;
+        stack.push(start);
+        cells.clear();
+        let mut touches = false;
+        while let Some(i) = stack.pop() {
+            cells.push(i);
+            for n in neighbours(i) {
+                if patch[n] {
+                    patch[n] = false;
+                    stack.push(n);
+                } else if near_ma2[n] {
+                    touches = true;
+                }
+            }
+        }
+        if touches {
+            for &i in &cells {
+                missing[i] = true;
+            }
+        }
+    }
+    missing
 }
 
 /// `frame` resized to `w` x `h` (nearest pixel: it's only for a rough mask).
@@ -961,6 +1346,7 @@ fn cache_key(
     max_size: u32,
     half: bool,
     memory: Memory,
+    recover: bool,
 ) -> anyhow::Result<String> {
     let path = std::path::absolute(video)?;
     let meta = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -968,7 +1354,7 @@ fn cache_key(
     let text = format!(
         // v2: from v1, runs started by a seek could be a frame out (ffmpeg put an extra
         // frame in after some seeks), and the matte from them with it.
-        "{}|{}|{:?}|{}x{}|matanyone2|{}|v2{}{}{}",
+        "{}|{}|{:?}|{}x{}|matanyone2|{}|v2{}{}{}{}",
         path.display(),
         meta.len(),
         modified.map(|d| d.as_secs()),
@@ -979,7 +1365,8 @@ fn cache_key(
         // frame numbers of a cache from then don't match.
         if retimed { "|retimed" } else { "" },
         if half { "|half" } else { "" },
-        memory.cache_tag()
+        memory.cache_tag(),
+        if recover { "|recover" } else { "" }
     );
     // FNV-1a: stable across Rust versions, unlike DefaultHasher.
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -1030,10 +1417,12 @@ pub fn matted(
     max_size: u32,
     half_rate: bool,
     memory: Memory,
+    recover: bool,
 ) -> anyhow::Result<Option<Matted>> {
     let probe = cameo_decode::probe_video(video, &DecodeOptions::default())?;
     let info = probe.info;
-    let key = cache_key(video, &info, probe.retimed, max_size, half_rate && info.fps > HALF_RATE_ABOVE, memory)?;
+    let key =
+        cache_key(video, &info, probe.retimed, max_size, half_rate && info.fps > HALF_RATE_ABOVE, memory, recover)?;
     let file = cache_root.join(key).join("alpha.cache");
     let Some(frames) = cache::count(&file, info.width, info.height)? else { return Ok(None) };
     Ok(Some(Matted { frames, total: read_end(&file).or(info.frames) }))
@@ -1059,6 +1448,105 @@ pub fn default_cache_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grid of `w` x `h` with the cells inside `rects` (x0, y0, x1, y1, exclusive) set.
+    fn grid(w: usize, h: usize, rects: &[(usize, usize, usize, usize)]) -> Vec<bool> {
+        (0..w * h)
+            .map(|i| rects.iter().any(|&(x0, y0, x1, y1)| (x0..x1).contains(&(i % w)) && (y0..y1).contains(&(i / w))))
+            .collect()
+    }
+
+    #[test]
+    fn small_rgba_converts_as_the_overlay_does() {
+        let (w, h) = (8u32, 4u32);
+        for nv12 in [false, true] {
+            // Chroma varying only across (the overlay's is sited between rows, and blended
+            // from the rows either side), so nearest and bilinear sampling agree.
+            let (cw, ch) = cameo_core::Yuv::chroma_size(w, h);
+            let mut planes: Vec<u8> = (0..w * h).map(|i| (16 + i * 7) as u8).collect();
+            let u: Vec<u8> = (0..cw * ch).map(|i| (60 + i % cw * 30) as u8).collect();
+            let v: Vec<u8> = (0..cw * ch).map(|i| (200 - i % cw * 20) as u8).collect();
+            if nv12 {
+                planes.extend(u.iter().zip(&v).flat_map(|(u, v)| [*u, *v]));
+            } else {
+                planes.extend(&u);
+                planes.extend(&v);
+            }
+            let yuv = cameo_core::Yuv {
+                planes,
+                alpha: Vec::new(),
+                colour: Default::default(),
+                nv12,
+                gpu: None,
+                cuda: None,
+                surface: None,
+            };
+            let full = yuv.to_rgba(w, h);
+            let mut frame = Frame::new(w, h, Duration::ZERO);
+            frame.rgba = Vec::new();
+            frame.yuv = Some(Box::new(yuv));
+            // Every other pixel each way: the top-left of each block.
+            let small = small_rgba(&frame, w / 2, h / 2);
+            for y in 0..h as usize / 2 {
+                for x in 0..w as usize / 2 {
+                    let a = &small.rgba[(y * w as usize / 2 + x) * 4..][..4];
+                    let b = &full[(y * 2 * w as usize + x * 2) * 4..][..4];
+                    assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1), "{nv12} {x},{y}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_cells_counts_patches_touching_the_subject() {
+        let (w, h) = (40, 30);
+        let count = |rvm: &[bool], ma2: &[bool]| missing_cells(rvm, ma2, w, h).iter().filter(|m| **m).count();
+        // RVM: a head on a body. MatAnyone 2: the body only.
+        let body = (10, 15, 30, 30);
+        let rvm = grid(w, h, &[(14, 3, 26, 15), body]);
+        let ma2 = grid(w, h, &[body]);
+        // The head's inside, less a cell next to the body: (26 - 14 - 2) x (15 - 3 - 2).
+        assert_eq!(count(&rvm, &ma2), 10 * 10);
+        // Both the same, or RVM a cell wider all round: nothing missing.
+        assert_eq!(count(&ma2, &ma2), 0);
+        assert_eq!(count(&grid(w, h, &[(9, 14, 31, 30)]), &ma2), 0);
+        // Someone else, apart from the subject: not counted.
+        assert_eq!(count(&grid(w, h, &[(0, 0, 6, 12), body]), &ma2), 0);
+    }
+
+    #[test]
+    fn detector_waits_for_the_run_to_settle_and_a_few_checks() {
+        let (w, h) = (160, 90);
+        let mut d = Detector::new(w, h, 10.0);
+        let body = (60, 50, 100, 90);
+        let person = grid(160, 90, &[(70, 20, 90, 50), body]);
+        let alpha = |m: &[bool]| m.iter().map(|b| if *b { 255 } else { 0 }).collect::<Vec<u8>>();
+        let (all, body_only) = (alpha(&person), alpha(&grid(160, 90, &[body])));
+        let view = |colour: [u8; 3]| View { mask: person.clone(), colour: vec![colour; person.len()] };
+        let (seen, grey) = (view([180, 130, 110]), view([58, 58, 58]));
+        // Settling (3 s at 10 fps), with the whole person.
+        assert!(!(100..130).any(|i| d.lost(i, 100, &seen, &all)));
+        // The head lost: three checks in a row; agreeing in between starts the count again.
+        assert!(!d.lost(130, 100, &seen, &body_only));
+        assert!(!d.lost(133, 100, &seen, &all));
+        assert!(!d.lost(136, 100, &seen, &body_only));
+        assert!(!d.lost(139, 100, &seen, &body_only));
+        assert!(d.lost(142, 100, &seen, &body_only));
+        // Started again at 143, and lost again: it waits twice as long (6 s) this time.
+        assert!(!(143..203).any(|i| d.lost(i, 143, &seen, &body_only)));
+        assert!(!d.lost(203, 143, &seen, &body_only));
+        assert!(!d.lost(206, 143, &seen, &body_only));
+        assert!(d.lost(209, 143, &seen, &body_only));
+        // A run that stays clear for 20 s after settling (12 s now, after two) ends the series.
+        assert!(!(210..540).step_by(3).any(|i| d.lost(i, 210, &seen, &all)));
+        // Something grey in front of the head, which RVM takes as the subject: not lost.
+        assert!(!(570..640).step_by(3).any(|i| d.lost(i, 570, &grey, &body_only)));
+        // Everything lost: back to 3 s.
+        let none = vec![0; all.len()];
+        assert!(!d.lost(700, 650, &seen, &none));
+        assert!(!d.lost(703, 650, &seen, &none));
+        assert!(d.lost(706, 650, &seen, &none));
+    }
 
     /// Like RVM loaded lazily with a model for one size: that's known only after the
     /// first call, which fails on another size. Marks the left half as the subject.
@@ -1161,6 +1649,7 @@ mod tests {
                 hf_home: None,
                 max_size: 720,
                 memory: Memory::default(),
+                recover: false,
                 script_dir: root.join("worker"),
                 script: Some(fake.clone()),
             },
@@ -1173,7 +1662,7 @@ mod tests {
         };
         let open = |o: BufferOptions, start: u64| {
             let decode = DecodeOptions { start_frame: start, ..Default::default() };
-            let mut b = Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), o).unwrap();
+            let mut b = Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), None, o).unwrap();
             // `check` compares alpha with the original colours.
             b.foreground = None;
             b
@@ -1314,6 +1803,7 @@ mod tests {
                 hf_home: None,
                 max_size: 720,
                 memory: Memory::default(),
+                recover: false,
                 script_dir: root.join("worker"),
                 script: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ma2_worker.py")),
             },
@@ -1326,7 +1816,7 @@ mod tests {
         // From an odd frame, to the end.
         let start = 41;
         let decode = DecodeOptions { start_frame: start, ..Default::default() };
-        let mut b = Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), opts).unwrap();
+        let mut b = Buffered::new(&clip, decode, Box::new(cameo_matte::Passthrough), None, opts).unwrap();
         b.foreground = None;
         let t0 = Instant::now();
         let end = loop {

@@ -160,6 +160,14 @@ struct Ma2Args {
     /// setting, 5].
     #[arg(long, value_name = "FRAMES")]
     ma2_memory_every: Option<u32>,
+    /// Watch with RVM as well, and when MatAnyone 2 loses part of the subject that RVM
+    /// still sees (a face, after something passed in front of it) for a few frames, start
+    /// matting again from there with RVM's mask, as after a seek. RVM looks at every third
+    /// frame, which costs a little speed; someone else coming into view next to the
+    /// subject can start it too. The matte is cached apart from the one without it
+    /// [default: the launcher's setting, off].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    ma2_recover: Option<bool>,
     /// Start playing after matting ahead for this many seconds at most, even if playback
     /// will have to stop and matte ahead again later. Without it, playback waits until it
     /// can play to the end without stopping, which for a long video matting a little
@@ -350,6 +358,7 @@ struct Matte {
     ma2_size: u32,
     ma2_half_rate: bool,
     ma2_memory: buffered::Memory,
+    ma2_recover: bool,
     buffer_max: Option<f64>,
     cache_dir: Option<PathBuf>,
     cache_limit_gb: f64,
@@ -372,6 +381,7 @@ impl MatteArgs {
                 self.ma2.ma2_memory.unwrap_or(s.ma2_memory_frames),
                 self.ma2.ma2_memory_every.unwrap_or(s.ma2_memory_every),
             ),
+            ma2_recover: self.ma2.ma2_recover.unwrap_or(s.ma2_recover),
             buffer_max: self.ma2.buffer_max.or(s.buffer_max).filter(|b| *b > 0.0),
             cache_dir: self.ma2.cache_dir.clone().or_else(|| s.cache_dir.clone()),
             cache_limit_gb: s.cache_limit_gb,
@@ -535,7 +545,11 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
             Some(m) => m,
             None => Box::new(LazyMatter::new(o.matte.clone())),
         };
-        return Ok(Box::new(buffered::Buffered::new(video, decode, seed, opts)?));
+        // Recovering, RVM watches too, on small frames: one of its own, as its state is for
+        // their size.
+        let watch: Option<Box<dyn Matter>> =
+            opts.worker.recover.then(|| Box::new(LazyMatter::new(o.matte.clone())) as Box<dyn Matter>);
+        return Ok(Box::new(buffered::Buffered::new(video, decode, seed, watch, opts)?));
     }
     let matter = match o.matter {
         Some(mut m) => {
@@ -570,6 +584,7 @@ fn buffer_options(args: &Matte) -> Option<buffered::BufferOptions> {
             hf_home: env.hf_home,
             max_size: args.ma2_size,
             memory: args.ma2_memory,
+            recover: args.ma2_recover,
             script_dir: cache_root.join("worker"),
             script: None,
         },
