@@ -364,7 +364,8 @@ impl Launcher {
             confirm_close: false,
             close_confirmed: false,
             ahead: ahead::Ahead::default(),
-            now_playing: None,
+            // Known from the start: matting ahead mustn't start on what's playing elsewhere.
+            now_playing: crate::now_playing::read(),
             now_playing_at: Instant::now(),
             guide: first.then(|| guide::Guide::new(MatteKind::Rvm, playlist_empty)),
             below_list: 60.0,
@@ -499,7 +500,7 @@ impl Launcher {
                     None
                 } else {
                     let log = settings::config_dir().join("cameo.log");
-                    Some((format!("Playback stopped with an error; see {}", log.display()), true))
+                    Some((format!("Playback stopped with an error; see {}", settings::outside(&log).display()), true))
                 };
                 self.reload();
                 self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
@@ -620,7 +621,7 @@ impl Launcher {
             ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_some()
         };
         let busy = self.render.is_some();
-        let playing = self.child.is_some();
+        let playing = self.playing_anywhere();
         let list = self.settings.playlist.clone();
         let mut action = None;
         let mut try_sample = false;
@@ -1053,9 +1054,14 @@ impl Launcher {
                 let name = output.file_name().unwrap_or_default().to_string_lossy();
                 Some((format!("Saved {name}."), false))
             }
-            Some(_) => Some((format!("Saving failed: {why} (see {})", render_log().display()), true)),
+            Some(_) => {
+                Some((format!("Saving failed: {why} (see {})", settings::outside(&render_log()).display()), true))
+            }
             None if ok => Some(("Matted ahead: it plays without buffering now.".into(), false)),
-            None => Some((format!("Matting ahead failed: {why} (see {})", render_log().display()), true)),
+            None => Some((
+                format!("Matting ahead failed: {why} (see {})", settings::outside(&render_log()).display()),
+                true,
+            )),
         };
         self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
         self.render = None;
@@ -2085,6 +2091,7 @@ fn remove_output(path: &Path) {
 
 /// Opens the folder `path` is in, with it selected where that's possible.
 fn show_in_folder(path: &Path) {
+    let path = &settings::outside(path);
     let mut command = if cfg!(windows) {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut c = Command::new("explorer");

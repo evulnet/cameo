@@ -26,6 +26,12 @@ impl Launcher {
         ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()).is_some()
     }
 
+    /// Whether anything's playing: from here, or from elsewhere (a right-click, or another
+    /// launcher), which would be matting the same videos.
+    pub(super) fn playing_anywhere(&self) -> bool {
+        self.child.is_some() || self.now_playing.is_some()
+    }
+
     /// With Always matte ahead, starts on what isn't matted yet once nothing else is going on.
     pub(super) fn ahead_tick(&mut self) {
         if self.ahead.looked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -35,7 +41,7 @@ impl Launcher {
         if self.settings.matte != MatteKind::Matanyone2
             || !self.settings.ma2_ahead
             || self.render.is_some()
-            || self.child.is_some()
+            || self.playing_anywhere()
             || self.getting(&[SetupKind::Matanyone2, SetupKind::Ma2Tensorrt])
             || !self.ma2_ready()
         {
@@ -100,7 +106,7 @@ impl Launcher {
             ui.set_width(ui.available_width());
             ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
             ui.horizontal(|ui| {
-                let idle = self.render.is_none() && self.child.is_none();
+                let idle = self.render.is_none() && !self.playing_anywhere();
                 if ui
                     .add_enabled(idle, egui::Button::new("Matte ahead now"))
                     .on_disabled_hover_text("Not while playing, saving or matting ahead")

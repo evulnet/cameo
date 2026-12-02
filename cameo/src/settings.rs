@@ -229,6 +229,43 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
+/// Where `path` really is, for showing to the user and opening in Explorer. Installed from
+/// the Microsoft Store, Windows keeps what cameo creates in AppData (in folders that weren't
+/// there before) in the app's own folder, `Packages\<app>\LocalCache`: cameo sees it at the
+/// usual path, but Explorer and other programs don't. Unchanged otherwise.
+pub fn outside(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(family) = package_family() {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+        for (base, kind) in [(local.clone(), "Local"), (roaming, "Roaming")] {
+            let (Some(base), Some(local)) = (base, &local) else { continue };
+            if let Ok(rest) = path.strip_prefix(&base) {
+                let there = local.join("Packages").join(&family).join("LocalCache").join(kind).join(rest);
+                if there.exists() {
+                    return there;
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// The Store package cameo runs from, if it does.
+#[cfg(windows)]
+fn package_family() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFamilyName(length: *mut u32, name: *mut u16) -> i32;
+    }
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: `len` is the buffer's length in characters, as the call wants.
+    let status = unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) };
+    // 0: success; anything else (APPMODEL_ERROR_NO_PACKAGE, say): not packaged.
+    (status == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]))
+}
+
 /// Finds a file or directory cameo ships with (models, gpu-runtime, matanyone2-env)
 /// given as a relative path: in the current directory, else next to the executable or in
 /// one of the three directories above it (so a build in target/release finds the

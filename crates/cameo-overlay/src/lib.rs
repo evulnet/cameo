@@ -878,11 +878,15 @@ impl App {
             Some([l, t, r, b]) => [(l + r) * 0.5, t + (b - t) * 0.35],
             None => self.video_middle(w),
         };
-        // On screen, with room under it for what it's waiting for (see label_rect).
+        // Well inside the screen, with what it's waiting for (see label_rect) centred under
+        // it and room for that below.
         let r = 18.0 * unit;
+        let margin = 24.0 * unit;
+        let half = self.label.as_ref().map_or(r, |(_, _, b)| (b.width as f32 * 0.5 + b.height as f32 * 0.75).max(r));
         let [l, t, rr, b] = self.visible(w);
-        let x = x.clamp(l + 2.0 * r, (rr - 2.0 * r).max(l + 2.0 * r));
-        let y = y.clamp(t + 2.0 * r, (b - r - 64.0 * unit).max(t + 2.0 * r));
+        let (lo, hi) = (l + margin + half, rr - margin - half);
+        let x = if lo <= hi { x.clamp(lo, hi) } else { (l + rr) * 0.5 };
+        let y = y.clamp(t + margin + r, (b - margin - r - 64.0 * unit).max(t + margin + r));
         Some([x, y, r, turn])
     }
 
@@ -1141,7 +1145,7 @@ impl App {
                 ((x0 + x1) * 0.5, if above >= pad + 2.0 * unit { above } else { below })
             }
         };
-        let margin = pad * 1.6 + 2.0 * unit;
+        let margin = pad * 1.6 + if spinner.is_some() { 24.0 * unit } else { 2.0 * unit };
         let [l, _, r, b] = self.visible(&w);
         let x = (cx - tw * 0.5).clamp(l + margin, (r - tw - margin).max(l + margin));
         let y = y.min((b - th - pad - 2.0 * unit).max(0.0));
