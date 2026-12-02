@@ -1,5 +1,7 @@
 # Cameo
 
+![The sample video playing over a browser on a Windows desktop, with its background removed, next to the launcher](assets/screenshot.jpg)
+
 Play a video with the background removed, so the subject floats on your desktop
 in a transparent, always-on-top, click-through window. Think a hi-res Clippy or Bonzi
 Buddy, but it's the host of your favorite podcast or YouTube video.
