@@ -25,6 +25,10 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", 
 # The versions wgpu-hal uses, so its Metal types are ours (for reading decoded frames).
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes", "objc2-io-surface"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2"] }
+# Handing the keyboard back to the app that had it, and the menu bar's height (the
+# versions winit uses).
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSRunningApplication", "NSScreen", "NSWorkspace"] }
+objc2 = { version = "0.6.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 cameo-matte = { workspace = true, default-features = false }

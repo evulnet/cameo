@@ -13,6 +13,18 @@ pub struct Spot {
     pub right: i32,
 }
 
+/// How much of a screen's top is taken (by macOS's menu bar), in points; 0 elsewhere.
+pub fn top_inset() -> f64 {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new()
+        && let Some(screen) = objc2_app_kit::NSScreen::mainScreen(mtm)
+    {
+        let (frame, visible) = (screen.frame(), screen.visibleFrame());
+        return (frame.origin.y + frame.size.height - (visible.origin.y + visible.size.height)).max(0.0);
+    }
+    0.0
+}
+
 /// `None` where the taskbar can't be found; the caller falls back to the monitor's bottom.
 pub fn spot() -> Option<Spot> {
     imp::spot()
@@ -79,11 +91,14 @@ impl WindowRef {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         match window.window_handle().ok()?.as_raw() {
             RawWindowHandle::Win32(h) => Some(Self(h.hwnd.get())),
+            // On macOS, focus goes app to app: ours is our process.
+            RawWindowHandle::AppKit(_) => Some(Self(std::process::id() as isize)),
             _ => None,
         }
     }
 
-    /// The window with keyboard focus, where that can be found (Windows).
+    /// The window with keyboard focus, where that can be found (Windows; on macOS, the
+    /// frontmost app).
     pub fn foreground() -> Option<Self> {
         imp::foreground().map(Self)
     }
@@ -392,12 +407,32 @@ mod imp {
         Vec::new()
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn foreground() -> Option<isize> {
         None
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn activate(_window: isize) -> bool {
         false
+    }
+
+    /// The frontmost app's process.
+    #[cfg(target_os = "macos")]
+    pub fn foreground() -> Option<isize> {
+        use objc2_app_kit::NSWorkspace;
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        Some(app.processIdentifier() as isize).filter(|&pid| pid > 0)
+    }
+
+    /// Brings the app with this process to the front, if it's still running.
+    #[cfg(target_os = "macos")]
+    pub fn activate(pid: isize) -> bool {
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32) else {
+            return false;
+        };
+        app.activateWithOptions(NSApplicationActivationOptions::empty())
     }
 }
 

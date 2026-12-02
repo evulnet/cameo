@@ -818,10 +818,18 @@ impl App {
         });
         let width = ((sr - sl) * 1.2).clamp(220.0 * unit, 420.0 * unit).min(wd - 2.0 * margin);
         let left = ((sl + sr - width) / 2.0).clamp(margin, (wd - margin - width).max(margin));
+        // The window can start above the screen (to stand the subject on the taskbar),
+        // and macOS's menu bar takes the top of it: keep the bar below both.
+        let screen_top = w
+            .current_monitor()
+            .zip(w.inner_position().ok())
+            .map_or(0.0, |(m, p)| (m.position().y - p.y) as f32 + (desktop::top_inset() * w.scale_factor()) as f32)
+            .max(0.0);
+        let first = screen_top + margin;
         let mut top = st - gap - pad - h;
-        if top - pad < margin {
+        if top - pad < first {
             // No room above the head: over the lower legs.
-            top = (sb - gap - pad - h).clamp(margin + pad, (ht - margin - pad - h).max(margin + pad));
+            top = (sb - gap - pad - h).clamp(first + pad, (ht - margin - pad - h).max(first + pad));
         }
         [left + left_pad, top, left + width - pad - 2.2 * h, top + h]
     }
