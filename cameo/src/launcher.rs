@@ -202,9 +202,9 @@ impl MatteStatus {
             .name("matte-status".into())
             .spawn(move || {
                 // Videos whose old cache folders have been looked at (see `label_old`), once
-                // a run of the launcher, and in which cache.
+                // a run of the launcher for each cache and settings.
                 let mut looked = std::collections::HashSet::new();
-                let mut labeled_root: Option<PathBuf> = None;
+                let mut labeled_for: Option<(PathBuf, buffered::housekeeping::Wanted)> = None;
                 while let Ok(mut job) = rx.recv() {
                     // Only the latest matters.
                     while let Ok(newer) = rx.try_recv() {
@@ -219,8 +219,14 @@ impl MatteStatus {
                         }
                     }
                     let loops = crate::loops::all();
-                    if !labeled_root.as_ref().is_some_and(|r| *r == job.cache_root) {
-                        labeled_root = Some(job.cache_root.clone());
+                    let wanted = buffered::housekeeping::Wanted {
+                        size: job.max_size,
+                        half_rate: job.half_rate,
+                        memory: job.memory,
+                        recover: job.recover,
+                    };
+                    if labeled_for.as_ref() != Some(&(job.cache_root.clone(), wanted)) {
+                        labeled_for = Some((job.cache_root.clone(), wanted));
                         looked.clear();
                     }
                     for entry in &job.entries {
@@ -228,7 +234,7 @@ impl MatteStatus {
                         s.lock().unwrap().videos.insert(entry.clone(), videos.clone());
                         for v in videos {
                             let (size, half, memory, recover) = (job.max_size, job.half_rate, job.memory, job.recover);
-                            if looked.insert(v.clone()) && buffered::label_old(&v, &job.cache_root, memory) {
+                            if looked.insert(v.clone()) && buffered::label_old(&v, &job.cache_root, &wanted) {
                                 s.lock().unwrap().labeled += 1;
                             }
                             let span = loops.get(&v).copied();

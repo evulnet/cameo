@@ -1498,6 +1498,7 @@ fn made_with(info: &StreamInfo, max_size: u32, half: bool, memory: Memory, recov
         memory_frames: memory.frames,
         memory_every: memory.every,
         recover,
+        superseded: false,
     }
 }
 
@@ -1505,16 +1506,20 @@ fn made_with(info: &StreamInfo, max_size: u32, half: bool, memory: Memory, recov
 /// earlier) say it from now on, where they're `video`'s: worked out by trying the folder
 /// names of the usual settings (each size, with or without half rate and Recover with
 /// RVM, and the memory set now, the default or MatAnyone 2's own). So
-/// `housekeeping::unused` can tell whether they're still used. Whether any did.
-pub fn label_old(video: &Path, cache_root: &Path, memory_now: Memory) -> bool {
+/// `housekeeping::unused` can tell whether they're still used. If `video` has the folder
+/// the settings now (`now`) use, its others not worked out are noted as not used with
+/// them (superseded): made with other settings, or by an older Cameo that named folders
+/// otherwise. (Another video of the same name not in the playlist would have its matte
+/// taken for one of these.) Whether any were noted.
+pub fn label_old(video: &Path, cache_root: &Path, now: &housekeeping::Wanted) -> bool {
     let Ok(dirs) = std::fs::read_dir(cache_root) else { return false };
     let Ok(path) = std::path::absolute(video) else { return false };
     let prefix = format!("{}-", key_stem(&path));
-    let unlabeled: Vec<PathBuf> = dirs
+    let mut unlabeled: Vec<PathBuf> = dirs
         .flatten()
         .map(|d| d.path())
         .filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
-        .filter(|d| d.join("alpha.cache").exists() && !housekeeping::labeled(d))
+        .filter(|d| d.join("alpha.cache").exists() && !housekeeping::labeled(d, now))
         .collect();
     if unlabeled.is_empty() {
         return false;
@@ -1524,19 +1529,32 @@ pub fn label_old(video: &Path, cache_root: &Path, memory_now: Memory) -> bool {
     let mut found = false;
     let halves: &[bool] = if info.fps > HALF_RATE_ABOVE { &[false, true] } else { &[false] };
     for size in (360..=1080).step_by(60) {
-        for memory in [memory_now, Memory::default(), Memory::ORIGINAL] {
+        for memory in [now.memory, Memory::default(), Memory::ORIGINAL] {
             for &half in halves {
                 for recover in [false, true] {
                     let Ok(key) = cache_key(video, info, probe.retimed, size, half, memory, recover) else {
                         return found;
                     };
                     let dir = cache_root.join(key);
-                    if unlabeled.contains(&dir) && !housekeeping::labeled(&dir) {
+                    if let Some(i) = unlabeled.iter().position(|d| *d == dir) {
                         housekeeping::note(&dir, made_with(info, size, half, memory, recover));
+                        unlabeled.swap_remove(i);
                         found = true;
                     }
                 }
             }
+        }
+    }
+    let half = now.half_rate && info.fps > HALF_RATE_ABOVE;
+    let Ok(current) = cache_key(video, info, probe.retimed, now.size, half, now.memory, now.recover) else {
+        return found;
+    };
+    if cache_root.join(current).join("alpha.cache").exists() {
+        let record =
+            housekeeping::MadeWith { superseded: true, ..made_with(info, now.size, half, now.memory, now.recover) };
+        for dir in unlabeled {
+            housekeeping::note(&dir, record);
+            found = true;
         }
     }
     found
@@ -1936,28 +1954,37 @@ mod tests {
         );
         let cache_root = root.join("cache");
         let probe = cameo_decode::probe_video(&clip, &DecodeOptions::default()).unwrap();
-        // As Cameo 1.1.0-rc.1 left them: MatAnyone 2's own memory, and another size; and
-        // one of another video's with the same name start.
-        let old = |size, memory, recover| {
-            let key = cache_key(&clip, &probe.info, probe.retimed, size, false, memory, recover).unwrap();
-            let dir = cache_root.join(key);
+        let folder = |name: &str| {
+            let dir = cache_root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("alpha.cache"), [0; 16]).unwrap();
             dir
         };
+        // As Cameo 1.1.0-rc.1 left them: MatAnyone 2's own memory, and another size; one
+        // named as an older Cameo did; and one of another video's.
+        let old = |size, memory, recover| {
+            folder(&cache_key(&clip, &probe.info, probe.retimed, size, false, memory, recover).unwrap())
+        };
         let a = old(720, Memory::ORIGINAL, true);
         let b = old(540, Memory::ORIGINAL, false);
-        let other = cache_root.join("clip-0123456789abcdef");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("alpha.cache"), [0; 16]).unwrap();
-        assert!(label_old(&clip, &cache_root, Memory::default()));
+        let older = folder("clip-0123456789abcdef");
+        let other = folder("another-0123456789abcdef");
         let w = housekeeping::Wanted { size: 720, half_rate: false, memory: Memory::ORIGINAL, recover: true };
-        assert_eq!(housekeeping::unused(&cache_root, &w).1, 1, "the 540 one");
-        assert!(housekeeping::labeled(&a) && housekeeping::labeled(&b) && !housekeeping::labeled(&other));
-        // With the new default, both are made with other settings.
-        let w = housekeeping::Wanted { memory: Memory::default(), ..w };
-        assert_eq!(housekeeping::unused(&cache_root, &w).1, 2);
-        assert!(!label_old(&clip, &cache_root, Memory::default()), "nothing new");
+        assert!(label_old(&clip, &cache_root, &w));
+        assert_eq!(housekeeping::unused(&cache_root, &w).1, 2, "the 540 one, and the older one");
+        assert!(housekeeping::labeled(&a, &w) && housekeeping::labeled(&b, &w) && housekeeping::labeled(&older, &w));
+        assert!(!housekeeping::labeled(&other, &w));
+        assert!(!label_old(&clip, &cache_root, &w), "nothing new");
+        // With the new default, there's no folder it uses: the older one is no longer
+        // known to be unused, and isn't taken for unused with these settings either.
+        let new = housekeeping::Wanted { memory: Memory::default(), ..w };
+        assert_eq!(housekeeping::unused(&cache_root, &new).1, 2, "a and b");
+        assert!(!label_old(&clip, &cache_root, &new));
+        assert!(!housekeeping::labeled(&older, &new));
+        // Once it has one, it is.
+        old(720, Memory::default(), true);
+        assert!(label_old(&clip, &cache_root, &new));
+        assert_eq!(housekeeping::unused(&cache_root, &new).1, 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 

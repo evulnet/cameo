@@ -18,7 +18,10 @@ use super::Memory;
 const FILE: &str = "alpha.cache";
 const MADE_WITH: &str = "made-with.toml";
 
-/// The settings a video's matte was made with, kept in its folder.
+/// The settings a video's matte was made with, kept in its folder. Or, with `superseded`,
+/// settings it's known not to be used with: a folder from before folders said what they
+/// were made with, of a video that has the one those settings use already (see
+/// `label_old`). Matting into it again says what it's made with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MadeWith {
     pub size: u32,
@@ -29,6 +32,8 @@ pub struct MadeWith {
     pub memory_frames: u32,
     pub memory_every: u32,
     pub recover: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
 }
 
 /// The settings a MatAnyone 2 matte depends on, as they're set.
@@ -50,12 +55,21 @@ impl MadeWith {
             && self.half == (w.half_rate && self.high_fps)
             && (self.recover == w.recover || (w.recover && finished))
     }
+
+    /// Whether playing with `w` is known not to use this matte. A superseded one is
+    /// known only for the settings it was found with; for others it's unknown (kept).
+    fn unused_with(&self, w: &Wanted, finished: bool) -> bool {
+        match self.superseded {
+            true => self.used_with(w, false),
+            false => !self.used_with(w, finished),
+        }
+    }
 }
 
-/// Notes in `dir` (a video's cache folder) what its matte is made with, if it doesn't say yet.
+/// Notes in `dir` (a video's cache folder) what its matte is made with, unless it says so.
 pub fn note(dir: &Path, made: MadeWith) {
     let file = dir.join(MADE_WITH);
-    if file.exists() {
+    if made_with(dir) == Some(made) {
         return;
     }
     if let Ok(text) = toml::to_string(&made)
@@ -65,9 +79,9 @@ pub fn note(dir: &Path, made: MadeWith) {
     }
 }
 
-/// Whether `dir` says what it's made with.
-pub(super) fn labeled(dir: &Path) -> bool {
-    dir.join(MADE_WITH).exists()
+/// Whether `dir` says what it's made with, or that playing with `w` doesn't use it.
+pub(super) fn labeled(dir: &Path, w: &Wanted) -> bool {
+    made_with(dir).is_some_and(|m| !m.superseded || m.used_with(w, false))
 }
 
 fn made_with(dir: &Path) -> Option<MadeWith> {
@@ -85,7 +99,7 @@ impl Entry {
     /// Whether playing with `w` doesn't use it. Unknown for folders made before they said
     /// what they were made with (and not recognised since, see `label_old`), which are kept.
     fn unused_with(&self, w: &Wanted) -> bool {
-        made_with(&self.dir).is_some_and(|m| !m.used_with(w, self.dir.join(super::END_FILE).exists()))
+        made_with(&self.dir).is_some_and(|m| m.unused_with(w, self.dir.join(super::END_FILE).exists()))
     }
 }
 
@@ -217,6 +231,7 @@ mod tests {
             memory_frames: w.memory.frames,
             memory_every: w.memory.every,
             recover: true,
+            superseded: false,
         };
         let folders = [
             ("now", Some(now)),
@@ -228,6 +243,8 @@ mod tests {
             ("plain", Some(MadeWith { recover: false, ..now })),
             // From before folders said: kept.
             ("unknown", None),
+            // From before, and known not to be used with these settings; with others, kept.
+            ("superseded", Some(MadeWith { superseded: true, ..now })),
         ];
         for (name, made) in folders {
             let dir = root.join(name);
@@ -238,9 +255,9 @@ mod tests {
             }
         }
         std::fs::write(root.join("plain-finished").join(super::super::END_FILE), "10").unwrap();
-        assert_eq!(unused(&root, &w).1, 4);
+        assert_eq!(unused(&root, &w).1, 5);
         // Half rate on: of these (all of a video over 40 fps), only the folder made with
-        // it is used.
+        // it is used, and the superseded one isn't known to be unused.
         assert_eq!(unused(&root, &Wanted { half_rate: true, ..w }).1, 5);
         assert!(
             !Entry { dir: root.join("half"), bytes: 0, used: SystemTime::now() }
@@ -254,6 +271,7 @@ mod tests {
         let left: Vec<_> = ["now", "bigger", "plain-finished", "unknown"].iter().map(|n| root.join(n)).collect();
         assert!(left.iter().all(|d| d.exists()));
         assert!(!root.join("old-memory").exists() && !root.join("half").exists() && !root.join("plain").exists());
+        assert!(!root.join("superseded").exists());
         // Only the one in use is left, with its note.
         assert_eq!(unused(&root, &w).1, 1);
         std::fs::remove_dir_all(&root).unwrap();
