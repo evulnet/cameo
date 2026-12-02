@@ -1503,8 +1503,7 @@ pub fn matted(
     let half = half_rate && info.fps > HALF_RATE_ABOVE;
     if recover
         && frames.unwrap_or(0) == 0
-        && let Some(plain) =
-            finished_without_recover(video, &info, probe.retimed, max_size, half, memory, cache_root)
+        && let Some(plain) = finished_without_recover(video, &info, probe.retimed, max_size, half, memory, cache_root)
     {
         frames = cache::count(&plain, info.width, info.height)?;
         file = plain;
