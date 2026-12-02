@@ -15,6 +15,7 @@ use crate::playlist::{self, VIDEO_EXTENSIONS, is_video};
 use crate::settings::{self, Settings, find_resource};
 use crate::{Accel, MatteKind, buffered, install, ma2, update, ytdlp};
 
+mod ahead;
 mod getting_ready;
 mod guide;
 
@@ -71,6 +72,14 @@ struct Launcher {
     setup_queue: std::collections::VecDeque<SetupKind>,
     /// The setups done of those queued together, until they're all done.
     setup_done: Vec<SetupKind>,
+    /// The setup that failed last, until it's tried again or dismissed.
+    setup_failure: Option<getting_ready::Failed>,
+    /// Asking whether to close while something runs.
+    confirm_close: bool,
+    /// Closing anyway.
+    close_confirmed: bool,
+    /// Matting ahead by itself ("Always matte ahead").
+    ahead: ahead::Ahead,
     /// The setup guide, while it's open.
     guide: Option<guide::Guide>,
     /// What's playing (from whichever player), as of when it was last looked at.
@@ -271,7 +280,7 @@ struct Setup {
     cancelled: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupKind {
     Matanyone2,
     /// Only TensorRT, for a MatAnyone 2 environment that's set up already.
@@ -283,15 +292,6 @@ enum SetupKind {
 }
 
 impl SetupKind {
-    fn doing(self) -> &'static str {
-        match self {
-            Self::Matanyone2 => "Setting up MatAnyone 2",
-            Self::Ma2Tensorrt => "Adding TensorRT",
-            Self::GpuRuntime => "Getting the NVIDIA libraries",
-            Self::WarmUp => "Getting TensorRT ready for this graphics card",
-        }
-    }
-
     fn log(self) -> PathBuf {
         let name = match self {
             Self::GpuRuntime => "fetch-gpu-runtime.log",
@@ -316,7 +316,10 @@ impl Launcher {
         let settings = Settings::load();
         let settings_check_updates = settings.check_updates;
         let cache_usage = buffered::housekeeping::usage(&cache_root(&settings));
-        Self {
+        // What it was closed during, and TensorRT's engines (built once for this version, not
+        // when a video first plays).
+        let setup_queue = getting_ready::resumed(&settings.pending_setups);
+        let mut launcher = Self {
             saved: settings.clone(),
             settings,
             screens: cameo_overlay::screens(),
@@ -333,8 +336,12 @@ impl Launcher {
             speedups: None,
             gpu_runtime_missing: None,
             // Built ahead once (for this version), not when a video first plays.
-            setup_queue: crate::warm_up_wanted().then_some(SetupKind::WarmUp).into_iter().collect(),
+            setup_queue,
             setup_done: Vec::new(),
+            setup_failure: None,
+            confirm_close: false,
+            close_confirmed: false,
+            ahead: ahead::Ahead::default(),
             now_playing: None,
             now_playing_at: Instant::now(),
             guide: first.then(|| guide::Guide::new(MatteKind::Rvm)),
@@ -347,7 +354,10 @@ impl Launcher {
             web_focus: false,
             fetching: None,
             download: None,
-        }
+        };
+        // Taken up again now (and saved again if it's closed during them).
+        launcher.settings.pending_setups.clear();
+        launcher
     }
 
     /// Saves what changed here, keeping anything else that changed on disk meanwhile (the
@@ -389,16 +399,19 @@ impl Launcher {
     }
 
     fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut added = Vec::new();
         for p in paths {
             if p.is_dir()
                 || is_video(&p)
                 || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
             {
-                self.settings.playlist.push(p);
+                self.settings.playlist.push(p.clone());
+                added.push(p);
             } else {
                 self.message = Some((format!("{} doesn't look like a video", p.display()), true));
             }
         }
+        self.added_for_ahead(added);
     }
 
     fn play(&mut self) {
@@ -417,6 +430,8 @@ impl Launcher {
             render.cancelled = true;
             kill_tree(&mut render.child);
             let _ = render.child.wait();
+            let entries = render.entries.clone();
+            self.ahead_interrupted(&entries);
         }
         let exe = match std::env::current_exe() {
             Ok(e) => e,
@@ -833,6 +848,7 @@ impl Launcher {
         if self.setup.is_some() {
             return;
         }
+        self.setup_failure = None;
         let command = match kind {
             SetupKind::GpuRuntime => crate::fetch_gpu_runtime_command(),
             SetupKind::WarmUp => std::env::current_exe()
@@ -1228,9 +1244,6 @@ impl Launcher {
         if cancelled {
             self.message =
                 Some((format!("Stopped. Starting it again carries on from where it got to.{}", not_started()), false));
-        } else if !ok {
-            let failed = format!("{} failed; see {}.", kind.doing(), kind.log().display());
-            self.message = Some((format!("{failed}{}", not_started()), true));
         }
         self.setup = None;
         // Look again at what it has.
@@ -1253,6 +1266,9 @@ impl Launcher {
                 self.setup_done.clear();
             }
         } else {
+            if !cancelled {
+                self.setup_failed(kind, &lines);
+            }
             self.setup_queue.clear();
             self.setup_done.clear();
         }
@@ -1422,6 +1438,12 @@ impl Launcher {
                 ui.end_row();
             }
             if s.matte == MatteKind::Matanyone2 {
+                ui.label("Ahead");
+                ui.checkbox(&mut s.ma2_ahead, "Always matte ahead").on_hover_text(
+                    "Mattes the playlist's videos with MatAnyone 2 whenever nothing's playing, so they play without \
+                     waiting to buffer. It uses the graphics card meanwhile, and the matte cache's space (Advanced).",
+                );
+                ui.end_row();
                 ui.label("Edge clean-up");
                 percent_slider(ui, &mut s.edge_cleanup, 0.0..=1.0).on_hover_text(
                     "How much of the background's colour to take out of hair and other soft edges. Lower it if edges look too dark or smudged.",
@@ -1868,7 +1890,7 @@ fn now_playing_ui(ui: &mut egui::Ui, np: &crate::now_playing::NowPlaying) {
             small(
                 ui,
                 "MatAnyone 2 is slower than the video, so it plays once it can play to the end without stopping. \
-                 To skip the wait, choose Matte ahead from a video's menu beforehand.",
+                 To skip the wait, matte videos ahead: from a video's menu, or Always matte ahead in Options.",
             );
         }
         None => {
@@ -2143,6 +2165,16 @@ impl eframe::App for Launcher {
         }
         self.poll_setup();
         self.start_queued_setup();
+        // Not without asking, while something runs.
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed && !self.busy_closing().is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if self.confirm_close {
+            self.confirm_close_ui(&ctx);
+        }
+        self.ahead_tick();
         self.poll_render();
         self.poll_download(ui.ctx());
         if self.screens_at.elapsed() > SCREENS_EVERY {
@@ -2168,6 +2200,7 @@ impl eframe::App for Launcher {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.update_ui(ui);
                 self.getting_ready_ui(ui);
+                self.ahead_offer_ui(ui);
                 ui.heading("Videos");
                 // With the options folded away, the list takes the room they leave (what's
                 // under it measured last frame; the frame's margins too).
@@ -2233,6 +2266,7 @@ impl eframe::App for Launcher {
     }
 
     fn on_exit(&mut self) {
+        self.settings.pending_setups = self.pending_setups();
         self.save();
         if let Some(download) = &self.download {
             download.cancel();

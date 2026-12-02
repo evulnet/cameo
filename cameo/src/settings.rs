@@ -82,6 +82,11 @@ pub struct Settings {
     pub skipped_update: Option<String>,
     /// Where videos downloaded from websites go; the Videos folder's Cameo folder if unset.
     pub download_dir: Option<PathBuf>,
+    /// With MatAnyone 2, the launcher mattes the playlist's videos ahead while nothing plays.
+    pub ma2_ahead: bool,
+    /// Downloads the launcher was closed during, to carry on with next time it opens
+    /// ("matanyone2", "ma2-tensorrt", "gpu-runtime", "warm-up").
+    pub pending_setups: Vec<String>,
 }
 
 impl Default for Settings {
@@ -126,6 +131,8 @@ impl Default for Settings {
             check_updates: true,
             skipped_update: None,
             download_dir: None,
+            ma2_ahead: false,
+            pending_setups: Vec::new(),
         }
     }
 }

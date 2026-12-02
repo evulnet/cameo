@@ -24,6 +24,9 @@ renders the result with `wgpu`. Ways to use it:
   While a video plays, the launcher says what it is, how it's being matted (such as RVM
   on TensorRT, with the model made for 1920x1080), and, with MatAnyone 2, how far it is from
   starting and why it waits.
+  What it's downloading or getting ready shows above the playlist: each step, how much has
+  come, what's next, and what Play does meanwhile. Closing the launcher asks first, and it
+  carries on from where it got to next time it opens.
 - **Save transparent** (`cameo render`, or **Save transparent…** in a video's menu in the launcher): matte
   the whole video and save it with its background removed, as a video with an alpha
   channel and the original sound: WebM (VP9, small; browsers, OBS) or MOV (ProRes 4444,
@@ -349,6 +352,9 @@ the launcher).
   with files, folders or playlists) mattes it now, so it plays without buffering later.
   Stopped part way, it carries on from there next time. Videos are kept up to the
   cache's size limit (10 GB by default), dropping the ones played longest ago.
+  With **Always matte ahead** (Options, Matting; the setup guide turns it on with MatAnyone 2),
+  the launcher mattes the playlist's videos by itself whenever nothing's playing; without it,
+  adding videos offers to.
 - MatAnyone 2 gives only the matte, so at soft edges the video's pixels still hold some of
   the old background, which shows as a faint halo. Cameo estimates the subject's own colour
   there instead (blur fusion, Forte and Pitié 2021), on the GPU as each frame is drawn

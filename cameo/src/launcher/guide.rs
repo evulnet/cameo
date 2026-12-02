@@ -174,6 +174,8 @@ pub(super) struct Guide {
     matte: MatteKind,
     setup_ma2: bool,
     ma2_tensorrt: bool,
+    /// Always matte ahead.
+    ma2_ahead: bool,
     gpu_runtime: bool,
     auto_accel: bool,
 }
@@ -186,6 +188,7 @@ impl Guide {
             matte: if matte == MatteKind::Matanyone2 { matte } else { MatteKind::Rvm },
             setup_ma2: true,
             ma2_tensorrt: false,
+            ma2_ahead: true,
             gpu_runtime: true,
             auto_accel: true,
         }
@@ -297,6 +300,9 @@ impl Launcher {
 
     fn finish_guide(&mut self, guide: &Guide, offers: &Offers, ma2_ready: bool) {
         self.settings.matte = guide.matte;
+        if guide.matte == MatteKind::Matanyone2 {
+            self.settings.ma2_ahead = guide.ma2_ahead;
+        }
         if offers.accel.is_some() && guide.auto_accel {
             self.settings.accel = Accel::Auto;
         }
@@ -424,6 +430,14 @@ fn matting(ui: &mut egui::Ui, guide: &mut Guide, fit: Fit, fit_text: &str, ma2_r
             } else {
                 ui.checkbox(&mut guide.setup_ma2, "Set it up when I finish (about 6 GB; RVM plays meanwhile)");
             }
+            ui.checkbox(&mut guide.ma2_ahead, "Always matte ahead").on_hover_text(
+                "Changed any time in Options, Matting. It uses the graphics card in the background, and disk space \
+                 for the mattes (10 GB at most, by default).",
+            );
+            note(
+                ui,
+                "Videos you add are matted in the background while nothing's playing, so they play without waiting.",
+            );
         });
     }
 }
@@ -502,11 +516,15 @@ fn done(ui: &mut egui::Ui, guide: &Guide, offers: &Offers, ma2_ready: bool) {
         ));
     }
     if guide.matte == MatteKind::Matanyone2 {
-        lines.push(
+        lines.push(if guide.ma2_ahead {
+            "Each video shows in the playlist how much of it is matted. Cameo mattes them ahead while nothing's \
+             playing, so press Play once they're ticked to watch without waiting."
+                .into()
+        } else {
             "Each video shows in the playlist how much of it is matted. To watch one without waiting, choose \
              Matte ahead from its menu in the playlist beforehand."
-                .into(),
-        );
+                .into()
+        });
     }
     lines.push(
         "Add videos with Add videos… or by dropping them on the window, then press Play. Drag the person to \
