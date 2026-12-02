@@ -702,12 +702,29 @@ fn add_gpu_runtime_to_path() {
 }
 
 /// Uses ffmpeg from an `ffmpeg` folder next to cameo (or its `bin` folder), if there is one.
+/// On macOS, also Homebrew's, which isn't on the PATH of apps opened from Finder.
 fn add_ffmpeg_to_path() {
     let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let dir = find_resource(Path::new("ffmpeg"));
     if let Some(dir) = [dir.join("bin"), dir].into_iter().find(|d| d.join(exe).is_file()) {
         log::debug!("using ffmpeg from {}", dir.display());
         prepend_to_path(dir);
+        return;
+    }
+    if cfg!(target_os = "macos") {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if !std::env::split_paths(&path).any(|d| d.join(exe).is_file())
+            && let Some(dir) =
+                ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from).into_iter().find(|d| d.join(exe).is_file())
+        {
+            log::debug!("using ffmpeg from {}", dir.display());
+            let mut paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            paths.push(dir);
+            if let Ok(path) = std::env::join_paths(paths) {
+                // SAFETY: called at the top of main, before any other threads exist.
+                unsafe { std::env::set_var("PATH", path) };
+            }
+        }
     }
 }
 
