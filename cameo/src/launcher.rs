@@ -262,6 +262,11 @@ impl MatteStatus {
         EntryStatus::Matted { complete, videos: videos.len(), fraction }
     }
 
+    /// Whether `video` is matted to the end, as last looked; `None` if not looked at.
+    fn complete(&self, video: &Path) -> Option<bool> {
+        self.shared.lock().unwrap().matted.get(video).map(|m| m.is_some_and(|m| m.complete()))
+    }
+
     /// The `n`th video (from 0) of the playlist, as entries expand.
     fn nth_video(&self, entries: &[PathBuf], n: usize) -> Option<PathBuf> {
         let st = self.shared.lock().unwrap();
@@ -453,15 +458,7 @@ impl Launcher {
         self.stop();
         self.save();
         // Both would be matting the same videos. What's matted ahead so far is kept.
-        if let Some(render) = &mut self.render
-            && render.output.is_none()
-        {
-            render.cancelled = true;
-            kill_tree(&mut render.child);
-            let _ = render.child.wait();
-            let entries = render.entries.clone();
-            self.ahead_interrupted(&entries);
-        }
+        self.stop_ahead();
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {
@@ -1488,7 +1485,8 @@ impl Launcher {
             if s.matte == MatteKind::Matanyone2 {
                 ui.label("Ahead");
                 ui.checkbox(&mut s.ma2_ahead, "Always matte ahead").on_hover_text(
-                    "Mattes the playlist's videos with MatAnyone 2 whenever nothing's playing, so they play without \
+                    "Mattes the playlist's videos with MatAnyone 2 whenever nothing's playing (or what plays is \
+                     matted already), so they play without \
                      waiting to buffer. It uses the graphics card meanwhile, and the matte cache's space (Advanced).",
                 );
                 ui.end_row();
@@ -1528,8 +1526,8 @@ impl Launcher {
             )
             .on_hover_text(
                 "Sharpens the picture as it's drawn, after it's scaled to the overlay's size (contrast adaptive \
-                 sharpening, as in AMD's CAS): a touch, 20-30%, crisps up a video played larger or smaller than it \
-                 is. Only the colour, not the subject's outline. From the next video that starts.",
+                 sharpening, as in AMD's CAS), crisping up a video played larger or smaller than it is. It holds back \
+                 where there's contrast already, so even 100% (as the setup guide sets) stays subtle. Only the colour, not the subject's outline. From the next video that starts.",
             );
             ui.end_row();
 

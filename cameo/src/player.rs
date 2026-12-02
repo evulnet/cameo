@@ -1,6 +1,7 @@
 //! Playback: the clock, pause and seeking. Frames come from a [`Provider`], which either
 //! mattes them as they're needed or reads a matte computed ahead of time.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -135,7 +136,7 @@ pub struct Session {
     pub volume: f32,
     pub muted: bool,
     pub looping: bool,
-    /// The overlay's size, once it's been changed with the mouse wheel.
+    /// The overlay's size, once it's been changed (Up / Down, or Ctrl + wheel).
     pub scale: Option<f64>,
     /// Where the user moved the subject to (its feet, in screen pixels), once they have.
     pub placed: Option<(i32, i32)>,
@@ -144,6 +145,8 @@ pub struct Session {
     pub items: usize,
     /// The video's name, for screengrabs.
     pub title: String,
+    /// The video.
+    pub video: PathBuf,
     /// Called when the volume, mute, looping or size changes, to save them.
     pub on_change: Box<dyn FnMut(&Session) + Send>,
 }
@@ -269,6 +272,7 @@ pub fn run(
                 waiting_for: status.message.clone(),
                 index: session.index + 1,
                 count: session.items,
+                video: Some(session.video.clone()),
                 written: 0,
             });
             overlay.status(status.clone());
@@ -529,6 +533,7 @@ mod tests {
             index,
             items,
             title: String::new(),
+            video: PathBuf::new(),
             on_change: Box::new(|_| {}),
         }
     }

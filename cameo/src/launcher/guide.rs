@@ -182,6 +182,8 @@ pub(super) struct Guide {
     cache_limit_gb: f64,
     gpu_runtime: bool,
     auto_accel: bool,
+    /// Sharpen after scaling (CAS, at full strength).
+    sharpen: bool,
     /// Add the sample video to the playlist (None: there isn't one, or the playlist has videos).
     sample: Option<bool>,
 }
@@ -199,6 +201,7 @@ impl Guide {
             cache_limit_gb: crate::settings::DEFAULT_CACHE_LIMIT_GB,
             gpu_runtime: true,
             auto_accel: true,
+            sharpen: true,
             sample: (playlist_empty && super::sample::path().is_some()).then_some(true),
         }
     }
@@ -316,6 +319,12 @@ impl Launcher {
         }
         if offers.accel.is_some() && guide.auto_accel {
             self.settings.accel = Accel::Auto;
+        }
+        // Ticked, a strength picked in Options stays.
+        if !guide.sharpen {
+            self.settings.sharpen = 0.0;
+        } else if self.settings.sharpen == 0.0 {
+            self.settings.sharpen = 1.0;
         }
         let mut queue = Vec::new();
         if offers.gpu_runtime && guide.gpu_runtime {
@@ -574,13 +583,17 @@ fn done(ui: &mut egui::Ui, guide: &mut Guide, offers: &Offers, ma2_ready: bool) 
     }
     lines.push(
         "Add videos with Add videos… or by dropping them on the window, then press Play. Drag the person to \
-         move them, Ctrl and the mouse wheel to resize them; ? on the overlay shows all its controls."
+         move them, Up / Down to resize them, and the mouse wheel for the volume; ? on the overlay shows all its controls."
             .into(),
     );
     for line in lines {
         para(ui, &line);
         ui.add_space(4.0);
     }
+    ui.checkbox(&mut guide.sharpen, "Sharpen videos as they're scaled to the screen").on_hover_text(
+        "A touch of contrast adaptive sharpening (after AMD's CAS) on the scaled picture, which brings back \
+         detail scaling softens. Its strength is Sharpen in Options, Advanced.",
+    );
     if let Some(sample) = &mut guide.sample {
         ui.checkbox(sample, "Add a sample video to the playlist, to try Cameo straight away")
             .on_hover_text(super::sample::CREDIT);

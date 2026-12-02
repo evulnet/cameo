@@ -1,7 +1,7 @@
 //! What's playing, for the launcher: `cameo play` writes it to a small file now and then,
 //! and the launcher shows it (also when playback was started from a right-click).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,9 @@ pub struct NowPlaying {
     /// Position in the playlist (from 1), and its length.
     pub index: usize,
     pub count: usize,
+    /// The video itself: the launcher mattes others ahead while one already matted plays.
+    #[serde(default)]
+    pub video: Option<PathBuf>,
     /// When it was written, in seconds since 1970.
     #[serde(default)]
     pub written: u64,
@@ -45,6 +48,19 @@ pub fn read() -> Option<NowPlaying> {
     let text = std::fs::read_to_string(path()).ok()?;
     let np: NowPlaying = toml::from_str(&text).ok()?;
     (now().saturating_sub(np.written) <= STALE.as_secs()).then_some(np)
+}
+
+/// About to open `video` (`index` from 1, of `count`): written before it's opened, so the
+/// launcher stops matting it ahead in time, rather than once it plays.
+pub fn opening(video: &Path, index: usize, count: usize) {
+    Writer::default().update(NowPlaying {
+        title: video.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        matting: "getting ready".into(),
+        index,
+        count,
+        video: Some(video.to_path_buf()),
+        ..Default::default()
+    });
 }
 
 /// Playback has ended.

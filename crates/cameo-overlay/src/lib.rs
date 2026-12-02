@@ -375,12 +375,12 @@ const SEEK_LINGER: Duration = Duration::from_millis(2500);
 /// How long "Press ? for the controls" shows.
 const HINT: Duration = Duration::from_secs(4);
 const HINT_TEXT: &str = "Press ? for the controls";
-/// Size change per wheel notch, as a factor.
+/// Size change per Up / Down press or Ctrl + wheel notch, as a factor.
 const SCALE_STEP: f64 = 1.06;
 // As the launcher's Size slider.
 const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.25..=3.0;
 
-/// Volume change per key press or wheel notch.
+/// Volume change per wheel notch.
 const VOLUME_STEP: f32 = 0.05;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1282,8 +1282,11 @@ impl App {
             Key::Character(c) if c == "j" => Control::SeekBy(-10.0),
             Key::Character(c) if c == "l" => Control::SeekBy(10.0),
             Key::Named(NamedKey::Home) => Control::SeekTo(0.0),
-            Key::Named(NamedKey::ArrowUp) => Control::VolumeBy(VOLUME_STEP),
-            Key::Named(NamedKey::ArrowDown) => Control::VolumeBy(-VOLUME_STEP),
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => {
+                let up = *key == Key::Named(NamedKey::ArrowUp);
+                self.rescale(if up { SCALE_STEP } else { 1.0 / SCALE_STEP });
+                return;
+            }
             Key::Character(c) if c.eq_ignore_ascii_case("m") => Control::ToggleMute,
             Key::Character(c) if c.eq_ignore_ascii_case("r") => Control::ToggleLoop,
             Key::Character(c) if c.eq_ignore_ascii_case("o") => Control::OpenLauncher,
@@ -1673,11 +1676,9 @@ impl ApplicationHandler<OverlayEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
-                // Highlighted (clicked, or by the hotkey), or with Ctrl, the wheel sizes the
-                // subject, except over the seek and volume bars; otherwise it's the volume.
-                let on_bars = self.cursor.is_some_and(|p| self.on_volume(p) || self.on_bar(p));
+                // The volume; with Ctrl, the subject's size (as Up / Down).
                 if notches == 0.0 {
-                } else if (self.focused && !on_bars) || self.modifiers.control_key() {
+                } else if self.modifiers.control_key() {
                     self.rescale(SCALE_STEP.powf(notches as f64));
                 } else if self.status.volume.is_some() {
                     self.control(Control::VolumeBy(notches * VOLUME_STEP));
@@ -1770,8 +1771,8 @@ fn help_rows(hotkey: Option<&str>) -> Vec<(String, String)> {
         ("Left / Right", "Back / forward 5 s (Shift: 30 s)"),
         ("J / L", "Back / forward 10 s"),
         ("0-9, Home", "Jump to 0%-90%, to the start"),
-        ("Up / Down", "Volume"),
-        ("Mouse wheel", "Bigger / smaller (over the volume: volume)"),
+        ("Mouse wheel", "Volume"),
+        ("Up / Down, Ctrl + wheel", "Bigger / smaller (remembered)"),
         ("M", "Mute"),
         ("R", "Repeat on / off"),
         ("N / P", "Next / previous video"),

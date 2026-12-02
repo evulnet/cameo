@@ -134,8 +134,8 @@ it plays.
 | J / L | Back / forward 10 s |
 | 0-9, Home | Jump to 0%-90%, to the start |
 | Click or drag on the seek bar | Seek |
-| Up / Down, drag the volume bar, or the mouse wheel over it (or while not focused) | Volume |
-| Mouse wheel (or Ctrl + wheel at any time) | Make the subject bigger / smaller; remembered, as Size in the launcher |
+| Mouse wheel, or drag the volume bar | Volume |
+| Up / Down, or Ctrl + wheel | Make the subject bigger / smaller; remembered, as Size in the launcher |
 | M | Mute |
 | R, or click the repeat icon | Repeat on / off |
 | N / P, or the media keys | Next / previous video (P restarts the video if it's past 3 s) |
@@ -360,7 +360,9 @@ the launcher).
   Stopped part way, it carries on from there next time. Videos are kept up to the
   cache's size limit (50 GB by default, or none; in Options, Advanced, and the first-start guide), dropping the ones played longest ago.
   With **Always matte ahead** (Options, Matting, or on the setup guide's MatAnyone 2 page; off by default),
-  the launcher mattes the playlist's videos by itself whenever nothing's playing; without it,
+  the launcher mattes the playlist's videos by itself whenever nothing's playing, or while a
+  video already matted plays (the next to play first; it stops when playing gets to one that
+  isn't, which mattes as it plays); without it,
   adding videos offers to.
 - MatAnyone 2 gives only the matte, so at soft edges the video's pixels still hold some of
   the old background, which shows as a faint halo. Cameo estimates the subject's own colour
@@ -431,7 +433,7 @@ ones that matter.
 | **Matting** (Matting; `--matte`) | `rvm` is real time almost anywhere; `matanyone2` is far sharper but needs a strong GPU and mattes ahead; `chroma` (green screen) costs nothing | RVM leaves a soft halo of background around the subject |
 | **Decoding: On the GPU** (Playback; `--hwdec auto`, the default) | On: the GPU's video decoder decodes, leaving the CPU free | Nothing, normally. Turn it off (`--hwdec off`) if a video shows glitches, or if a GPU's decoder doesn't handle the codec |
 | **Width** (`--width W`) | A smaller width decodes and mattes fewer pixels | The video itself plays at that resolution, so the subject is softer on screen |
-| **Sharpen** (`--sharpen 0.3`; off by default) | Off, as it costs a little GPU time per window pixel. On, contrast adaptive sharpening (as in AMD's FidelityFX CAS) after the video is scaled to the overlay's size: a touch, 20-30%, crisps up a video played larger or smaller than it is | Too much shows as grain or thin bright lines along edges. It sharpens the colour only, not the subject's outline |
+| **Sharpen** (`--sharpen 1`; 100% when ticked in the first-start guide, as it is by default, otherwise off) | Contrast adaptive sharpening (as in AMD's FidelityFX CAS) after the video is scaled to the overlay's size, crisping up a video played larger or smaller than it is. It holds back where there's contrast already, so even 100% stays subtle; it costs a little GPU time per window pixel | Too much shows as grain or thin bright lines along edges. It sharpens the colour only, not the subject's outline |
 
 **RVM**
 

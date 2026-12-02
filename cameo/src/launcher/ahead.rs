@@ -1,8 +1,9 @@
 //! Matting ahead without being asked each time: with "Always matte ahead", the playlist's
-//! videos are matted with MatAnyone 2 while nothing plays; without it, adding videos offers to.
+//! videos are matted with MatAnyone 2 while nothing plays, or while one already matted
+//! plays (it needs the graphics card for nothing else); without it, adding videos offers to.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -32,31 +33,50 @@ impl Launcher {
         self.child.is_some() || self.now_playing.is_some()
     }
 
-    /// With Always matte ahead, starts on what isn't matted yet once nothing else is going on.
+    /// The video playing, if it's matted to the end: matting others ahead meanwhile
+    /// doesn't take the graphics card from it.
+    fn playing_matted(&self) -> Option<PathBuf> {
+        let video = self.now_playing.as_ref()?.video.clone()?;
+        (self.status.complete(&video) == Some(true)).then_some(video)
+    }
+
+    /// Stops matting ahead (not saving), to carry on with later. What's matted so far is kept.
+    pub(super) fn stop_ahead(&mut self) {
+        let Some(render) = &mut self.render else { return };
+        if render.output.is_some() || render.cancelled {
+            return;
+        }
+        render.cancelled = true;
+        super::kill_tree(&mut render.child);
+        let _ = render.child.wait();
+        let entries = render.entries.clone();
+        self.ahead_interrupted(&entries);
+    }
+
+    /// With Always matte ahead, starts on what isn't matted yet once nothing else needs
+    /// the graphics card: nothing plays, or what plays is matted already. Stops when
+    /// playing gets to a video that isn't (before it opens: it would wait for the matte).
     pub(super) fn ahead_tick(&mut self) {
         if self.ahead.looked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return;
         }
         self.ahead.looked = Some(Instant::now());
-        if self.settings.matte != MatteKind::Matanyone2
-            || !self.settings.ma2_ahead
-            || self.render.is_some()
-            || self.playing_anywhere()
-            || self.getting(&[SetupKind::Matanyone2, SetupKind::Ma2Tensorrt])
-            || !self.ma2_ready()
+        if self.settings.matte != MatteKind::Matanyone2 || !self.settings.ma2_ahead {
+            return;
+        }
+        let beside = self.playing_matted();
+        if self.playing_anywhere() && beside.is_none() {
+            self.stop_ahead();
+            return;
+        }
+        if self.render.is_some() || self.getting(&[SetupKind::Matanyone2, SetupKind::Ma2Tensorrt]) || !self.ma2_ready()
         {
             return;
         }
-        let todo: Vec<PathBuf> = self
-            .settings
-            .playlist
-            .iter()
-            .filter(|e| !self.ahead.tried.contains(*e))
-            .filter(|e| {
-                matches!(self.status.entry(e, None), EntryStatus::Matted { complete, videos, .. } if complete < videos)
-            })
-            .cloned()
-            .collect();
+        let todo = ahead_order(&self.settings.playlist, beside.as_deref(), |e| {
+            !self.ahead.tried.contains(e)
+                && matches!(self.status.entry(e, None), EntryStatus::Matted { complete, videos, .. } if complete < videos)
+        });
         if todo.is_empty() {
             return;
         }
@@ -84,17 +104,13 @@ impl Launcher {
     /// ahead, or here otherwise.
     pub(super) fn ahead_gone(&mut self) {
         let playlist = &self.settings.playlist;
-        let Some(render) = &mut self.render else { return };
+        let Some(render) = &self.render else { return };
         if render.output.is_some() || render.cancelled || render.entries.iter().all(|e| playlist.contains(e)) {
             return;
         }
-        render.cancelled = true;
-        super::kill_tree(&mut render.child);
-        let _ = render.child.wait();
-        let entries = render.entries.clone();
-        let left: Vec<PathBuf> = entries.iter().filter(|e| playlist.contains(e)).cloned().collect();
+        let left: Vec<PathBuf> = render.entries.iter().filter(|e| playlist.contains(e)).cloned().collect();
+        self.stop_ahead();
         self.poll_render();
-        self.ahead_interrupted(&entries);
         if !self.settings.ma2_ahead && !left.is_empty() {
             self.start_prepare(left);
         }
@@ -139,7 +155,8 @@ impl Launcher {
                 if ui
                     .button("Always matte ahead")
                     .on_hover_text(
-                        "From now on, Cameo mattes the playlist's videos ahead whenever nothing's playing, using the \
+                        "From now on, Cameo mattes the playlist's videos ahead whenever nothing's playing (or what plays \
+                         is matted already), using the \
                          graphics card meanwhile. Change it in Options, Matting.",
                     )
                     .clicked()
@@ -153,5 +170,40 @@ impl Launcher {
             });
         });
         ui.add_space(6.0);
+    }
+}
+
+/// The entries of `playlist` to matte ahead (those `wanted`), in the order they'd play:
+/// with `playing` (a video of it), from the one after it, round to the start. Not the one
+/// playing, or a folder with it in: its matte is in use.
+fn ahead_order(playlist: &[PathBuf], playing: Option<&Path>, wanted: impl Fn(&PathBuf) -> bool) -> Vec<PathBuf> {
+    let at = playing.and_then(|v| playlist.iter().position(|e| v.starts_with(e)));
+    let (before, after) = playlist.split_at(at.map_or(0, |i| i + 1));
+    after
+        .iter()
+        .chain(before)
+        .filter(|e| !playing.is_some_and(|v| v.starts_with(e)))
+        .filter(|e| wanted(e))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mattes_ahead_from_the_next_to_play_and_not_the_one_playing() {
+        let list: Vec<PathBuf> = ["a.mp4", "b.mp4", "c.mp4", "d.mp4"].iter().map(PathBuf::from).collect();
+        let names = |v: Vec<PathBuf>| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" ");
+        assert_eq!(names(ahead_order(&list, None, |_| true)), "a.mp4 b.mp4 c.mp4 d.mp4");
+        let playing = Path::new("c.mp4");
+        assert_eq!(names(ahead_order(&list, Some(playing), |_| true)), "d.mp4 a.mp4 b.mp4");
+        assert_eq!(names(ahead_order(&list, Some(playing), |e| e != Path::new("d.mp4"))), "a.mp4 b.mp4");
+        // Playing from a folder of the list: not that folder.
+        let list: Vec<PathBuf> = ["a.mp4", "f", "b.mp4"].iter().map(PathBuf::from).collect();
+        assert_eq!(names(ahead_order(&list, Some(Path::new("f/x.mp4")), |_| true)), "b.mp4 a.mp4");
+        // Playing something not in the list: from the start.
+        assert_eq!(names(ahead_order(&list, Some(Path::new("z.mp4")), |_| true)), "a.mp4 f b.mp4");
     }
 }
