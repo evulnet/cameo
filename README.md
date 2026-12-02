@@ -44,7 +44,7 @@ matting runs on any GPU through DirectML; for NVIDIA's faster CUDA/TensorRT, run
 `scripts\fetch-gpu-runtime.ps1` in the Cameo folder.
 
 A Microsoft Store version is on the way. It's the same Cameo, signed, installed and
-updated by the Store, with **Play with Cameo** on videos from the start (not on folders), but
+updated by the Store, with ffmpeg included and **Play with Cameo** on videos from the start (not on folders), but
 it can't download from websites (**Add link…**, `cameo download`): the Store doesn't allow
 that. For those, use a package from the releases page. See [Microsoft Store
 build](#microsoft-store-build).
@@ -193,8 +193,10 @@ older system-wide CUDA installs won't do.
 
 The Store version is built with the `store` feature, which leaves out downloading from
 websites (**Add link…**, the Downloads setting and `cameo download`). It also doesn't offer
-**Add to Start and right-click menus**: its package declares those. Everything else is the
-same. To build it and make the `.msix` (needs makeappx and signtool, from the Windows SDK):
+**Add to Start and right-click menus**: its package declares those. The package includes
+ffmpeg (a GPL build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), pinned
+with its checksum in the script; its license and source are in the package's `ffmpeg` folder).
+Everything else is the same. To build it and make the `.msix` (needs makeappx and signtool, from the Windows SDK):
 
 ```powershell
 $env:ORT_CUDA_VERSION = "13"

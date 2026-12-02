@@ -9,6 +9,9 @@
 # instead, to install it on this PC for testing (see the end of this script). Needs the
 # Windows SDK, or makeappx and signtool on PATH.
 #
+# ffmpeg and ffprobe come with it (a GPL build from github.com/BtbN/FFmpeg-Builds, pinned
+# below with its checksum; cached in %TEMP%\cameo-ffmpeg).
+#
 # -Name, -Publisher and -PublisherDisplayName are the app's identity from Partner Center
 # (Product management > Product identity).
 
@@ -19,9 +22,12 @@ param(
     [string]$PublisherDisplayName = "Cameo",
     [string]$Version = "",
     [string]$Out = "cameo-windows-x64-store.msix",
+    [string]$FfmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip",
+    [string]$FfmpegSha256 = "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4",
     [switch]$TestSign
 )
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"  # the progress bar makes Invoke-WebRequest very slow
 $repo = Split-Path -Parent $PSScriptRoot
 Add-Type -AssemblyName System.Drawing
 
@@ -63,6 +69,38 @@ Copy-Item $model "$layout\models\"
 Copy-Item (Join-Path $repo "packaging\LICENSE-RVM.txt") "$layout\models\"
 Copy-Item (Join-Path $repo "scripts\fetch-gpu-runtime.ps1") "$layout\scripts\"
 Copy-Item (Join-Path $repo "README.md"), (Join-Path $repo "LICENSE") $layout
+
+# ffmpeg, in ffmpeg\bin, where cameo looks for it.
+$cache = Join-Path ([IO.Path]::GetTempPath()) "cameo-ffmpeg"
+New-Item -ItemType Directory -Force $cache | Out-Null
+$zipName = [IO.Path]::GetFileName(([Uri]$FfmpegUrl).AbsolutePath)
+$zip = Join-Path $cache $zipName
+if (-not ((Test-Path $zip) -and (Get-FileHash $zip -Algorithm SHA256).Hash -eq $FfmpegSha256)) {
+    Write-Host "downloading $zipName"
+    Invoke-WebRequest -UseBasicParsing $FfmpegUrl -OutFile $zip
+    if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $FfmpegSha256) {
+        Remove-Item $zip
+        throw "checksum mismatch for $zipName"
+    }
+}
+$unzipped = Join-Path $cache ([IO.Path]::GetFileNameWithoutExtension($zipName))
+if (-not (Test-Path $unzipped)) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $cache)
+}
+New-Item -ItemType Directory -Force "$layout\ffmpeg\bin" | Out-Null
+Copy-Item "$unzipped\bin\ffmpeg.exe", "$unzipped\bin\ffprobe.exe" "$layout\ffmpeg\bin\"
+Copy-Item "$unzipped\bin\*.dll" "$layout\ffmpeg\bin\"
+Copy-Item "$unzipped\LICENSE.txt" "$layout\ffmpeg\LICENSE.txt"
+$notice = @"
+ffmpeg and ffprobe in bin are FFmpeg (https://ffmpeg.org), built by
+https://github.com/BtbN/FFmpeg-Builds with the libraries it lists, and distributed under the
+GNU General Public License v3 (LICENSE.txt). This build is $zipName from
+$FfmpegUrl
+Its source: FFmpeg at the commit in that name (https://git.ffmpeg.org/ffmpeg.git), and the
+build scripts, which pin each library's source, at https://github.com/BtbN/FFmpeg-Builds.
+"@
+[IO.File]::WriteAllText("$layout\ffmpeg\README.txt", $notice)
 
 # The tiles and logos, from the icon.
 $icon = [System.Drawing.Image]::FromFile((Join-Path $repo "assets\icon.png"))
