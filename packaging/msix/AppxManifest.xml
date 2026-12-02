@@ -13,7 +13,7 @@
   <Identity Name="@NAME@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Cameo</DisplayName>
+    <DisplayName>Cameo Player</DisplayName>
     <PublisherDisplayName>@PUBLISHER_DISPLAY_NAME@</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -30,7 +30,7 @@
     <!-- The launcher, in the Start menu. Opening videos with it (Open with, and "Play with
          Cameo" under Show more options) adds them to its queue. -->
     <Application Id="Cameo" Executable="cameow.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Cameo" Description="Plays videos of people over your desktop, without their background."
+      <uap:VisualElements DisplayName="Cameo Player" Description="Plays videos of people over your desktop, without their background."
         BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
       </uap:VisualElements>
@@ -65,7 +65,7 @@
     </Application>
     <!-- `cameo` on the command line (an alias for cameo.exe, which has a console). -->
     <Application Id="CameoCli" Executable="cameo.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Cameo (command line)" Description="Cameo's command line."
+      <uap:VisualElements DisplayName="Cameo Player (command line)" Description="Cameo's command line."
         BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
         AppListEntry="none" />
       <Extensions>

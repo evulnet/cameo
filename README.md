@@ -43,7 +43,7 @@ The packages include the RVM model (GPL-3.0, see `models/LICENSE-RVM.txt`). On W
 matting runs on any GPU through DirectML; for NVIDIA's faster CUDA/TensorRT, run
 `scripts\fetch-gpu-runtime.ps1` in the Cameo folder.
 
-A Microsoft Store version is on the way. It's the same Cameo, signed, installed and
+A Microsoft Store version, **Cameo Player**, is on the way. It's the same Cameo, signed, installed and
 updated by the Store, with ffmpeg included and **Play with Cameo** on videos from the start (not on folders), but
 it can't download from websites (**Add link…**, `cameo download`): the Store doesn't allow
 that. For those, use a package from the releases page. See [Microsoft Store
