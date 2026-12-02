@@ -182,14 +182,15 @@ pub(super) struct Guide {
     cache_limit_gb: f64,
     gpu_runtime: bool,
     auto_accel: bool,
-    /// Sharpen after scaling (CAS, at full strength).
+    /// Sharpen after scaling (CAS, at full strength if it was off). Off at first, as it's a
+    /// matter of taste, and costs some GPU time.
     sharpen: bool,
     /// Add the sample video to the playlist (None: there isn't one, or the playlist has videos).
     sample: Option<bool>,
 }
 
 impl Guide {
-    pub(super) fn new(matte: MatteKind, playlist_empty: bool) -> Self {
+    pub(super) fn new(matte: MatteKind, playlist_empty: bool, sharpen: bool) -> Self {
         Self {
             page: Page::Welcome,
             hw: None,
@@ -201,7 +202,7 @@ impl Guide {
             cache_limit_gb: crate::settings::DEFAULT_CACHE_LIMIT_GB,
             gpu_runtime: true,
             auto_accel: true,
-            sharpen: true,
+            sharpen,
             sample: (playlist_empty && super::sample::path().is_some()).then_some(true),
         }
     }
@@ -592,7 +593,8 @@ fn done(ui: &mut egui::Ui, guide: &mut Guide, offers: &Offers, ma2_ready: bool) 
     }
     ui.checkbox(&mut guide.sharpen, "Sharpen videos as they're scaled to the screen").on_hover_text(
         "A touch of contrast adaptive sharpening (after AMD's CAS) on the scaled picture, which brings back \
-         detail scaling softens. Its strength is Sharpen in Options, Advanced.",
+         detail scaling softens, at the cost of a little graphics card time. Off, unless you like it: its \
+         strength is Sharpen in Options, Advanced.",
     );
     if let Some(sample) = &mut guide.sample {
         ui.checkbox(sample, "Add a sample video to the playlist, to try Cameo straight away")

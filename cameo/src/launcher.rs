@@ -372,7 +372,7 @@ impl Launcher {
             // Known from the start: matting ahead mustn't start on what's playing elsewhere.
             now_playing: crate::now_playing::read(),
             now_playing_at: Instant::now(),
-            guide: first.then(|| guide::Guide::new(MatteKind::Rvm, playlist_empty)),
+            guide: first.then(|| guide::Guide::new(MatteKind::Rvm, playlist_empty, false)),
             below_list: 60.0,
             about: About::default(),
             // The Store keeps its version up to date.
@@ -1527,7 +1527,7 @@ impl Launcher {
             .on_hover_text(
                 "Sharpens the picture as it's drawn, after it's scaled to the overlay's size (contrast adaptive \
                  sharpening, as in AMD's CAS), crisping up a video played larger or smaller than it is. It holds back \
-                 where there's contrast already, so even 100% (as the setup guide sets) stays subtle. Only the colour, not the subject's outline. From the next video that starts.",
+                 where there's contrast already, so even 100% (as ticking it in the setup guide sets) stays subtle. Only the colour, not the subject's outline. From the next video that starts.",
             );
             ui.end_row();
 
@@ -1867,7 +1867,11 @@ impl Launcher {
             });
         self.about.open = open && !start_guide;
         if start_guide {
-            self.guide = Some(guide::Guide::new(self.settings.matte, self.settings.playlist.is_empty()));
+            self.guide = Some(guide::Guide::new(
+                self.settings.matte,
+                self.settings.playlist.is_empty(),
+                self.settings.sharpen > 0.0,
+            ));
         }
         if !open {
             // Worked out again next time.
