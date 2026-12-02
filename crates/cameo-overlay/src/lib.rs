@@ -876,7 +876,28 @@ impl App {
             Some([l, t, r, b]) => [(l + r) * 0.5, t + (b - t) * 0.35],
             None => self.video_middle(w),
         };
-        Some([x, y, 18.0 * unit, turn])
+        // On screen, with room under it for what it's waiting for (see label_rect).
+        let r = 18.0 * unit;
+        let [l, t, rr, b] = self.visible(w);
+        let x = x.clamp(l + 2.0 * r, (rr - 2.0 * r).max(l + 2.0 * r));
+        let y = y.clamp(t + 2.0 * r, (b - r - 64.0 * unit).max(t + 2.0 * r));
+        Some([x, y, r, turn])
+    }
+
+    /// The part of the window that's on screen (above the taskbar), in window pixels: the
+    /// window can go past the screen's edges (to stand the subject over the Start button,
+    /// say). The whole window if that isn't known.
+    fn visible(&self, w: &Window) -> [f32; 4] {
+        let size = w.inner_size();
+        let window = [0.0, 0.0, size.width as f32, size.height as f32];
+        let (Some(spot), Ok(pos)) = (self.spot, w.inner_position()) else { return window };
+        let top =
+            w.current_monitor().map_or(i32::MIN, |m| m.position().y) + (desktop::top_inset() * w.scale_factor()) as i32;
+        let screen =
+            [spot.left - pos.x, top.saturating_sub(pos.y), spot.right - pos.x, spot.floor - pos.y].map(|v| v as f32);
+        let area =
+            [screen[0].max(window[0]), screen[1].max(window[1]), screen[2].min(window[2]), screen[3].min(window[3])];
+        if area[0] < area[2] && area[1] < area[3] { area } else { window }
     }
 
     /// Where a subject's chest would be with none to go by: the middle of the video, a
@@ -1111,7 +1132,9 @@ impl App {
             }
         };
         let margin = pad * 1.6 + 2.0 * unit;
-        let x = (cx - tw * 0.5).clamp(margin, (size.width as f32 - tw - margin).max(margin));
+        let [l, _, r, b] = self.visible(&w);
+        let x = (cx - tw * 0.5).clamp(l + margin, (r - tw - margin).max(l + margin));
+        let y = y.min((b - th - pad - 2.0 * unit).max(0.0));
         ([x.round(), y.round(), tw, th], text_box)
     }
 
