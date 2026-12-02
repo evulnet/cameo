@@ -380,7 +380,14 @@ fn providers(acc: Accelerator, model: &Path, cache: Option<&Path>) -> Vec<Execut
     #[allow(unused)]
     let want = |a: Accelerator| acc == a;
     #[allow(unused)]
-    let cache_dir = |name: &str| cache.or(model.parent()).unwrap_or(Path::new(".")).join(name);
+    let cache_dir = |name: &str| {
+        let dir = cache.or(model.parent()).unwrap_or(Path::new(".")).join(name);
+        // The providers make only the last folder.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::debug!("couldn't make {}: {e}", dir.display());
+        }
+        dir
+    };
     #[cfg(feature = "tensorrt")]
     if want(Accelerator::TensorRt) {
         // Building a TensorRT engine takes a while; cache it.

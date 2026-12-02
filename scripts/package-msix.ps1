@@ -53,7 +53,10 @@ foreach ($f in @($cli, (Join-Path $Bin "cameow.exe"))) {
     if (-not (Test-Path $f)) { throw "$f not found: build cameo first (see the top of this script)" }
 }
 # A build without the store feature can download from websites, which the Store doesn't allow.
+# (Windows PowerShell stops at anything the program writes to stderr, such as a log line.)
+$ErrorActionPreference = "Continue"
 $help = & $cli --help 2>&1 | Out-String
+$ErrorActionPreference = "Stop"
 if ($help -match "(?m)^\s+download\s") { throw "$cli was built without --features store" }
 $model = Join-Path $repo "models\rvm_mobilenetv3_fp32.onnx"
 if (-not (Test-Path $model)) { throw "$model not found: run scripts\fetch-models.ps1" }

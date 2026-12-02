@@ -720,7 +720,75 @@ fn add_gpu_runtime_to_path() {
         return;
     };
     log::info!("using NVIDIA runtime from {}", dir.display());
+    if install::packaged() {
+        log::debug!("a Store install: loading the NVIDIA runtime itself");
+        load_gpu_runtime(&dir);
+    }
     prepend_to_path(dir);
+}
+
+/// A Store install doesn't look on PATH for DLLs, only in its own folder and Windows'. So
+/// the gpu-runtime folder is added to where DLLs are looked for by name (the cuDNN and
+/// TensorRT parts loaded later), and the libraries the CUDA and TensorRT providers link to
+/// are loaded now, from there: Windows then uses those.
+#[cfg(all(windows, any(feature = "cuda", feature = "tensorrt")))]
+fn load_gpu_runtime(dir: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+        fn AddDllDirectory(dir: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    }
+    // The application's folder, System32 and the folders added with AddDllDirectory.
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+    // And the folder of the DLL being loaded, for what it links to.
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let dir_w = wide(dir);
+    // SAFETY: `dir_w` is a NUL-terminated path that outlives the calls.
+    unsafe {
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == 0 || AddDllDirectory(dir_w.as_ptr()).is_null()
+        {
+            log::warn!("couldn't add {} to where DLLs are found: {}", dir.display(), std::io::Error::last_os_error());
+        }
+    }
+    let names = [
+        "cudart64_13.dll",
+        "cublasLt64_13.dll",
+        "cublas64_13.dll",
+        "cufft64_12.dll",
+        "curand64_10.dll",
+        "nvrtc64_130_0.dll",
+        "cudnn64_9.dll",
+        #[cfg(feature = "tensorrt")]
+        "nvinfer_10.dll",
+        #[cfg(feature = "tensorrt")]
+        "nvinfer_plugin_10.dll",
+        #[cfg(feature = "tensorrt")]
+        "nvonnxparser_10.dll",
+    ];
+    for name in names {
+        let path = dir.join(name);
+        if !path.exists() {
+            continue;
+        }
+        let path_w = wide(&path);
+        // SAFETY: as above; the module stays loaded for the life of the process.
+        let module = unsafe {
+            LoadLibraryExW(
+                path_w.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        };
+        if module.is_null() {
+            log::warn!("couldn't load {}: {}", path.display(), std::io::Error::last_os_error());
+        } else {
+            log::debug!("loaded {name}");
+        }
+    }
 }
 
 /// Uses ffmpeg from an `ffmpeg` folder next to cameo (or its `bin` folder), if there is one.
