@@ -50,13 +50,20 @@ too, and run `cameo`:
 brew install evulnet/tap/cameo
 ```
 
+That puts `cameo` on the PATH (in `/opt/homebrew/bin`), with the rest of it (models, the
+sample video, the setup scripts) in `/opt/homebrew/opt/cameo/libexec`. No quarantine to
+clear: Homebrew's download isn't quarantined. `brew upgrade cameo` gets new releases and
+`brew uninstall cameo` removes it. Your settings and MatAnyone 2 (set up from the launcher)
+live in `~/Library/Application Support/cameo`, and the matte cache in `~/Library/Caches`,
+so they stay through upgrades.
+
 Packages for Windows, macOS (Apple silicon) and Linux are on the
 [releases page](https://github.com/evulnet/cameo/releases). Unzip one anywhere. Cameo
 also needs [ffmpeg](https://ffmpeg.org): `winget install Gyan.FFmpeg` on Windows, `brew install
 ffmpeg` on macOS, your package manager on Linux (or put it in an `ffmpeg` folder next to
 Cameo). Then run `cameo` (on Windows, `cameow.exe`) for the launcher, and on Windows press
 **Add to Start and right-click menus** there. The builds aren't signed: on macOS, clear the download
-quarantine first with `xattr -dr com.apple.quarantine cameo-macos-arm64`, and on Windows,
+quarantine of the package first with `xattr -dr com.apple.quarantine cameo-macos-arm64`, and on Windows,
 SmartScreen may ask you to confirm the first run.
 
 To try it straight away, press **Try the sample video** in the launcher's empty playlist (or
