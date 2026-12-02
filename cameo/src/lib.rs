@@ -351,6 +351,9 @@ struct Matte {
     /// alpha, which otherwise play as they are.
     chosen: bool,
     model: PathBuf,
+    /// `model` is the default (any size): a video of a size there's a specialized model
+    /// for is matted with that instead (see `model_for`).
+    auto_model: bool,
     accel: Accel,
     ratio: Option<f32>,
     key: String,
@@ -371,6 +374,7 @@ impl MatteArgs {
             kind: self.matte.unwrap_or(s.matte),
             chosen: self.matte.is_some(),
             model: find_resource(self.model.as_ref().unwrap_or(&s.model)),
+            auto_model: self.model.is_none() && s.model == Settings::default().model,
             accel: self.accel.unwrap_or(s.accel),
             ratio: self.ratio,
             key: self.key.clone(),
@@ -455,6 +459,29 @@ impl Matter for LazyMatter {
     fn takes_yuv(&self) -> bool {
         self.loaded.as_ref().is_some_and(|m| m.takes_yuv())
     }
+}
+
+/// With the default model on a GPU, a model specialized to `width`x`height` if there's
+/// one next to it (`rvm_mobilenetv3_1920x1080_r0.267_fp16_rgba.onnx`, made by
+/// scripts/prepare_model.py): several times faster than the one for any size.
+fn model_for(matte: &Matte, width: u32, height: u32) -> Option<PathBuf> {
+    // CoreML runs the fp16 ones slower than the original.
+    if !matte.auto_model || matte.accel == Accel::Cpu || matte.ratio.is_some() || cfg!(target_os = "macos") {
+        return None;
+    }
+    let prefix = format!("rvm_mobilenetv3_{width}x{height}_");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(matte.model.parent()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with("_fp16_rgba.onnx"))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
 }
 
 /// The matter for live matting, or for `matanyone2` the one that seeds each run.
@@ -568,12 +595,23 @@ fn open(video: &Path, o: OpenOptions) -> anyhow::Result<Box<dyn Provider>> {
             opts.worker.recover.then(|| Box::new(LazyMatter::new(o.matte.clone())) as Box<dyn Matter>);
         return Ok(Box::new(buffered::Buffered::new(video, decode, seed, watch, opts)?));
     }
-    let matter = match o.matter {
+    let specialized = model_for(o.matte, info.width, info.height);
+    let wanted = specialized.as_deref().unwrap_or(&o.matte.model);
+    let matter = match o.matter.filter(|m| m.model().is_none_or(|p| p == wanted)) {
         Some(mut m) => {
             m.reset();
             m
         }
-        None => build_matter(o.matte)?,
+        None => match specialized {
+            Some(model) => {
+                log::info!("matting with {}, made for {}x{}", model.display(), info.width, info.height);
+                build_matter(&Matte { model, ..o.matte.clone() }).or_else(|e| {
+                    log::warn!("{e:#}; using {} instead", o.matte.model.display());
+                    build_matter(o.matte)
+                })?
+            }
+            None => build_matter(o.matte)?,
+        },
     };
     // Models specialized to one resolution get frames of exactly that size (letterboxed).
     decode.size = matter.fixed_size().or(o.size);
@@ -934,8 +972,11 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
                     // Each at its own size (so it's matted as Matte ahead does, and as
                     // it would play on its own): the overlay gets ready for it first.
                     // Models made for one size take frames of that size, whatever the video's.
-                    let fixed =
-                        matter.as_ref().and_then(|m| m.fixed_size()).filter(|_| matte.kind != MatteKind::Matanyone2);
+                    // (Unless the model is picked for each video's size.)
+                    let fixed = matter
+                        .as_ref()
+                        .and_then(|m| m.fixed_size())
+                        .filter(|_| matte.kind != MatteKind::Matanyone2 && !matte.auto_model);
                     let decode = cameo_decode::DecodeOptions { width: args.width, ..Default::default() };
                     let next = match fixed {
                         Some(_) => None,
@@ -1149,9 +1190,17 @@ impl Input {
 }
 
 fn bench(args: BenchArgs) -> anyhow::Result<()> {
-    let matte = args.input.matte.resolve(&Settings::load());
+    let mut matte = args.input.matte.resolve(&Settings::load());
     if let MatteKind::Matanyone2 = matte.kind {
         return bench_buffered(args, &matte);
+    }
+    // The model playing would pick.
+    let probe = DecodeOptions { width: args.input.width, ..Default::default() };
+    if let Ok(p) = cameo_decode::probe_video(&args.input.video, &probe)
+        && let Some(model) = model_for(&matte, p.info.width, p.info.height)
+    {
+        log::info!("matting with {}, made for {}x{}", model.display(), p.info.width, p.info.height);
+        matte.model = model;
     }
     let matter = build_matter(&matte)?;
     let decode = DecodeOptions {
@@ -1410,6 +1459,35 @@ mod tests {
 
     fn parse_strs(args: &[&str]) -> Result<Command, clap::Error> {
         parse(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn picks_the_model_made_for_the_video_size() {
+        let models = std::env::temp_dir().join(format!("cameo-models-test-{}", std::process::id()));
+        std::fs::create_dir_all(&models).unwrap();
+        for name in [
+            "rvm_mobilenetv3_fp32.onnx",
+            "rvm_mobilenetv3_1920x1080_r0.267_fp32.onnx",
+            "rvm_mobilenetv3_1920x1080_r0.267_fp16_rgba.onnx",
+            "rvm_mobilenetv3_1280x720_r0.4_fp16.onnx",
+        ] {
+            std::fs::write(models.join(name), b"").unwrap();
+        }
+        let Ok(Command::Play(p)) = parse_strs(&["a.mp4"]) else { panic!() };
+        let mut matte = p.matte.resolve(&Settings::default());
+        assert!(matte.auto_model);
+        matte.model = models.join("rvm_mobilenetv3_fp32.onnx");
+        let picked = model_for(&matte, 1920, 1080);
+        assert_eq!(picked, Some(models.join("rvm_mobilenetv3_1920x1080_r0.267_fp16_rgba.onnx")));
+        // Only fp16 RGBA ones, and only for exactly that size.
+        assert_eq!(model_for(&matte, 1280, 720), None);
+        assert_eq!(model_for(&matte, 1080, 1920), None);
+        assert_eq!(model_for(&Matte { accel: Accel::Cpu, ..matte.clone() }, 1920, 1080), None);
+        // A model asked for is used as it is.
+        let Ok(Command::Play(p)) = parse_strs(&["--model", "mine.onnx", "a.mp4"]) else { panic!() };
+        assert!(!p.matte.resolve(&Settings::default()).auto_model);
+        std::fs::remove_dir_all(&models).unwrap();
     }
 
     #[test]

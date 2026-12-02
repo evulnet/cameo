@@ -102,6 +102,7 @@ pub struct RvmTimings {
 
 pub struct Rvm {
     pub timings: RvmTimings,
+    model: PathBuf,
     /// GPU-resident state for CUDA / TensorRT; declared first so it drops before the session.
     #[cfg(feature = "cuda")]
     cuda_io: Option<cuda_io::CudaIo>,
@@ -203,6 +204,7 @@ impl Rvm {
         };
         Ok(Self {
             timings: RvmTimings::default(),
+            model: model.to_path_buf(),
             #[cfg(feature = "cuda")]
             cuda_io,
             #[cfg(all(windows, feature = "cuda"))]
@@ -440,6 +442,10 @@ fn coreml_units() -> ort::ep::coreml::ComputeUnits {
 impl Matter for Rvm {
     fn name(&self) -> &str {
         "rvm"
+    }
+
+    fn model(&self) -> Option<&Path> {
+        Some(&self.model)
     }
 
     fn fixed_size(&self) -> Option<(u32, u32)> {

@@ -238,6 +238,11 @@ pub trait Matter: Send {
     fn fixed_size(&self) -> Option<(u32, u32)> {
         None
     }
+    /// The model file it runs, if any: a matter is reused for the next video only if
+    /// that wants the same one.
+    fn model(&self) -> Option<&std::path::Path> {
+        None
+    }
     /// Optional per-stage timing breakdown, for `cameo bench`.
     fn timing_report(&self) -> Option<String> {
         None

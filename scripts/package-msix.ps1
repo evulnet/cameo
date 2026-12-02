@@ -3,6 +3,8 @@
 #   $env:ORT_CUDA_VERSION = "13"
 #   cargo build --release --locked -p cameo --features cuda,tensorrt,directml,store
 #   powershell -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
+#   python scripts\prepare_model.py --width 1920 --height 1080 --fp16 --rgba-io
+#   python scripts\prepare_model.py --width 1280 --height 720 --fp16 --rgba-io
 #   powershell -ExecutionPolicy Bypass -File scripts\package-msix.ps1 [-TestSign]
 #
 # The Store signs the package itself; -TestSign signs it with a self-signed certificate
@@ -69,6 +71,12 @@ Copy-Item (Join-Path $Bin "cameo.exe"), (Join-Path $Bin "cameow.exe") $layout
 # The ONNX Runtime provider and DirectML libraries.
 Get-ChildItem (Join-Path $Bin "*.dll") | ForEach-Object { Copy-Item $_.FullName $layout }
 Copy-Item $model "$layout\models\"
+# The models made for 1080p and 720p (scripts\prepare_model.py), which cameo picks for
+# videos of those sizes: several times faster.
+$specialized = Get-ChildItem (Join-Path $repo "models") -Filter "rvm_mobilenetv3_*x*_fp16_rgba.onnx" |
+    Where-Object { $_.Name -match "_(1920x1080|1280x720)_" }
+if (-not $specialized) { Write-Warning "no models made for 1080p or 720p in models\: see the top of this script" }
+$specialized | ForEach-Object { Copy-Item $_.FullName "$layout\models\" }
 Copy-Item (Join-Path $repo "packaging\LICENSE-RVM.txt") "$layout\models\"
 Copy-Item (Join-Path $repo "scripts\fetch-gpu-runtime.ps1") "$layout\scripts\"
 Copy-Item (Join-Path $repo "README.md"), (Join-Path $repo "LICENSE") $layout

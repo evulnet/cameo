@@ -1,3 +1,5 @@
-rvm_mobilenetv3_fp32.onnx is Robust Video Matting by Shanchuan Lin et al., distributed
-under the GNU General Public License v3.0. Source, training code and the license text:
-https://github.com/PeterL1n/RobustVideoMatting
+The rvm_mobilenetv3_*.onnx models are Robust Video Matting by Shanchuan Lin et al.,
+distributed under the GNU General Public License v3.0. Source, training code and the
+license text: https://github.com/PeterL1n/RobustVideoMatting
+rvm_mobilenetv3_fp32.onnx is the released model; the ones with a size in their name are
+made from it by scripts/prepare_model.py in Cameo's source.

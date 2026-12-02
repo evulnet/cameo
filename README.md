@@ -225,6 +225,12 @@ python scripts/prepare_model.py --width 1920 --height 1080 --rgba-io          # 
 python scripts/prepare_model.py --width 1920 --height 1080 --rgba-io --fp16   # half precision
 ```
 
+The Windows and Linux downloads (and Cameo Player) include fp16 RGBA models made this way for
+1080p and 720p. With the default model and a GPU, cameo uses one of these for videos of
+their size by itself, and the any-size model for the rest (on a Mac it keeps to the original,
+which CoreML runs faster). Put more next to them, such as
+`rvm_mobilenetv3_3840x2160_r0.125_fp16_rgba.onnx`, and it picks those too.
+
 The script checks the result against the original model and refuses to write it if
 they disagree. Videos of other sizes are scaled and letterboxed to fit. fp32 matches
 the original model to within rounding. fp16 is slightly faster, but about 0.1% of soft-edge

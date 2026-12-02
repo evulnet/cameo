@@ -48,11 +48,26 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Build
         run: cargo build --release --locked -p cameo --features ${{ matrix.features }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The released RVM model, and (not for macOS, where CoreML runs them slower) ones made
+      # from it for 1080p and 720p videos, which cameo picks for those sizes: several times
+      # faster on GPUs.
+      - name: Models
+        shell: bash
+        run: |
+          set -eu
+          if [ "${{ runner.os }}" = Windows ]; then pwsh -NoProfile -File scripts/fetch-models.ps1; else sh scripts/fetch-models.sh; fi
+          if [ "${{ runner.os }}" != macOS ]; then
+            python -m pip install -q -r scripts/requirements.txt
+            python scripts/prepare_model.py --width 1920 --height 1080 --fp16 --rgba-io
+            python scripts/prepare_model.py --width 1280 --height 720 --fp16 --rgba-io
+          fi
       - name: Package (Microsoft Store)
         if: matrix.store
         shell: pwsh
         run: |
-          ./scripts/fetch-models.ps1
           ./scripts/package-msix.ps1 -Out cameo-${{ matrix.name }}.msix
           "ASSET=cameo-${{ matrix.name }}.msix" >> $env:GITHUB_ENV
       - name: Package
@@ -67,15 +82,15 @@ jobs:
             # The ONNX Runtime provider and DirectML libraries (links in target/; copy the files).
             for f in target/release/*.dll; do cp -L "$f" "$dir/"; done
             cp scripts/fetch-models.ps1 scripts/fetch-gpu-runtime.ps1 scripts/setup-matanyone2.ps1 "$dir/scripts/"
-            pwsh -NoProfile -File scripts/fetch-models.ps1
           else
             cp target/release/cameo "$dir/"
             for f in target/release/*.so target/release/*.dylib; do [ -e "$f" ] && cp -L "$f" "$dir/"; done
             cp scripts/fetch-models.sh scripts/setup-matanyone2.sh "$dir/scripts/"
-            sh scripts/fetch-models.sh
           fi
           cp scripts/requirements.txt "$dir/scripts/" 2>/dev/null || true
-          cp models/rvm_mobilenetv3_fp32.onnx "$dir/models/"
+          for f in models/rvm_mobilenetv3_fp32.onnx models/rvm_mobilenetv3_*_fp16_rgba.onnx; do
+            [ -e "$f" ] && cp "$f" "$dir/models/"
+          done
           cp packaging/LICENSE-RVM.txt "$dir/models/"
           cp README.md LICENSE "$dir/"
           if [ "${{ runner.os }}" = Windows ]; then
