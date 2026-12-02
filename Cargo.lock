@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "cameo"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "anyhow",
  "cameo-audio",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-audio"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "anyhow",
  "cameo-core",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-core"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "log",
  "thiserror 2.0.21",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-decode"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "cameo-core",
  "log",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-matte"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "cameo-core",
  "log",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cameo-overlay"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
