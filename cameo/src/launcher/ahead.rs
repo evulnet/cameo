@@ -79,6 +79,27 @@ impl Launcher {
         self.ahead.offer.clear();
     }
 
+    /// Entries left the list (removed, cleared, or another playlist opened): stops matting
+    /// them ahead. What else was in that run starts again: by itself with Always matte
+    /// ahead, or here otherwise.
+    pub(super) fn ahead_gone(&mut self) {
+        let playlist = &self.settings.playlist;
+        let Some(render) = &mut self.render else { return };
+        if render.output.is_some() || render.cancelled || render.entries.iter().all(|e| playlist.contains(e)) {
+            return;
+        }
+        render.cancelled = true;
+        super::kill_tree(&mut render.child);
+        let _ = render.child.wait();
+        let entries = render.entries.clone();
+        let left: Vec<PathBuf> = entries.iter().filter(|e| playlist.contains(e)).cloned().collect();
+        self.poll_render();
+        self.ahead_interrupted(&entries);
+        if !self.settings.ma2_ahead && !left.is_empty() {
+            self.start_prepare(left);
+        }
+    }
+
     /// The offer, above the playlist, after videos are added.
     pub(super) fn ahead_offer_ui(&mut self, ui: &mut egui::Ui) {
         let (playlist, status) = (&self.settings.playlist, &self.status);

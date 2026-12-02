@@ -424,10 +424,16 @@ impl Launcher {
     fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut added = Vec::new();
         for p in paths {
-            if p.is_dir()
-                || is_video(&p)
-                || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
-            {
+            // A playlist: what's in it.
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8")) {
+                match playlist::read_m3u(&p) {
+                    Ok(entries) => {
+                        self.settings.playlist.extend(entries.iter().cloned());
+                        added.extend(entries);
+                    }
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            } else if p.is_dir() || is_video(&p) {
                 self.settings.playlist.push(p.clone());
                 added.push(p);
             } else {
@@ -543,6 +549,7 @@ impl Launcher {
             Ok(entries) => {
                 self.settings.playlist = entries;
                 self.selected = None;
+                self.ahead_gone();
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.message = Some((format!("Opened {name}."), false));
             }
@@ -596,6 +603,7 @@ impl Launcher {
             if ui.add_enabled(any, egui::Button::new("Clear")).clicked() {
                 self.settings.playlist.clear();
                 self.selected = None;
+                self.ahead_gone();
             }
             ui.separator();
             if ui
@@ -705,6 +713,7 @@ impl Launcher {
             RowAction::Remove => {
                 self.settings.playlist.remove(i);
                 self.selected = None;
+                self.ahead_gone();
             }
             RowAction::Move(j) => {
                 self.settings.playlist.swap(i, j);
