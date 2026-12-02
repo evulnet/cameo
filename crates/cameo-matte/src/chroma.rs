@@ -41,6 +41,10 @@ impl Matter for ChromaKey {
         "chroma"
     }
 
+    fn describe(&self) -> String {
+        "Green screen (chroma key)".into()
+    }
+
     fn process(&mut self, frame: &mut Frame) -> Result<()> {
         for px in frame.rgba.as_chunks_mut::<4>().0 {
             px[3] = self.alpha(px[0], px[1], px[2]);

@@ -70,6 +70,9 @@ struct Launcher {
     setup_queue: std::collections::VecDeque<SetupKind>,
     /// The setup guide, while it's open.
     guide: Option<guide::Guide>,
+    /// What's playing (from whichever player), as of when it was last looked at.
+    now_playing: Option<crate::now_playing::NowPlaying>,
+    now_playing_at: Instant,
     /// How tall what's under the playlist was, last frame.
     below_list: f32,
     about: About,
@@ -268,6 +271,8 @@ enum SetupKind {
     Ma2Tensorrt,
     /// The NVIDIA libraries for RVM's CUDA and TensorRT (scripts/fetch-gpu-runtime.ps1).
     GpuRuntime,
+    /// Building RVM's TensorRT engines ahead (`cameo warm-up`).
+    WarmUp,
 }
 
 impl SetupKind {
@@ -276,11 +281,21 @@ impl SetupKind {
             Self::Matanyone2 => "Setting up MatAnyone 2",
             Self::Ma2Tensorrt => "Adding TensorRT",
             Self::GpuRuntime => "Getting the NVIDIA libraries",
+            Self::WarmUp => "Getting TensorRT ready for this graphics card",
         }
     }
 
+    /// For RVM, rather than MatAnyone 2.
+    fn for_rvm(self) -> bool {
+        matches!(self, Self::GpuRuntime | Self::WarmUp)
+    }
+
     fn log(self) -> PathBuf {
-        let name = if self == Self::GpuRuntime { "fetch-gpu-runtime.log" } else { "setup-matanyone2.log" };
+        let name = match self {
+            Self::GpuRuntime => "fetch-gpu-runtime.log",
+            Self::WarmUp => "warm-up.log",
+            _ => "setup-matanyone2.log",
+        };
         settings::config_dir().join(name)
     }
 }
@@ -315,7 +330,10 @@ impl Launcher {
             status: MatteStatus::new(ctx),
             speedups: None,
             gpu_runtime_missing: None,
-            setup_queue: Default::default(),
+            // Built ahead once (for this version), not when a video first plays.
+            setup_queue: crate::warm_up_wanted().then_some(SetupKind::WarmUp).into_iter().collect(),
+            now_playing: None,
+            now_playing_at: Instant::now(),
             guide: first.then(|| guide::Guide::new(MatteKind::Rvm)),
             below_list: 60.0,
             about: About::default(),
@@ -424,6 +442,9 @@ impl Launcher {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
+            // It had no chance to.
+            crate::now_playing::clear();
+            self.now_playing = None;
         }
     }
 
@@ -803,6 +824,13 @@ impl Launcher {
         }
         let command = match kind {
             SetupKind::GpuRuntime => crate::fetch_gpu_runtime_command(),
+            SetupKind::WarmUp => std::env::current_exe()
+                .map(|exe| {
+                    let mut c = Command::new(exe);
+                    c.arg("warm-up");
+                    c
+                })
+                .map_err(anyhow::Error::from),
             _ => ma2::setup_command(None),
         };
         let mut command = match command {
@@ -1172,9 +1200,8 @@ impl Launcher {
                     "TensorRT is added: for each new video size, it builds what it needs in the background for a few minutes, then plays fastest."
                 }
                 SetupKind::Matanyone2 => "MatAnyone 2 is set up.",
-                SetupKind::GpuRuntime => {
-                    "The NVIDIA libraries are in place: Automatic now uses TensorRT (or CUDA). The first video of each size takes a little longer to start."
-                }
+                SetupKind::GpuRuntime => "The NVIDIA libraries are in place: Automatic now uses TensorRT (or CUDA).",
+                SetupKind::WarmUp => "TensorRT is ready: 1080p and 720p videos start straight away.",
             };
             (done.into(), false)
         } else {
@@ -1185,6 +1212,9 @@ impl Launcher {
         self.speedups = None;
         self.gpu_runtime_missing = None;
         if ok {
+            if kind == SetupKind::GpuRuntime && crate::warm_up_wanted() {
+                self.setup_queue.push_front(SetupKind::WarmUp);
+            }
             self.start_queued_setup();
         } else {
             self.setup_queue.clear();
@@ -1193,11 +1223,11 @@ impl Launcher {
 
     /// Setting up MatAnyone 2, or that it's ready.
     fn ma2_setup_ui(&mut self, ui: &mut egui::Ui) {
-        if self.setup.as_ref().is_some_and(|s| s.kind != SetupKind::GpuRuntime) {
+        if self.setup.as_ref().is_some_and(|s| !s.kind.for_rvm()) {
             self.setup_progress_ui(ui);
             return;
         }
-        // Not while it's getting the NVIDIA libraries.
+        // Not while another setup runs.
         let idle = self.setup.is_none();
         let s = &self.settings;
         if let Some(env) = ma2::locate(s.ma2_python.as_deref(), s.ma2_source.as_deref()) {
@@ -1269,7 +1299,7 @@ impl Launcher {
 
     /// Getting the NVIDIA libraries RVM's CUDA and TensorRT need, if they're missing.
     fn gpu_runtime_ui(&mut self, ui: &mut egui::Ui) {
-        if self.setup.as_ref().is_some_and(|s| s.kind == SetupKind::GpuRuntime) {
+        if self.setup.as_ref().is_some_and(|s| s.kind.for_rvm()) {
             self.setup_progress_ui(ui);
             return;
         }
@@ -1776,10 +1806,45 @@ impl Launcher {
                     }
             });
         });
+        if let Some(np) = &self.now_playing {
+            now_playing_ui(ui, np);
+        }
         self.render_ui(ui);
         if let Some((text, error)) = &self.message {
             let color = if *error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
             ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+        }
+    }
+}
+
+/// What's playing, how, and (with MatAnyone 2) what it's waiting for.
+fn now_playing_ui(ui: &mut egui::Ui, np: &crate::now_playing::NowPlaying) {
+    let of = if np.count > 1 { format!("  ({} of {})", np.index, np.count) } else { String::new() };
+    let icon = if np.paused {
+        "⏸"
+    } else if np.buffering.is_some() {
+        "⏳"
+    } else {
+        "▶"
+    };
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(egui::RichText::new(format!("{icon}  {}{of}", np.title)).strong()).truncate());
+    let small = |ui: &mut egui::Ui, text: &str| {
+        ui.add(egui::Label::new(egui::RichText::new(text).weak().small()).wrap());
+    };
+    match np.buffering {
+        Some(fraction) => {
+            ui.add(egui::ProgressBar::new(fraction).desired_height(6.0));
+            small(ui, np.waiting_for.as_deref().unwrap_or("Matting ahead…"));
+            small(
+                ui,
+                "MatAnyone 2 is slower than the video, so it plays once it can play to the end without stopping. \
+                 To skip the wait, choose Matte ahead from a video's menu beforehand.",
+            );
+        }
+        None => {
+            let state = if np.paused { "Paused" } else { "Playing" };
+            small(ui, &format!("{state} · {}", np.matting));
         }
     }
 }
@@ -2043,7 +2108,12 @@ impl eframe::App for Launcher {
             }
         }
         self.poll_child();
+        if self.now_playing_at.elapsed() >= Duration::from_millis(500) {
+            self.now_playing = crate::now_playing::read();
+            self.now_playing_at = Instant::now();
+        }
         self.poll_setup();
+        self.start_queued_setup();
         self.poll_render();
         self.poll_download(ui.ctx());
         if self.screens_at.elapsed() > SCREENS_EVERY {
@@ -2124,8 +2194,11 @@ impl eframe::App for Launcher {
         self.about_ui(ui.ctx());
         self.guide_ui(ui.ctx());
         self.save();
-        if self.child.is_some() || self.setup.is_some() || self.render.is_some() {
+        if self.child.is_some() || self.setup.is_some() || self.render.is_some() || self.now_playing.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
+        } else {
+            // To notice playback started elsewhere (a right-click).
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
         }
     }
 

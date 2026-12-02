@@ -395,6 +395,10 @@ impl Provider for Buffered {
         self.waiting_for.clone()
     }
 
+    fn describe(&self) -> String {
+        "MatAnyone 2".into()
+    }
+
     fn ready_slices(&self, slices: usize) -> Vec<u8> {
         match self.shared.total {
             Some(t) => self.shared.cache.coverage(t, slices),

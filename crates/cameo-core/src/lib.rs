@@ -243,6 +243,10 @@ pub trait Matter: Send {
     fn model(&self) -> Option<&std::path::Path> {
         None
     }
+    /// What it is and runs on, for people: "RVM on TensorRT".
+    fn describe(&self) -> String {
+        self.name().to_string()
+    }
     /// Optional per-stage timing breakdown, for `cameo bench`.
     fn timing_report(&self) -> Option<String> {
         None

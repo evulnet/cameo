@@ -22,6 +22,10 @@ impl Matter for Passthrough {
         "none"
     }
 
+    fn describe(&self) -> String {
+        "No matting".into()
+    }
+
     fn process(&mut self, _frame: &mut Frame) -> Result<()> {
         Ok(())
     }

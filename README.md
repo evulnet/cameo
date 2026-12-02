@@ -21,6 +21,9 @@ renders the result with `wgpu`. Ways to use it:
   memory), explains RVM and MatAnyone 2 (speed, matting ahead, downloads, license), says
   whether MatAnyone 2 will run well here, and gets what the choice needs (MatAnyone 2, the
   NVIDIA libraries, TensorRT). **Setup guide…** in About runs it again.
+  While a video plays, the launcher says what it is, how it's being matted (such as RVM
+  on TensorRT, with the model made for 1920x1080), and, with MatAnyone 2, how far it is from
+  starting and why it waits.
 - **Save transparent** (`cameo render`, or **Save transparent…** in a video's menu in the launcher): matte
   the whole video and save it with its background removed, as a video with an alpha
   channel and the original sound: WebM (VP9, small; browsers, OBS) or MOV (ProRes 4444,
@@ -237,6 +240,11 @@ The Windows and Linux downloads (and Cameo Player) include fp16 RGBA models made
 their size by itself, and the any-size model for the rest (on a Mac it keeps to the original,
 which CoreML runs faster). Put more next to them, such as
 `rvm_mobilenetv3_3840x2160_r0.125_fp16_rgba.onnx`, and it picks those too.
+
+TensorRT builds an engine for each model the first time it opens it (a minute or two
+before the first video of that size). On Windows, once the NVIDIA libraries are in place,
+the launcher builds them in the background ahead of time (once per version of cameo);
+`cameo warm-up` does the same from the command line.
 
 The script checks the result against the original model and refuses to write it if
 they disagree. Videos of other sizes are scaled and letterboxed to fit. fp32 matches

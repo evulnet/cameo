@@ -103,6 +103,8 @@ pub struct RvmTimings {
 pub struct Rvm {
     pub timings: RvmTimings,
     model: PathBuf,
+    /// What it runs on (`Cpu` when no accelerator would).
+    accelerator: Accelerator,
     /// GPU-resident state for CUDA / TensorRT; declared first so it drops before the session.
     #[cfg(feature = "cuda")]
     cuda_io: Option<cuda_io::CudaIo>,
@@ -138,7 +140,7 @@ impl Rvm {
         }
         let fail = |e: String| Error::Matte(format!("failed to load {}: {e}", model.display()));
         let env = environment().map_err(|e| fail(e.to_string()))?;
-        let session =
+        let (session, accelerator) =
             open_session(&env, opts.accelerator, model, opts.cache_dir.as_deref()).map_err(|e| fail(e.to_string()))?;
 
         let input_shape = |name: &str| -> Option<Vec<i64>> {
@@ -205,6 +207,7 @@ impl Rvm {
         Ok(Self {
             timings: RvmTimings::default(),
             model: model.to_path_buf(),
+            accelerator,
             #[cfg(feature = "cuda")]
             cuda_io,
             #[cfg(all(windows, feature = "cuda"))]
@@ -312,12 +315,18 @@ fn environment() -> ort::Result<Environment> {
 
 /// A session on the requested accelerator. Automatic tries each kind in turn, fastest first,
 /// rather than registering them all at once: ONNX Runtime won't mix DirectML with CUDA.
-fn open_session(env: &Environment, acc: Accelerator, model: &Path, cache: Option<&Path>) -> ort::Result<Session> {
+/// Returns which it opened on.
+fn open_session(
+    env: &Environment,
+    acc: Accelerator,
+    model: &Path,
+    cache: Option<&Path>,
+) -> ort::Result<(Session, Accelerator)> {
     let open = |eps: Vec<ExecutionProviderDispatch>| {
         Session::builder(env)?.with_execution_providers(eps)?.commit_from_file(model)
     };
     if acc != Accelerator::Auto {
-        return open(providers(acc, model, cache)).map_err(|e| {
+        return open(providers(acc, model, cache)).map(|s| (s, acc)).map_err(|e| {
             if acc == Accelerator::TensorRt && e.to_string().contains("has no shape specified") {
                 ort::Error::new(format!(
                     "TensorRT needs a model made for one resolution (scripts/prepare_model.py --width W --height H \
@@ -351,13 +360,13 @@ fn open_session(env: &Environment, acc: Accelerator, model: &Path, cache: Option
         match open(providers(a, model, cache)) {
             Ok(session) => {
                 log::info!("matting with {a:?}");
-                return Ok(session);
+                return Ok((session, a));
             }
             Err(e) => log::debug!("{a:?} isn't available: {e}"),
         }
     }
     log::info!("matting on the CPU");
-    open(Vec::new())
+    Ok((open(Vec::new())?, Accelerator::Cpu))
 }
 
 /// Whether the model's frame input has a fixed shape (a CPU session, only to look).
@@ -446,6 +455,20 @@ impl Matter for Rvm {
 
     fn model(&self) -> Option<&Path> {
         Some(&self.model)
+    }
+
+    fn describe(&self) -> String {
+        let on = match self.accelerator {
+            Accelerator::Auto | Accelerator::Cpu => "the processor",
+            Accelerator::Cuda => "CUDA",
+            Accelerator::TensorRt => "TensorRT",
+            Accelerator::CoreMl => "Core ML",
+            Accelerator::DirectMl => "DirectML",
+        };
+        match self.fixed_size {
+            Some((w, h)) => format!("RVM on {on}, with the model made for {w}x{h}"),
+            None => format!("RVM on {on}"),
+        }
     }
 
     fn fixed_size(&self) -> Option<(u32, u32)> {

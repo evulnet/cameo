@@ -46,6 +46,10 @@ pub trait Provider: Send {
     fn status_text(&self) -> Option<String> {
         None
     }
+    /// What's matting the video, for people: "RVM on TensorRT".
+    fn describe(&self) -> String {
+        String::new()
+    }
     /// How much of each slice of the timeline is matted, 0..255 (empty if not tracked).
     fn ready_slices(&self, _slices: usize) -> Vec<u8> {
         Vec::new()
@@ -110,6 +114,10 @@ impl Provider for Live {
 
     fn skip(&mut self) -> anyhow::Result<bool> {
         Ok(self.source.next_frame()?.is_some())
+    }
+
+    fn describe(&self) -> String {
+        if self.spare.is_some() { "Its own transparency (no matting)".into() } else { self.matter.describe() }
     }
 
     fn take_matter(mut self: Box<Self>) -> Option<Box<dyn Matter>> {
@@ -192,6 +200,8 @@ pub fn run(
     // Providers can start part-way in (`--start`).
     player.pos = provider.position();
     let mut last_status: Option<(Instant, PlaybackStatus)> = None;
+    let mut now_playing = crate::now_playing::Writer::default();
+    let matting = provider.describe();
     // Show a frame while paused (after a seek), without advancing.
     let mut show_still = false;
 
@@ -250,6 +260,17 @@ pub fn run(
                 || s.message != status.message
         });
         if stale {
+            now_playing.update(crate::now_playing::NowPlaying {
+                title: session.title.clone(),
+                matting: matting.clone(),
+                paused: status.paused,
+                // In steps of 5%, so it isn't written each time it moves.
+                buffering: status.buffering.map(|b| (b * 20.0).floor() / 20.0),
+                waiting_for: status.message.clone(),
+                index: session.index + 1,
+                count: session.items,
+                written: 0,
+            });
             overlay.status(status.clone());
             last_status = Some((Instant::now(), status));
         }

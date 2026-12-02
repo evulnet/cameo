@@ -21,6 +21,7 @@ pub mod install;
 mod instance;
 mod launcher;
 mod ma2;
+mod now_playing;
 mod player;
 pub mod playlist;
 pub mod settings;
@@ -71,6 +72,12 @@ enum Command {
     },
     /// Decode and matte as fast as possible, and report throughput. No window.
     Bench(BenchArgs),
+    /// Get RVM ready on this GPU: open each model made for one video size (1080p, 720p),
+    /// so TensorRT builds what it needs for them now (and keeps it), rather than when a
+    /// video of that size first plays. The launcher runs this after getting the NVIDIA
+    /// libraries.
+    #[command(name = "warm-up")]
+    WarmUp(MatteArgs),
     /// Save a video with its background removed: matte it all and write a video with an
     /// alpha channel (transparency), and the sound.
     Render(RenderArgs),
@@ -470,18 +477,71 @@ fn model_for(matte: &Matte, width: u32, height: u32) -> Option<PathBuf> {
         return None;
     }
     let prefix = format!("rvm_mobilenetv3_{width}x{height}_");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(matte.model.parent()?)
-        .ok()?
+    specialized_models(matte.model.parent()?)
+        .into_iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix)))
+}
+
+/// The fp16 RGBA models made for one size in `dir`, by name.
+fn specialized_models(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with("_fp16_rgba.onnx"))
+                .is_some_and(|n| n.starts_with("rvm_mobilenetv3_") && n.ends_with("_fp16_rgba.onnx"))
         })
         .collect();
     found.sort();
-    found.into_iter().next()
+    found
+}
+
+/// Says the models in `dir` are warmed up (by this version, as its models may differ).
+fn warm_up_marker(model: &Path) -> Option<PathBuf> {
+    Some(rvm_cache_dir(model)?.join("warmed-up"))
+}
+
+/// Whether the launcher should run `cameo warm-up`: there's TensorRT to build for, and it
+/// hasn't been done for this version.
+pub(crate) fn warm_up_wanted() -> bool {
+    #[cfg(all(windows, feature = "tensorrt"))]
+    {
+        let s = Settings::load();
+        if gpu_runtime_dir().is_none() || !matches!(s.accel, Accel::Auto | Accel::Tensorrt) {
+            return false;
+        }
+        let model = find_resource(&s.model);
+        let Some(marker) = warm_up_marker(&model) else { return false };
+        let done = std::fs::read_to_string(marker).is_ok_and(|v| v.trim() == env!("CARGO_PKG_VERSION"));
+        !done && model.parent().is_some_and(|d| !specialized_models(d).is_empty())
+    }
+    #[cfg(not(all(windows, feature = "tensorrt")))]
+    false
+}
+
+/// `cameo warm-up`.
+fn warm_up(args: &MatteArgs) -> anyhow::Result<()> {
+    let matte = args.resolve(&Settings::load());
+    let dir = matte.model.parent().context("no models folder")?;
+    let models = specialized_models(dir);
+    anyhow::ensure!(!models.is_empty(), "no models made for one size in {}", dir.display());
+    for model in models {
+        let name = model.file_name().unwrap_or_default().to_string_lossy().to_string();
+        println!("getting {name} ready");
+        let started = Instant::now();
+        match rvm(&Matte { kind: MatteKind::Rvm, model: model.clone(), ..matte.clone() }) {
+            Ok(m) => println!("{}: {} ({:.0} s)", name, m.describe(), started.elapsed().as_secs_f64()),
+            // Playback will use something else for it; nothing to get ready.
+            Err(e) => println!("{name}: {e:#}"),
+        }
+    }
+    if let Some(marker) = warm_up_marker(&matte.model) {
+        let _ = std::fs::write(marker, env!("CARGO_PKG_VERSION"));
+    }
+    Ok(())
 }
 
 /// The matter for live matting, or for `matanyone2` the one that seeds each run.
@@ -702,6 +762,7 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Uninstall => install::uninstall(),
         Command::SetupMatanyone2 { dest, tensorrt } => ma2::setup(dest.as_deref(), tensorrt),
         Command::Bench(args) => bench(args),
+        Command::WarmUp(args) => warm_up(&args),
         Command::Render(args) => render(args),
         Command::Prepare(args) => prepare(args),
         #[cfg(not(feature = "store"))]
@@ -925,6 +986,8 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
             instance::Claim::Alone => {}
         }
     }
+    // This one plays: what it's playing goes once it stops.
+    let _now_playing = now_playing::ClearOnDrop;
     let mut items = playlist::expand(&videos)?;
     let matte = args.matte.resolve(&settings);
     let start = args.start.unwrap_or(0.0);
