@@ -455,7 +455,9 @@ fn matting(ui: &mut egui::Ui, guide: &mut Guide, fit: Fit, fit_text: &str, ma2_r
             );
             note(
                 ui,
-                "When something passes in front of the person, MatAnyone 2 can lose part of them (a face, an arm)                  until the next cut. With this, RVM keeps watch and MatAnyone 2 picks the lost part up again.                  Matting is about 9% slower.",
+                "When something passes in front of the person, MatAnyone 2 can lose part of them (a face, an arm) \
+                 until the next cut. With this, RVM keeps watch and MatAnyone 2 picks the lost part up again. \
+                 Matting is about 9% slower.",
             );
         });
     }
