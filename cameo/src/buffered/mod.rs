@@ -152,6 +152,8 @@ impl Buffered {
                 opts.worker.memory,
                 &opts.cache_root,
             )
+            .ok()
+            .flatten()
         {
             log::info!("playing the matte made without Recover with RVM, finished, as there's none with it yet");
             path = plain;
@@ -1446,7 +1448,8 @@ const END_FILE: &str = "end";
 
 /// The end an earlier run found for the video whose cache is `cache_file`.
 /// A matte made to the end without Recover with RVM: played (and counted as matted) when
-/// there's none with it yet, rather than matting the video all over again for it.
+/// there's none with it yet, rather than matting the video all over again for it. An error
+/// if it's in use (being played: see `cache::count`).
 fn finished_without_recover(
     video: &Path,
     info: &StreamInfo,
@@ -1455,11 +1458,11 @@ fn finished_without_recover(
     half: bool,
     memory: Memory,
     cache_root: &Path,
-) -> Option<PathBuf> {
-    let key = cache_key(video, info, retimed, max_size, half, memory, false).ok()?;
+) -> anyhow::Result<Option<PathBuf>> {
+    let key = cache_key(video, info, retimed, max_size, half, memory, false)?;
     let file = cache_root.join(key).join("alpha.cache");
-    let frames = cache::count(&file, info.width, info.height).ok()??;
-    (frames >= read_end(&file)?).then_some(file)
+    let Some(frames) = cache::count(&file, info.width, info.height)? else { return Ok(None) };
+    Ok(read_end(&file).is_some_and(|end| frames >= end).then_some(file))
 }
 
 fn read_end(cache_file: &Path) -> Option<u64> {
@@ -1503,7 +1506,7 @@ pub fn matted(
     let half = half_rate && info.fps > HALF_RATE_ABOVE;
     if recover
         && frames.unwrap_or(0) == 0
-        && let Some(plain) = finished_without_recover(video, &info, probe.retimed, max_size, half, memory, cache_root)
+        && let Some(plain) = finished_without_recover(video, &info, probe.retimed, max_size, half, memory, cache_root)?
     {
         frames = cache::count(&plain, info.width, info.height)?;
         file = plain;
