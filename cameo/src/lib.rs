@@ -158,15 +158,16 @@ struct Ma2Args {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     ma2_half_rate: Option<bool>,
     /// How many frames MatAnyone 2 remembers the subject from: the run's first (where it
-    /// started matting) and the latest others. With the default, 5, one every 5 frames, a
-    /// face covered for more than about 20 frames is remembered only from the run's first
-    /// frame. More reaches further back, but each frame takes a little longer. The matte
-    /// is cached apart from the default one [default: the launcher's setting, 5].
+    /// started matting) and the latest others. With the default, 15, one every 10 frames,
+    /// a face covered for more than about 140 frames (5 seconds at 30 fps) is remembered
+    /// only from the run's first frame. More reaches further back, but each frame takes a
+    /// little longer; MatAnyone 2's own 5, one every 5, is about a fifth faster. The matte
+    /// is cached apart for each [default: the launcher's setting, 15].
     #[arg(long, value_name = "FRAMES")]
     ma2_memory: Option<u32>,
     /// Add a frame to MatAnyone 2's memory every this many frames. More reaches further
     /// back at the same speed, but adapts more slowly to changes [default: the launcher's
-    /// setting, 5].
+    /// setting, 10].
     #[arg(long, value_name = "FRAMES")]
     ma2_memory_every: Option<u32>,
     /// Watch with RVM as well, and when MatAnyone 2 loses part of the subject that RVM

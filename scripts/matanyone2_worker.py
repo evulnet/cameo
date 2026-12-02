@@ -689,9 +689,9 @@ def main():
     ap.add_argument("--warmup", type=int, default=10, help="extra passes over each run's first frame")
     ap.add_argument("--refine-max", type=int, default=150,
                     help="most frames a run's start can be gone back over (they're kept on the GPU)")
-    ap.add_argument("--mem-frames", type=int, default=5,
+    ap.add_argument("--mem-frames", type=int, default=15,
                     help="frames in the working memory, counting the run's first (MatAnyone 2's max_mem_frames)")
-    ap.add_argument("--mem-every", type=int, default=5, help="add a frame to the memory every this many")
+    ap.add_argument("--mem-every", type=int, default=10, help="add a frame to the memory every this many")
     ap.add_argument("--device", default=None)
     ap.add_argument("--plain", action="store_true",
                     help="run MatAnyone 2's inference code as it is (much slower on CUDA)")

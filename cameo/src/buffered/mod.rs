@@ -163,6 +163,10 @@ impl Buffered {
         }
         let cache = AlphaCache::open(&path, info.width, info.height)?;
         housekeeping::touch(&path);
+        if let Some(dir) = path.parent() {
+            let memory = opts.worker.memory;
+            housekeeping::note(dir, made_with(&info, opts.worker.max_size, half, memory, opts.worker.recover));
+        }
         if let Some(limit) = opts.cache_limit {
             housekeeping::trim(&opts.cache_root, limit, &path);
         }
@@ -1468,7 +1472,12 @@ fn cache_key(
     );
     // FNV-1a: stable across Rust versions, unlike DefaultHasher.
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    let stem: String = path
+    Ok(format!("{}-{hash:016x}", key_stem(&path)))
+}
+
+/// The readable start of a video's cache folder names: its file name, in short.
+fn key_stem(video: &Path) -> String {
+    video
         .file_stem()
         .map(|s| {
             s.to_string_lossy()
@@ -1477,8 +1486,60 @@ fn cache_key(
                 .take(40)
                 .collect()
         })
-        .unwrap_or_default();
-    Ok(format!("{stem}-{hash:016x}"))
+        .unwrap_or_default()
+}
+
+/// The record of these settings kept in a matte's folder (see `housekeeping::MadeWith`).
+fn made_with(info: &StreamInfo, max_size: u32, half: bool, memory: Memory, recover: bool) -> housekeeping::MadeWith {
+    housekeeping::MadeWith {
+        size: max_size,
+        half,
+        high_fps: info.fps > HALF_RATE_ABOVE,
+        memory_frames: memory.frames,
+        memory_every: memory.every,
+        recover,
+    }
+}
+
+/// Cache folders made before they said what they were made with (Cameo 1.1.0-rc.1 and
+/// earlier) say it from now on, where they're `video`'s: worked out by trying the folder
+/// names of the usual settings (each size, with or without half rate and Recover with
+/// RVM, and the memory set now, the default or MatAnyone 2's own). So
+/// `housekeeping::unused` can tell whether they're still used. Whether any did.
+pub fn label_old(video: &Path, cache_root: &Path, memory_now: Memory) -> bool {
+    let Ok(dirs) = std::fs::read_dir(cache_root) else { return false };
+    let Ok(path) = std::path::absolute(video) else { return false };
+    let prefix = format!("{}-", key_stem(&path));
+    let unlabeled: Vec<PathBuf> = dirs
+        .flatten()
+        .map(|d| d.path())
+        .filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
+        .filter(|d| d.join("alpha.cache").exists() && !housekeeping::labeled(d))
+        .collect();
+    if unlabeled.is_empty() {
+        return false;
+    }
+    let Ok(probe) = cameo_decode::probe_video(video, &DecodeOptions::default()) else { return false };
+    let info = &probe.info;
+    let mut found = false;
+    let halves: &[bool] = if info.fps > HALF_RATE_ABOVE { &[false, true] } else { &[false] };
+    for size in (360..=1080).step_by(60) {
+        for memory in [memory_now, Memory::default(), Memory::ORIGINAL] {
+            for &half in halves {
+                for recover in [false, true] {
+                    let Ok(key) = cache_key(video, info, probe.retimed, size, half, memory, recover) else {
+                        return found;
+                    };
+                    let dir = cache_root.join(key);
+                    if unlabeled.contains(&dir) && !housekeeping::labeled(&dir) {
+                        housekeeping::note(&dir, made_with(info, size, half, memory, recover));
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Where a video's cache says it really ends (its frame count), once matting has got there.
@@ -1851,6 +1912,48 @@ mod tests {
         let done = Some(Matted { frames: total, total: Some(total) });
         assert_eq!(matted(false), done);
         assert_eq!(matted(true), done, "matted to the end without it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recognises_old_cache_folders() {
+        let root = std::env::temp_dir().join(format!("cameo-label-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x36:rate=25:duration=1"])
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cache_root = root.join("cache");
+        let probe = cameo_decode::probe_video(&clip, &DecodeOptions::default()).unwrap();
+        // As Cameo 1.1.0-rc.1 left them: MatAnyone 2's own memory, and another size; and
+        // one of another video's with the same name start.
+        let old = |size, memory, recover| {
+            let key = cache_key(&clip, &probe.info, probe.retimed, size, false, memory, recover).unwrap();
+            let dir = cache_root.join(key);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("alpha.cache"), [0; 16]).unwrap();
+            dir
+        };
+        let a = old(720, Memory::ORIGINAL, true);
+        let b = old(540, Memory::ORIGINAL, false);
+        let other = cache_root.join("clip-0123456789abcdef");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("alpha.cache"), [0; 16]).unwrap();
+        assert!(label_old(&clip, &cache_root, Memory::default()));
+        let w = housekeeping::Wanted { size: 720, half_rate: false, memory: Memory::ORIGINAL, recover: true };
+        assert_eq!(housekeeping::unused(&cache_root, &w).1, 1, "the 540 one");
+        assert!(housekeeping::labeled(&a) && housekeeping::labeled(&b) && !housekeeping::labeled(&other));
+        // With the new default, both are made with other settings.
+        let w = housekeeping::Wanted { memory: Memory::default(), ..w };
+        assert_eq!(housekeeping::unused(&cache_root, &w).1, 2);
+        assert!(!label_old(&clip, &cache_root, Memory::default()), "nothing new");
         let _ = std::fs::remove_dir_all(&root);
     }
 

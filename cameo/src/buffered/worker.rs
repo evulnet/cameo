@@ -31,7 +31,9 @@ pub struct WorkerConfig {
 }
 
 /// How MatAnyone 2 remembers the subject from earlier frames: the run's first frame and
-/// the latest few others, one every `every` frames. The defaults are MatAnyone 2's own.
+/// the latest few others, one every `every` frames. MatAnyone 2's own are 5, one every 5
+/// ([`Memory::ORIGINAL`]), which reach back under a second: a face covered for longer
+/// than that could drop out for the rest of a run. The default reaches back about 5 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Memory {
     /// Frames in the memory, counting the run's first.
@@ -42,19 +44,23 @@ pub struct Memory {
 
 impl Default for Memory {
     fn default() -> Self {
-        Memory { frames: 5, every: 5 }
+        Memory { frames: 15, every: 10 }
     }
 }
 
 impl Memory {
+    /// MatAnyone 2's own, and Cameo's default before 1.1.
+    pub const ORIGINAL: Memory = Memory { frames: 5, every: 5 };
+
     /// Within what the worker takes.
     pub fn new(frames: u32, every: u32) -> Self {
         Memory { frames: frames.clamp(2, 50), every: every.clamp(1, 50) }
     }
 
-    /// For the matte cache's key: empty for the defaults, so those caches stay valid.
+    /// For the matte cache's key: empty for [`Memory::ORIGINAL`] (the default when
+    /// memory wasn't part of the key yet), so caches made with it stay valid.
     pub fn cache_tag(&self) -> String {
-        if *self == Memory::default() {
+        if *self == Memory::ORIGINAL {
             return String::new();
         }
         format!("|memory {}/{}", self.frames, self.every)

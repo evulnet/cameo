@@ -80,6 +80,10 @@ struct Launcher {
     setup: Option<Setup>,
     /// The matte cache's size and how many videos it's for, as of the last look.
     cache_usage: (u64, usize),
+    /// Of that, the mattes the settings now won't use (made with others), and what they
+    /// were counted for: the cache folder, the settings, and `StatusShared::labeled`.
+    cache_unused: (u64, usize),
+    unused_of: Option<(PathBuf, buffered::housekeeping::Wanted, u64)>,
     /// Saving a transparent video, while it runs.
     render: Option<Render>,
     /// The last video saved, to show in its folder.
@@ -162,6 +166,9 @@ struct StatusShared {
     /// `None`: nothing matted. Videos whose cache was in use, or that couldn't be read,
     /// keep what they had.
     matted: HashMap<PathBuf, Option<Matted>>,
+    /// How many times old cache folders were found to be the playlist's (see
+    /// `buffered::label_old`), so what the settings won't use is counted again.
+    labeled: u64,
 }
 
 #[derive(Clone, PartialEq)]
@@ -194,6 +201,10 @@ impl MatteStatus {
         std::thread::Builder::new()
             .name("matte-status".into())
             .spawn(move || {
+                // Videos whose old cache folders have been looked at (see `label_old`), once
+                // a run of the launcher, and in which cache.
+                let mut looked = std::collections::HashSet::new();
+                let mut labeled_root: Option<PathBuf> = None;
                 while let Ok(mut job) = rx.recv() {
                     // Only the latest matters.
                     while let Ok(newer) = rx.try_recv() {
@@ -208,11 +219,18 @@ impl MatteStatus {
                         }
                     }
                     let loops = crate::loops::all();
+                    if !labeled_root.as_ref().is_some_and(|r| *r == job.cache_root) {
+                        labeled_root = Some(job.cache_root.clone());
+                        looked.clear();
+                    }
                     for entry in &job.entries {
                         let videos = playlist::expand(std::slice::from_ref(entry)).unwrap_or_default();
                         s.lock().unwrap().videos.insert(entry.clone(), videos.clone());
                         for v in videos {
                             let (size, half, memory, recover) = (job.max_size, job.half_rate, job.memory, job.recover);
+                            if looked.insert(v.clone()) && buffered::label_old(&v, &job.cache_root, memory) {
+                                s.lock().unwrap().labeled += 1;
+                            }
                             let span = loops.get(&v).copied();
                             if let Ok(m) = buffered::matted(&v, span, &job.cache_root, size, half, memory, recover) {
                                 s.lock().unwrap().matted.insert(v, m);
@@ -367,6 +385,8 @@ impl Launcher {
             dragging: None,
             setup: None,
             cache_usage,
+            cache_unused: (0, 0),
+            unused_of: None,
             render: None,
             saved_video: None,
             status: MatteStatus::new(ctx),
@@ -517,6 +537,18 @@ impl Launcher {
         }
     }
 
+    /// The mattes the settings now won't use (see `cache_unused`), counted again when
+    /// they change.
+    fn unused_cache(&mut self) -> (u64, usize) {
+        let labeled = self.status.shared.lock().unwrap().labeled;
+        let of = (cache_root(&self.settings), self.settings.ma2_wanted(), labeled);
+        if self.unused_of.as_ref() != Some(&of) {
+            self.cache_unused = buffered::housekeeping::unused(&of.0, &of.1);
+            self.unused_of = Some(of);
+        }
+        self.cache_unused
+    }
+
     /// Notices when playback ends.
     fn poll_child(&mut self) {
         let Some(child) = &mut self.child else { return };
@@ -532,6 +564,7 @@ impl Launcher {
                 };
                 self.reload();
                 self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
+                self.unused_of = None;
                 self.status.refresh();
             }
             Err(_) => self.child = None,
@@ -1159,6 +1192,7 @@ impl Launcher {
             )),
         };
         self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
+        self.unused_of = None;
         self.render = None;
         self.status.refresh();
     }
@@ -1598,6 +1632,7 @@ impl Launcher {
 
     /// What most people never need to change.
     fn advanced_ui(&mut self, ui: &mut egui::Ui) {
+        let unused = self.unused_cache();
         let s = &mut self.settings;
         egui::Grid::new("advanced").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Opacity");
@@ -1684,9 +1719,10 @@ impl Launcher {
             ui.label("MA2 memory");
             ui.horizontal(|ui| {
                 let tip = "How MatAnyone 2 remembers the subject: from the frame where it started matting, and the \
-                           latest few others. By default 5 frames, one every 5, which reaches back under a second at \
-                           25-30 fps: if a face is covered for longer than that, it can take a few seconds to come \
-                           back. More frames, or further apart, reach further back. Videos are matted again with new \
+                           latest few others. By default 15 frames, one every 10, which reaches back about 5 seconds at \
+                           25-30 fps: if a face is covered for longer than that, it can drop out until matting starts \
+                           again. More frames, or further apart, reach further back; fewer is faster (5, one every 5, \
+                           MatAnyone 2's own, by about a fifth). Videos are matted again with new \
                            settings. See the README's \"Speed and quality\".";
                 ui.add(egui::DragValue::new(&mut s.ma2_memory_frames).range(2..=50).suffix(" frames"))
                     .on_hover_text(tip);
@@ -1737,9 +1773,29 @@ impl Launcher {
                         self.message = Some(("The video that's playing keeps its cache.".into(), false));
                     }
                     self.cache_usage = buffered::housekeeping::usage(&cache_root(s));
+                    self.unused_of = None;
                 }
             });
             ui.end_row();
+            let (unused, folders) = unused;
+            if folders > 0 {
+                ui.label("");
+                ui.horizontal(|ui| {
+                    let tip = "Mattes made with other MatAnyone 2 settings (its quality, half rate, memory or \
+                               Recover with RVM). Playing with the settings now doesn't use them; they're used again \
+                               only if you change back.";
+                    ui.label(format!("{} of it made with other settings", gigabytes(unused))).on_hover_text(tip);
+                    if ui.small_button("Delete").on_hover_text(tip).clicked() {
+                        let busy = buffered::housekeeping::delete_unused(&cache_root(s), &s.ma2_wanted());
+                        if busy > 0 {
+                            self.message = Some(("The video that's playing keeps its cache.".into(), false));
+                        }
+                        self.cache_usage = buffered::housekeeping::usage(&cache_root(s));
+                        self.unused_of = None;
+                    }
+                });
+                ui.end_row();
+            }
             ui.label("Keep up to");
             cache_limit(ui, &mut s.cache_limit_gb);
             ui.end_row();
@@ -1908,6 +1964,7 @@ impl Launcher {
                             self.message = Some(("The video that's playing keeps its cache.".into(), false));
                         }
                         self.cache_usage = buffered::housekeeping::usage(&cache_root(&self.settings));
+                self.unused_of = None;
                         self.status.refresh();
                     }
                     ui.end_row();

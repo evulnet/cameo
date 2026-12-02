@@ -10,9 +10,15 @@ use crate::{Accel, MatteKind};
 /// The matte cache's size limit to begin with (`Settings::cache_limit_gb`).
 pub const DEFAULT_CACHE_LIMIT_GB: f64 = 50.0;
 
+/// What [`Settings::version`] new settings have.
+const VERSION: u32 = 1;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Which of [`Settings::upgrade`]'s changes these have had: 0 in files from before it.
+    #[serde(default)]
+    pub version: u32,
     /// 0..1.
     pub volume: f32,
     pub muted: bool,
@@ -102,6 +108,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            version: VERSION,
             volume: 0.8,
             muted: false,
             looping: false,
@@ -114,8 +121,8 @@ impl Default for Settings {
             ma2_source: None,
             ma2_size: 720,
             ma2_half_rate: false,
-            ma2_memory_frames: 5,
-            ma2_memory_every: 5,
+            ma2_memory_frames: 15,
+            ma2_memory_every: 10,
             ma2_recover: true,
             buffer_max: None,
             cache_dir: None,
@@ -156,6 +163,16 @@ impl Settings {
         crate::buffered::Memory::new(self.ma2_memory_frames, self.ma2_memory_every)
     }
 
+    /// The settings a MatAnyone 2 matte depends on.
+    pub fn ma2_wanted(&self) -> crate::buffered::housekeeping::Wanted {
+        crate::buffered::housekeeping::Wanted {
+            size: self.ma2_size,
+            half_rate: self.ma2_half_rate,
+            memory: self.ma2_memory(),
+            recover: self.ma2_recover,
+        }
+    }
+
     /// The settings file, or the defaults if there isn't one (or it can't be read).
     pub fn load() -> Self {
         Self::load_from(&path())
@@ -163,12 +180,28 @@ impl Settings {
 
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+            Ok(text) => toml::from_str::<Self>(&text).map(Self::upgrade).unwrap_or_else(|e| {
                 log::warn!("ignoring {}: {e}", path.display());
                 Self::default()
             }),
             Err(_) => Self::default(),
         }
+    }
+
+    /// Brings settings saved by an older Cameo up to date. Every setting is saved, so a
+    /// new default doesn't reach anyone who had the old one without this.
+    fn upgrade(mut self) -> Self {
+        if self.version < 1 {
+            // 1.1 remembers the subject further back: with MatAnyone 2's own 5 frames, one
+            // every 5, a face covered for over a second could drop out for the rest of a run.
+            let old = crate::buffered::Memory::ORIGINAL;
+            if (self.ma2_memory_frames, self.ma2_memory_every) == (old.frames, old.every) {
+                let new = crate::buffered::Memory::default();
+                (self.ma2_memory_frames, self.ma2_memory_every) = (new.frames, new.every);
+            }
+        }
+        self.version = VERSION;
+        self
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -321,6 +354,24 @@ mod tests {
         // Garbage falls back to the defaults.
         std::fs::write(&path, "volume = [").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_the_old_default_memory_to_the_new_once() {
+        let dir = std::env::temp_dir().join(format!("cameo-settings-upgrade-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let memory = |s: &Settings| (s.ma2_memory_frames, s.ma2_memory_every);
+        // Saved before 1.1 with the old default, and with a choice of its own.
+        std::fs::write(&path, "ma2_memory_frames = 5\nma2_memory_every = 5\n").unwrap();
+        assert_eq!(memory(&Settings::load_from(&path)), (15, 10));
+        std::fs::write(&path, "ma2_memory_frames = 8\nma2_memory_every = 5\n").unwrap();
+        assert_eq!(memory(&Settings::load_from(&path)), (8, 5));
+        // Chosen again after upgrading, it stays.
+        let s = Settings { ma2_memory_frames: 5, ma2_memory_every: 5, ..Settings::load_from(&path) };
+        s.save_to(&path).unwrap();
+        assert_eq!(memory(&Settings::load_from(&path)), (5, 5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
