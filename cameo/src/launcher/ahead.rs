@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use super::{EntryStatus, Launcher, SetupKind};
+use super::{EntryStatus, Launcher, SetupKind, StatusJob};
 use crate::{MatteKind, ma2};
 
 #[derive(Default)]
@@ -19,7 +19,16 @@ pub(super) struct Ahead {
     /// Videos just added, offered to matte ahead.
     offer: Vec<PathBuf>,
     looked: Option<Instant>,
+    /// The settings the matte depends on, as last seen, and when they last changed.
+    seen: Option<StatusJob>,
+    changed: Option<Instant>,
+    /// Matted ahead when asked, and stopped as the settings changed: to start again.
+    restart: Option<Vec<PathBuf>>,
 }
+
+/// How long the settings the matte depends on stay put before matting ahead starts again
+/// with them (not at each step of a slider).
+const SETTLE: Duration = Duration::from_secs(2);
 
 impl Launcher {
     fn ma2_ready(&self) -> bool {
@@ -38,6 +47,41 @@ impl Launcher {
     fn playing_matted(&self) -> Option<PathBuf> {
         let video = self.now_playing.as_ref()?.video.clone()?;
         (self.status.complete(&video) == Some(true)).then_some(video)
+    }
+
+    /// The settings the matte depends on changed: matting ahead with the old ones stops
+    /// (it would go on making the old matte), to start again with the new ones once they
+    /// settle.
+    pub(super) fn ahead_settings(&mut self) {
+        let now = self.matte_of();
+        if self.ahead.seen.as_ref() != Some(&now) {
+            self.ahead.seen = Some(now.clone());
+            self.ahead.changed = Some(Instant::now());
+        }
+        if let Some(render) = &self.render
+            && !render.cancelled
+            && render.matte.as_ref().is_some_and(|m| *m != now)
+        {
+            let entries = render.entries.clone();
+            self.stop_ahead();
+            // Always matte ahead starts again by itself.
+            if !self.settings.ma2_ahead {
+                self.ahead.restart = Some(entries);
+            }
+        }
+        if !self.settled() || self.render.is_some() || self.playing_anywhere() {
+            return;
+        }
+        if let Some(entries) = self.ahead.restart.take() {
+            let entries: Vec<PathBuf> = entries.into_iter().filter(|e| self.settings.playlist.contains(e)).collect();
+            if !entries.is_empty() && self.settings.matte == MatteKind::Matanyone2 {
+                self.start_prepare(entries);
+            }
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.ahead.changed.is_none_or(|t| t.elapsed() >= SETTLE)
     }
 
     /// Stops matting ahead (not saving), to carry on with later. What's matted so far is kept.
@@ -69,7 +113,10 @@ impl Launcher {
             self.stop_ahead();
             return;
         }
-        if self.render.is_some() || self.getting(&[SetupKind::Matanyone2, SetupKind::Ma2Tensorrt]) || !self.ma2_ready()
+        if self.render.is_some()
+            || !self.settled()
+            || self.getting(&[SetupKind::Matanyone2, SetupKind::Ma2Tensorrt])
+            || !self.ma2_ready()
         {
             return;
         }

@@ -289,6 +289,8 @@ struct Render {
     /// What it logged, for when it fails.
     lines: Arc<Mutex<Vec<String>>>,
     cancelled: bool,
+    /// When matting ahead: the settings it mattes with (with no entries).
+    matte: Option<StatusJob>,
 }
 
 fn render_log() -> PathBuf {
@@ -529,19 +531,25 @@ impl Launcher {
         }
     }
 
-    /// Asks for the playlist's matte status, when it's for MatAnyone 2.
-    fn ask_status(&mut self) {
-        if self.settings.matte != MatteKind::Matanyone2 || self.settings.playlist.is_empty() {
-            return;
-        }
-        let job = StatusJob {
-            entries: self.settings.playlist.clone(),
+    /// The settings a MatAnyone 2 matte depends on (with no entries): another of any, and
+    /// it's another matte.
+    fn matte_of(&self) -> StatusJob {
+        StatusJob {
+            entries: Vec::new(),
             cache_root: cache_root(&self.settings),
             max_size: self.settings.ma2_size,
             half_rate: self.settings.ma2_half_rate,
             memory: self.settings.ma2_memory(),
             recover: self.settings.ma2_recover,
-        };
+        }
+    }
+
+    /// Asks for the playlist's matte status, when it's for MatAnyone 2.
+    fn ask_status(&mut self) {
+        if self.settings.matte != MatteKind::Matanyone2 || self.settings.playlist.is_empty() {
+            return;
+        }
+        let job = StatusJob { entries: self.settings.playlist.clone(), ..self.matte_of() };
         // While matting ahead, the video it's on is followed live; the rest now and then.
         let again = self.render.as_ref().is_some_and(|r| r.output.is_none())
             && self.status.asked_at.elapsed() > Duration::from_secs(5);
@@ -1021,6 +1029,10 @@ impl Launcher {
         let mut command = Command::new(exe);
         command.arg("prepare").args(&entries).arg("--progress");
         self.start_job(command, entries, None);
+        let matte = self.matte_of();
+        if let Some(render) = &mut self.render {
+            render.matte = Some(matte);
+        }
     }
 
     /// Runs `command` (render or prepare), following its progress.
@@ -1068,7 +1080,7 @@ impl Launcher {
         });
         self.message = None;
         self.saved_video = None;
-        self.render = Some(Render { child, output, entries, progress, lines, cancelled: false });
+        self.render = Some(Render { child, output, entries, progress, lines, cancelled: false, matte: None });
     }
 
     /// Notices when saving ends.
@@ -2323,6 +2335,7 @@ impl eframe::App for Launcher {
         if self.confirm_close {
             self.confirm_close_ui(&ctx);
         }
+        self.ahead_settings();
         self.ahead_tick();
         self.poll_render();
         self.poll_download(ui.ctx());
