@@ -118,7 +118,7 @@ impl Buffered {
         decode: DecodeOptions,
         seed: Box<dyn Matter>,
         watch: Option<Box<dyn Matter>>,
-        opts: BufferOptions,
+        mut opts: BufferOptions,
     ) -> anyhow::Result<Self> {
         // Played frames go to the overlay, which can convert them from YUV itself. The
         // producer's go to the model's worker, as YUV it converts on its GPU (half the
@@ -140,7 +140,23 @@ impl Buffered {
             opts.worker.memory,
             opts.worker.recover,
         )?;
-        let path = opts.cache_root.join(key).join("alpha.cache");
+        let mut path = opts.cache_root.join(key).join("alpha.cache");
+        if opts.worker.recover
+            && cache::count(&path, info.width, info.height).ok().flatten().unwrap_or(0) == 0
+            && let Some(plain) = finished_without_recover(
+                video,
+                &info,
+                source.retimed(),
+                opts.worker.max_size,
+                half,
+                opts.worker.memory,
+                &opts.cache_root,
+            )
+        {
+            log::info!("playing the matte made without Recover with RVM, finished, as there's none with it yet");
+            path = plain;
+            opts.worker.recover = false;
+        }
         let cache = AlphaCache::open(&path, info.width, info.height)?;
         housekeeping::touch(&path);
         if let Some(limit) = opts.cache_limit {
@@ -1429,6 +1445,23 @@ fn cache_key(
 const END_FILE: &str = "end";
 
 /// The end an earlier run found for the video whose cache is `cache_file`.
+/// A matte made to the end without Recover with RVM: played (and counted as matted) when
+/// there's none with it yet, rather than matting the video all over again for it.
+fn finished_without_recover(
+    video: &Path,
+    info: &StreamInfo,
+    retimed: bool,
+    max_size: u32,
+    half: bool,
+    memory: Memory,
+    cache_root: &Path,
+) -> Option<PathBuf> {
+    let key = cache_key(video, info, retimed, max_size, half, memory, false).ok()?;
+    let file = cache_root.join(key).join("alpha.cache");
+    let frames = cache::count(&file, info.width, info.height).ok()??;
+    (frames >= read_end(&file)?).then_some(file)
+}
+
 fn read_end(cache_file: &Path) -> Option<u64> {
     std::fs::read_to_string(cache_file.with_file_name(END_FILE)).ok().and_then(|t| t.trim().parse().ok())
 }
@@ -1465,8 +1498,18 @@ pub fn matted(
     let info = probe.info;
     let key =
         cache_key(video, &info, probe.retimed, max_size, half_rate && info.fps > HALF_RATE_ABOVE, memory, recover)?;
-    let file = cache_root.join(key).join("alpha.cache");
-    let Some(frames) = cache::count(&file, info.width, info.height)? else { return Ok(None) };
+    let mut file = cache_root.join(key).join("alpha.cache");
+    let mut frames = cache::count(&file, info.width, info.height)?;
+    let half = half_rate && info.fps > HALF_RATE_ABOVE;
+    if recover
+        && frames.unwrap_or(0) == 0
+        && let Some(plain) =
+            finished_without_recover(video, &info, probe.retimed, max_size, half, memory, cache_root)
+    {
+        frames = cache::count(&plain, info.width, info.height)?;
+        file = plain;
+    }
+    let Some(frames) = frames else { return Ok(None) };
     Ok(Some(Matted { frames, total: read_end(&file).or(info.frames) }))
 }
 
@@ -1711,6 +1754,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// With Recover with RVM on, a video matted to the end without it counts as matted (and
+    /// plays from that matte), rather than being matted again; one matted part-way doesn't.
+    #[test]
+    fn a_finished_matte_without_recover_is_used_with_it() {
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("cameo-recover-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x36:rate=25:duration=1"])
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cache_root = root.join("cache");
+        let probe = cameo_decode::probe_video(&clip, &DecodeOptions::default()).unwrap();
+        let (w, h) = (probe.info.width, probe.info.height);
+        let key = cache_key(&clip, &probe.info, probe.retimed, 720, false, Memory::default(), false).unwrap();
+        let file = cache_root.join(key).join("alpha.cache");
+        let total = 25;
+        let alpha = vec![0; w as usize * h as usize];
+        let matted = |recover| matted(&clip, &cache_root, 720, false, Memory::default(), recover).unwrap();
+        {
+            let cache = AlphaCache::open(&file, w, h).unwrap();
+            for i in 0..total - 1 {
+                cache.insert(i, &alpha).unwrap();
+            }
+        }
+        std::fs::write(file.with_file_name(END_FILE), total.to_string()).unwrap();
+        assert_eq!(matted(true), None, "matted part-way without it");
+        {
+            let cache = AlphaCache::open(&file, w, h).unwrap();
+            cache.insert(total - 1, &alpha).unwrap();
+        }
+        let done = Some(Matted { frames: total, total: Some(total) });
+        assert_eq!(matted(false), done);
+        assert_eq!(matted(true), done, "matted to the end without it");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The whole buffered path with a stand-in worker: matting ahead, seeking to unmatted
