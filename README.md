@@ -80,6 +80,7 @@ to the next video you open any of those ways. Options given on a command line wi
 settings for that run, but aren't saved.
 When it opens, the launcher asks GitHub which release is the newest (one request, with the
 system's `curl`) and says so above the playlist if there's a newer one; turn that off in About.
+Cameo collects no data: see the [privacy policy](PRIVACY.md).
 
 To play something from YouTube, Vimeo and [many other
 sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md), press **Add link…** in
@@ -192,7 +193,8 @@ older system-wide CUDA installs won't do.
 ### Microsoft Store build
 
 The Store version is built with the `store` feature, which leaves out downloading from
-websites (**Add link…**, the Downloads setting and `cameo download`). It also doesn't offer
+websites (**Add link…**, the Downloads setting and `cameo download`) and the check for new
+versions (the Store updates it). It also doesn't offer
 **Add to Start and right-click menus**: its package declares those. The package includes
 ffmpeg (a GPL build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), pinned
 with its checksum in the script; its license and source are in the package's `ffmpeg` folder).

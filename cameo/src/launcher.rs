@@ -288,7 +288,8 @@ impl Launcher {
             setup_tensorrt: false,
             below_list: 60.0,
             about: About::default(),
-            update_check: settings_check_updates.then(update::check),
+            // The Store keeps its version up to date.
+            update_check: (settings_check_updates && !cfg!(feature = "store")).then(update::check),
             latest: None,
             web: None,
             web_focus: false,
@@ -1511,6 +1512,8 @@ impl Launcher {
                 ui.label("Plays videos as an overlay on your desktop, with the background taken out.");
                 ui.hyperlink_to("github.com/evulnet/cameo", "https://github.com/evulnet/cameo");
                 ui.label(egui::RichText::new("Free software, under the GNU GPL 3.0 or later.").small());
+                // The Store keeps its version up to date.
+                if !cfg!(feature = "store") {
                 ui.horizontal(|ui| {
                     if ui
                         .checkbox(&mut self.settings.check_updates, "Tell me about new versions")
@@ -1536,6 +1539,7 @@ impl Launcher {
                         _ => {}
                     }
                 });
+                }
                 ui.add_space(6.0);
                 ui.strong("Made with");
                 egui::Grid::new("licenses").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
