@@ -44,9 +44,11 @@ function Find-SdkTool($exe) {
     return $tool.FullName
 }
 
-# The Store wants four numbers ending in 0: 0.1.3 -> 0.1.3.0.
+# The Store wants four numbers ending in 0: 0.1.3 -> 0.1.3.0. A release candidate gets the
+# version it's a candidate for (1.0.0-rc.1 -> 1.0.0.0); once one is in the Store, the next
+# upload needs a higher version (-Version 1.0.1.0, or bump Cargo.toml).
 if (-not $Version) {
-    $m = Select-String -Path (Join-Path $repo "Cargo.toml") -Pattern '^version = "([0-9.]+)"' | Select-Object -First 1
+    $m = Select-String -Path (Join-Path $repo "Cargo.toml") -Pattern '^version = "([0-9.]+)[-"]' | Select-Object -First 1
     $Version = $m.Matches[0].Groups[1].Value + ".0"
 }
 

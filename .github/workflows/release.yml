@@ -1,6 +1,6 @@
 name: Release
 
-# Builds the downloadable packages. A tag like v0.2.0 makes a draft GitHub release with
+# Builds the downloadable packages. A tag like v1.0.0 makes a draft GitHub release with
 # them (to check before publishing); running it by hand just uploads them as artifacts.
 on:
   push:
@@ -123,4 +123,9 @@ jobs:
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --draft --generate-notes --title "Cameo ${{ github.ref_name }}"
+        # A tag with a hyphen (v1.0.0-rc.1) is a pre-release: GitHub doesn't show it as the
+        # latest, so the launcher's update check doesn't offer it.
+        run: |
+          pre=""
+          case "${{ github.ref_name }}" in *-*) pre="--prerelease" ;; esac
+          gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --draft $pre --generate-notes --title "Cameo ${{ github.ref_name }}"
