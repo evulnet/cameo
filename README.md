@@ -37,11 +37,18 @@ renders the result with `wgpu`. Ways to use it:
   with their own transparency, like these, play as they are, with no matting (unless
   `--matte` says otherwise).
 
-> Status: first release (0.1). Windows is the tested platform. The macOS and Linux builds
-> are previews: they build and pass the tests, but the transparent overlay hasn't been
-> tried on them yet (see [Platform notes](#platform-notes)).
+> Status: 1.1 release candidate. Windows and macOS are tested. The Linux build is a
+> preview: it builds and passes the tests, but the transparent overlay hasn't been tried on
+> it yet (see [Platform notes](#platform-notes)).
 
 ## Download
+
+On a Mac (Apple silicon), install it with [Homebrew](https://brew.sh), which brings ffmpeg
+too, and run `cameo`:
+
+```sh
+brew install evulnet/tap/cameo
+```
 
 Packages for Windows, macOS (Apple silicon) and Linux are on the
 [releases page](https://github.com/evulnet/cameo/releases). Unzip one anywhere. Cameo
