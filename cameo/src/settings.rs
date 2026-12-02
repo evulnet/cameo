@@ -49,6 +49,8 @@ pub struct Settings {
     pub screen: String,
     pub scale: f64,
     pub opacity: f32,
+    /// How much to sharpen the video after scaling it, 0 (not at all) to 1.
+    pub sharpen: f32,
     /// Global hotkey; empty or "none" for none.
     pub hotkey: String,
     /// Let clicks through the transparent parts of the overlay.
@@ -117,6 +119,7 @@ impl Default for Settings {
             screen: "main".into(),
             scale: 1.0,
             opacity: 1.0,
+            sharpen: 0.0,
             hotkey: "ctrl+alt+C".into(),
             click_through: true,
             nobody_sign: true,

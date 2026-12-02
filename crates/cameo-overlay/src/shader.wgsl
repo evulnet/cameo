@@ -59,7 +59,9 @@ struct Params {
     text: vec4<f32>,
     // The backdrop behind the text: how far it reaches past it across and down, and
     // its corners' radius.
-    text_box: vec4<f32>,
+    text_box: vec3<f32>,
+    // How much to sharpen the video after scaling it (`sharpened`), 0 (not at all) to 1.
+    sharpen: f32,
 };
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -89,6 +91,43 @@ fn subject(uv: vec2<f32>) -> vec4<f32> {
     let top = mix(premultiplied(i), premultiplied(i + vec2<i32>(1, 0)), f.x);
     let bottom = mix(premultiplied(i + vec2<i32>(0, 1)), premultiplied(i + vec2<i32>(1, 1)), f.x);
     return mix(top, bottom, f.y);
+}
+
+// A neighbour's straight colour, or `own` (the pixel's) where it's transparent, so the
+// meaningless colour there doesn't count as contrast.
+fn straight_or(c: vec4<f32>, own: vec3<f32>) -> vec3<f32> {
+    return select(own, c.rgb / c.a, c.a > 0.004);
+}
+
+// Contrast adaptive sharpening, after AMD's FidelityFX CAS (MIT licence): a negative
+// lobe from the four neighbours, weaker where contrast is already high, so detail
+// sharpens without ringing. Taken at the window's pixels (the scaled picture one window
+// pixel away), so it sharpens what's on screen, after scaling. Only the colour, straight:
+// sharpening alpha would put a fringe round the subject. `c` is `subject(uv)`.
+fn sharpened(uv: vec2<f32>, c: vec4<f32>) -> vec4<f32> {
+    if c.a <= 0.004 {
+        return c;
+    }
+    let px = 1.0 / max(params.video.zw - params.video.xy, vec2<f32>(1.0));
+    let e = c.rgb / c.a;
+    let a = straight_or(subject(uv + vec2<f32>(-px.x, -px.y)), e);
+    let b = straight_or(subject(uv + vec2<f32>(0.0, -px.y)), e);
+    let k = straight_or(subject(uv + vec2<f32>(px.x, -px.y)), e);
+    let d = straight_or(subject(uv + vec2<f32>(-px.x, 0.0)), e);
+    let f = straight_or(subject(uv + vec2<f32>(px.x, 0.0)), e);
+    let g = straight_or(subject(uv + vec2<f32>(-px.x, px.y)), e);
+    let h = straight_or(subject(uv + vec2<f32>(0.0, px.y)), e);
+    let i = straight_or(subject(uv + vec2<f32>(px.x, px.y)), e);
+    // The cross's extremes plus the whole 3x3's: CAS's softer minimum and maximum.
+    let cross_min = min(min(min(d, e), min(f, b)), h);
+    let cross_max = max(max(max(d, e), max(f, b)), h);
+    let mn = cross_min + min(cross_min, min(min(a, k), min(g, i)));
+    let mx = cross_max + max(cross_max, max(max(a, k), max(g, i)));
+    let amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    // At 1, CAS's strongest lobe (-1/5); CAS's weakest (-1/8) is at 0.625.
+    let w = amp * (-0.2 * params.sharpen);
+    let rgb = clamp(((b + d + f + h) * w + e) / (1.0 + 4.0 * w), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb * c.a, c.a);
 }
 
 fn alpha_at(p: vec2<f32>) -> f32 {
@@ -330,6 +369,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var c = vec4<f32>(0.0);
     if all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) {
         c = subject(uv);
+        if params.sharpen > 0.0 {
+            c = sharpened(uv, c);
+        }
         if params.highlight > 0.5 {
             c = over(c, rgba(ACCENT, outline(uv) * 0.9));
         }

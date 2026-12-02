@@ -73,6 +73,8 @@ pub struct Gpu {
     text: wgpu::Texture,
     premultiply: f32,
     opacity: f32,
+    /// How much to sharpen after scaling, 0..1.
+    sharpen: f32,
     size: (u32, u32),
     /// Buffers the matter can write frames into directly, when it can.
     share: Option<crate::share::SharedRing>,
@@ -109,6 +111,7 @@ impl Gpu {
         window: Arc<Window>,
         info: StreamInfo,
         opacity: f32,
+        sharpen: f32,
         edge_options: EdgeOptions,
         shadow: ShadowOptions,
     ) -> anyhow::Result<Self> {
@@ -264,6 +267,7 @@ impl Gpu {
             text,
             premultiply,
             opacity: opacity.clamp(0.0, 1.0),
+            sharpen: sharpen.clamp(0.0, 1.0),
             size: (info.width, info.height),
             share,
             readback,
@@ -281,7 +285,7 @@ impl Gpu {
 
     pub fn set_ui(&self, ui: &Ui) {
         let size = (self.config.width, self.config.height);
-        let bytes = params_bytes(self.premultiply, self.opacity, size, &self.shadow, ui);
+        let bytes = params_bytes(self.premultiply, self.opacity, self.sharpen, size, &self.shadow, ui);
         self.queue.write_buffer(&self.params, 0, &bytes);
     }
 
@@ -709,6 +713,7 @@ fn overlay_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu:
 fn params_bytes(
     premultiply: f32,
     opacity: f32,
+    sharpen: f32,
     (width, height): (u32, u32),
     shadow: &ShadowOptions,
     ui: &Ui,
@@ -749,7 +754,7 @@ fn params_bytes(
         .chain(video)
         .chain(ui.text)
         .chain(ui.text_box)
-        .chain([0.0])
+        .chain([sharpen])
         .collect();
     debug_assert_eq!(values.len() * 4, PARAMS_SIZE as usize);
     values.iter().flat_map(|f| f.to_ne_bytes()).collect()
@@ -776,6 +781,26 @@ mod tests {
 
     /// [`draw`], with the video at `video` in the window.
     fn draw_in(shadow: ShadowOptions, feet: Option<[f32; 3]>, video: [f32; 4]) -> Option<Vec<u8>> {
+        let n = 64u32;
+        let mut rgba = vec![0u8; (n * n * 4) as usize];
+        for y in 10..50 {
+            for x in 22..42 {
+                rgba[((y * n + x) * 4) as usize..][..4].copy_from_slice(&[200, 150, 100, 255]);
+            }
+        }
+        let out = render(&rgba, shadow, feet, video, 0.0)?;
+        Some(out.as_chunks::<4>().0.iter().map(|px| px[3]).collect())
+    }
+
+    /// Draws `rgba` (a 64 x 64 frame) in a 64 x 64 window, sharpened by `sharpen`, and
+    /// reads back what the overlay ends up with, straight RGBA.
+    fn render(
+        rgba: &[u8],
+        shadow: ShadowOptions,
+        feet: Option<[f32; 3]>,
+        video: [f32; 4],
+        sharpen: f32,
+    ) -> Option<Vec<u8>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
@@ -799,15 +824,9 @@ mod tests {
             n,
             n,
         );
-        let mut rgba = vec![0u8; (n * n * 4) as usize];
-        for y in 10..50 {
-            for x in 22..42 {
-                rgba[((y * n + x) * 4) as usize..][..4].copy_from_slice(&[200, 150, 100, 255]);
-            }
-        }
         queue.write_texture(
             frame.as_image_copy(),
-            &rgba,
+            rgba,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: None },
             frame.size(),
         );
@@ -827,7 +846,7 @@ mod tests {
             mapped_at_creation: false,
         });
         let ui = Ui { feet, video, ..Default::default() };
-        queue.write_buffer(&params, 0, &params_bytes(0.0, 1.0, (n, n), &shadow, &ui));
+        queue.write_buffer(&params, 0, &params_bytes(0.0, 1.0, sharpen, (n, n), &shadow, &ui));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -887,7 +906,38 @@ mod tests {
         out.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
         let bytes = out.slice(..).get_mapped_range().ok()?.to_vec();
-        Some(bytes.as_chunks::<4>().0.iter().map(|px| px[3]).collect())
+        Some(bytes)
+    }
+
+    /// Sharpening steepens a step in colour (a darker and a lighter line either side),
+    /// leaves flat colour and the subject's outline (alpha) as they were, and is off at 0.
+    #[test]
+    fn sharpens_colour_but_not_the_outline() {
+        let n = 64u32;
+        let mut rgba = vec![0u8; (n * n * 4) as usize];
+        for y in 8..56 {
+            for x in 8..56 {
+                let v = if x < 32 { 100 } else { 180 };
+                rgba[((y * n + x) * 4) as usize..][..4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let draw = |sharpen| render(&rgba, ShadowOptions::default(), None, [0.0; 4], sharpen);
+        let (Some(plain), Some(sharp)) = (draw(0.0), draw(1.0)) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let at = |img: &[u8], x: u32, y: u32| img[((y * n + x) * 4) as usize];
+        let alpha = |img: &[u8]| img.as_chunks::<4>().0.iter().map(|px| px[3]).collect::<Vec<_>>();
+        assert_eq!(alpha(&plain), alpha(&sharp), "the outline changed");
+        assert_eq!(at(&plain, 31, 30), 100);
+        assert_eq!(at(&plain, 32, 30), 180);
+        assert!(at(&sharp, 31, 30) < 95, "dark side of the step: {}", at(&sharp, 31, 30));
+        assert!(at(&sharp, 32, 30) > 185, "light side of the step: {}", at(&sharp, 32, 30));
+        for x in [16, 24, 40, 48] {
+            assert!(at(&sharp, x, 30).abs_diff(at(&plain, x, 30)) <= 1, "flat colour at {x} changed");
+        }
+        // Next to the transparent surround, the colour doesn't take its (black) as contrast.
+        assert!(at(&sharp, 8, 30).abs_diff(100) <= 1, "edge pixel: {}", at(&sharp, 8, 30));
     }
 
     #[test]

@@ -278,6 +278,10 @@ struct PlayArgs {
     /// Overall opacity, 0 to 1 [default: 1].
     #[arg(long)]
     opacity: Option<f32>,
+    /// Sharpen the video after scaling it (contrast adaptive sharpening), 0 (not at all)
+    /// to 1; a touch is 0.3 or so [default: the launcher's setting, 0].
+    #[arg(long, value_parser = unit(0.0))]
+    sharpen: Option<f32>,
 }
 
 #[derive(Args)]
@@ -1167,6 +1171,7 @@ fn play(args: PlayArgs) -> anyhow::Result<()> {
         scale: args.scale.unwrap_or(settings.scale),
         position: args.pos,
         opacity: args.opacity.unwrap_or(settings.opacity),
+        sharpen: args.sharpen.unwrap_or(settings.sharpen),
         hotkey: Some(args.hotkey.unwrap_or(settings.hotkey))
             .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("none")),
         // Where the user left it, unless told where to stand it this time.

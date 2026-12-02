@@ -1517,6 +1517,22 @@ impl Launcher {
             ui.add(egui::Slider::new(&mut s.opacity, 0.1..=1.0));
             ui.end_row();
 
+            ui.label("Sharpen");
+            ui.add(
+                egui::Slider::new(&mut s.sharpen, 0.0..=1.0)
+                    .custom_formatter(|v, _| if v <= 0.0 { "off".into() } else { format!("{:.0}%", v * 100.0) })
+                    .custom_parser(|t| {
+                        let t = t.trim().trim_end_matches('%').trim();
+                        if t.eq_ignore_ascii_case("off") { Some(0.0) } else { t.parse::<f64>().ok().map(|v| v / 100.0) }
+                    }),
+            )
+            .on_hover_text(
+                "Sharpens the picture as it's drawn, after it's scaled to the overlay's size (contrast adaptive \
+                 sharpening, as in AMD's CAS): a touch, 20-30%, crisps up a video played larger or smaller than it \
+                 is. Only the colour, not the subject's outline. From the next video that starts.",
+            );
+            ui.end_row();
+
             ui.label("Clicks");
             ui.checkbox(&mut s.click_through, "Pass through around the subject");
             ui.end_row();

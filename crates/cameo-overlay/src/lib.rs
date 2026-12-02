@@ -49,6 +49,9 @@ pub struct OverlayOptions {
     pub position: Option<(i32, i32)>,
     /// Overall opacity multiplier, 0..1.
     pub opacity: f32,
+    /// How much to sharpen the video after scaling it (contrast adaptive sharpening), 0
+    /// (not at all) to 1.
+    pub sharpen: f32,
     /// Global hotkey that toggles focus, e.g. "ctrl+alt+KeyC"; `None` for none.
     pub hotkey: Option<String>,
     /// Where along the taskbar the subject stands, without a `position`.
@@ -155,6 +158,7 @@ impl Default for OverlayOptions {
             scale: 1.0,
             position: None,
             opacity: 1.0,
+            sharpen: 0.0,
             hotkey: None,
             stand: Stand::Start,
             stand_at: None,
@@ -491,8 +495,14 @@ impl App {
         attrs = platform::attributes(attrs);
         let window = Arc::new(el.create_window(attrs)?);
         self.scale_factor = window.scale_factor();
-        self.gpu =
-            Some(gpu::Gpu::new(window.clone(), self.info, self.opts.opacity, self.opts.edges, self.opts.shadow)?);
+        self.gpu = Some(gpu::Gpu::new(
+            window.clone(),
+            self.info,
+            self.opts.opacity,
+            self.opts.sharpen,
+            self.opts.edges,
+            self.opts.shadow,
+        )?);
         self.window = Some(window);
         self.label = None; // for the new GPU's texture
         if self.opts.click_through {
@@ -1416,7 +1426,14 @@ impl App {
         let _ = w.request_inner_size(PhysicalSize::new(video.0 + l + r, video.1 + t + b));
         // Its buffers go (and stop being offered to decoders) before new ones are made.
         self.gpu = None;
-        self.gpu = Some(gpu::Gpu::new(w.clone(), info, self.opts.opacity, self.opts.edges, self.opts.shadow)?);
+        self.gpu = Some(gpu::Gpu::new(
+            w.clone(),
+            info,
+            self.opts.opacity,
+            self.opts.sharpen,
+            self.opts.edges,
+            self.opts.shadow,
+        )?);
         if let Some(gpu) = &mut self.gpu {
             gpu.set_ready(&self.status.ready);
             gpu.resize(w.inner_size().width, w.inner_size().height);
