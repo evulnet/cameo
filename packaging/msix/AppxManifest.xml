@@ -62,8 +62,8 @@
           </uap3:FileTypeAssociation>
         </uap3:Extension>
         <!-- `cameo` on the command line: cameo.exe, which has a console. It's here, not an
-             app of its own, as the Store takes an app without a Start menu entry
-             (AppListEntry="none") only with a waiver. -->
+             app of its own, as the Store takes an app left out of the Start menu (a
+             "headless" one) only with a waiver. -->
         <uap3:Extension Category="windows.appExecutionAlias" Executable="cameo.exe" EntryPoint="Windows.FullTrustApplication">
           <uap3:AppExecutionAlias>
             <desktop:ExecutionAlias Alias="cameo.exe" />
