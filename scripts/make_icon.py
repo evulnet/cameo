@@ -1,5 +1,5 @@
 """Draws Cameo's icon: a figure standing in front of a checkerboard (the "transparent"
-background it was cut out of). Writes assets/icon.png and assets/cameo.ico.
+background it was cut out of). Writes assets/icon.png and assets/cameo.ico, and the Store logos in packaging/msix/store.
 
     python scripts/make_icon.py   (needs Pillow)
 """
@@ -48,4 +48,8 @@ icon.paste(bg, (0, 0), rounded_mask(S, 200))
 out.mkdir(exist_ok=True)
 icon.resize((256, 256), Image.LANCZOS).save(out / "icon.png")
 icon.save(out / "cameo.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-print("wrote", out / "icon.png", "and", out / "cameo.ico")
+store = out.parent / "packaging" / "msix" / "store"
+store.mkdir(parents=True, exist_ok=True)
+for n in (300, 1080):  # the Store listing's 1:1 box art
+    icon.resize((n, n), Image.LANCZOS).save(store / f"store-logo-{n}.png")
+print("wrote", out / "icon.png", out / "cameo.ico", "and the Store logos")

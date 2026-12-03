@@ -21,7 +21,7 @@ or the section stays incomplete. Answering No doesn't stick.
 
 ## Short description
 
-Play videos of people over your desktop, with the background taken out.
+People from any video, cut out and playing on your desktop.
 
 ## Description
 
@@ -63,10 +63,17 @@ are estimates, not measurements.
 | Processor | 64-bit (x64) quad-core processor, such as Intel Core i5 or AMD Ryzen 5 | 64-bit (x64) processor with 6 or more cores |
 | Graphics | Any DirectX 12 graphics card (NVIDIA, AMD or Intel) | NVIDIA GeForce RTX 3060 or newer with 6 GB or more, for MatAnyone 2 and the fastest matting (CUDA/TensorRT) |
 
-## Screenshots
+## Images
 
-At least one, 1366×768 or larger: the overlay over an ordinary desktop, the launcher with
-a playlist, and the same frame before and after. Use videos you have the rights to.
+In `packaging/msix/store/`, ready to upload:
+
+| File | Where |
+|---|---|
+| `screenshot-1.png` | Screenshots, Desktop (required, PNG, 1366×768 or larger): a PNG of `assets/screenshot.jpg` |
+| `store-logo-300.png`, `store-logo-1080.png` | Store logos, 1:1 box art (optional); made by `scripts/make_icon.py` |
+
+More screenshots worth adding: the launcher with a playlist, and the same frame before and
+after. Use videos you have the rights to.
 
 ## Submission notes (for certification)
 
