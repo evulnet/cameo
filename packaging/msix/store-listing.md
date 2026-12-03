@@ -15,6 +15,10 @@ and kept up to date. The package is made by `scripts/package-msix.ps1` (see the 
 | Package family name | `Palmatum.CameoPlayer_46z6zwtxhept2` |
 | Privacy policy | https://github.com/evulnet/cameo/blob/main/PRIVACY.md |
 
+Partner Center requires the privacy policy URL because of the capabilities the package declares
+(runFullTrust): under Properties, "uses personal information" has to stay **Yes**, with the URL,
+or the section stays incomplete. Answering No doesn't stick.
+
 ## Short description
 
 Play videos of people over your desktop, with the background taken out.
