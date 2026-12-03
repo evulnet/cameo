@@ -61,14 +61,9 @@
             </uap2:SupportedVerbs>
           </uap3:FileTypeAssociation>
         </uap3:Extension>
-      </Extensions>
-    </Application>
-    <!-- `cameo` on the command line (an alias for cameo.exe, which has a console). -->
-    <Application Id="CameoCli" Executable="cameo.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Cameo Player (command line)" Description="Cameo's command line."
-        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
-        AppListEntry="none" />
-      <Extensions>
+        <!-- `cameo` on the command line: cameo.exe, which has a console. It's here, not an
+             app of its own, as the Store takes an app without a Start menu entry
+             (AppListEntry="none") only with a waiver. -->
         <uap3:Extension Category="windows.appExecutionAlias" Executable="cameo.exe" EntryPoint="Windows.FullTrustApplication">
           <uap3:AppExecutionAlias>
             <desktop:ExecutionAlias Alias="cameo.exe" />
